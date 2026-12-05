@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -128,6 +130,7 @@ func TestRunVerifyUpstreamSuccess(t *testing.T) {
 
 	envData, err := os.ReadFile(filepath.Join(repoRoot, ".config", "tool-versions.env"))
 	require.NoError(t, err)
+	pins := make(map[string]string)
 	lines := strings.Split(string(envData), "\n")
 	for i, line := range lines {
 		if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
@@ -137,6 +140,7 @@ func TestRunVerifyUpstreamSuccess(t *testing.T) {
 		if !ok {
 			continue
 		}
+		pins[k] = v
 		if k == "HEXTRA_TARBALL_SHA256" {
 			lines[i] = k + "=" + hexDigest
 			continue
@@ -148,49 +152,72 @@ func TestRunVerifyUpstreamSuccess(t *testing.T) {
 			lines[i] = k + "=" + prefix + "@" + hexDigest
 		}
 	}
+
+	pinVersion := func(key string) string {
+		val, ok := pins[key]
+		require.True(t, ok, "missing key %s in .config/tool-versions.env", key)
+		ver, _, _ := strings.Cut(val, "@")
+		return ver
+	}
+	_, hextraCommit, hasCommit := strings.Cut(pins["HEXTRA_SOURCE"], "@")
+	require.True(t, hasCommit, "expected HEXTRA_SOURCE version@commit")
+
 	// Sync scripts/install.sh cosign pins with updated COSIGN_LINUX_*.
 	bootPath := filepath.Join(dir, "scripts", "install.sh")
 	bootData, err := os.ReadFile(bootPath)
 	require.NoError(t, err)
-	bootStr := string(bootData)
-	bootStr = strings.ReplaceAll(bootStr, "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6", hexDigest)
-	bootStr = strings.ReplaceAll(bootStr, "bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334", hexDigest)
+	bootStr := regexp.MustCompile(`(readonly cosign_amd64=')[^']+(')`).
+		ReplaceAllString(string(bootData), "${1}"+pinVersion("COSIGN_LINUX_AMD64")+"@"+hexDigest+"${2}")
+	bootStr = regexp.MustCompile(`(readonly cosign_arm64=')[^']+(')`).
+		ReplaceAllString(bootStr, "${1}"+pinVersion("COSIGN_LINUX_ARM64")+"@"+hexDigest+"${2}")
 	require.NoError(t, os.WriteFile(bootPath, []byte(bootStr), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, ".config", "tool-versions.env"), []byte(strings.Join(lines, "\n")), 0o644))
+
+	z3Ver := strings.TrimPrefix(pinVersion("Z3_LINUX_AMD64"), "z3-")
+	z3Glibc := pins["Z3_LINUX_AMD64_GLIBC"]
+	require.NotEmpty(t, z3Glibc)
+	verusVer := strings.TrimPrefix(pinVersion("VERUS_LINUX_AMD64"), "v")
+	auditVer := pinVersion("CARGO_AUDIT_LINUX_AMD64")
+	denyVer := strings.TrimPrefix(pinVersion("CARGO_DENY_LINUX_AMD64"), "v")
+	scVer := pinVersion("SHELLCHECK_LINUX_AMD64")
+	kaniVer := strings.TrimPrefix(pinVersion("KANI_LINUX_AMD64"), "kani-")
+	hugoVer := strings.TrimPrefix(pinVersion("HUGO_LINUX_AMD64"), "v")
+	gitleaksVer := strings.TrimPrefix(pinVersion("GITLEAKS_LINUX_AMD64"), "v")
+
+	assetNames := []string{
+		fmt.Sprintf("z3-%s-x64-glibc-%s.zip", z3Ver, z3Glibc),
+		fmt.Sprintf("verus-%s-x86-linux.zip", verusVer),
+		fmt.Sprintf("verus-%s-arm64-linux.zip", verusVer),
+		fmt.Sprintf("cargo-audit-x86_64-unknown-linux-musl-%s.tgz", auditVer),
+		fmt.Sprintf("cargo-audit-aarch64-unknown-linux-gnu-%s.tgz", auditVer),
+		fmt.Sprintf("cargo-deny-%s-x86_64-unknown-linux-musl.tar.gz", denyVer),
+		fmt.Sprintf("cargo-deny-%s-aarch64-unknown-linux-musl.tar.gz", denyVer),
+		fmt.Sprintf("shellcheck-%s.linux.x86_64.tar.xz", scVer),
+		fmt.Sprintf("kani-%s-x86_64-unknown-linux-gnu.tar.gz", kaniVer),
+		"elan-x86_64-unknown-linux-gnu.tar.gz",
+		"cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz",
+		"cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz",
+		fmt.Sprintf("hugo_extended_%s_linux-amd64.tar.gz", hugoVer),
+		fmt.Sprintf("hugo_extended_%s_linux-arm64.tar.gz", hugoVer),
+		fmt.Sprintf("gitleaks_%s_linux_x64.tar.gz", gitleaksVer),
+		"cdx-convert-linux-amd64",
+		"cdx-convert-linux-arm64",
+		"cosign-linux-amd64",
+		"cosign-linux-arm64",
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
 		case strings.Contains(p, "/git/ref/tags/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"object": map[string]string{"type": "commit", "sha": "adf732f8d97cb8e149d4aba232a449d41cd9e38c"},
+				"object": map[string]string{"type": "commit", "sha": hextraCommit},
 			})
 		case strings.HasSuffix(p, ".tar.gz") && strings.Contains(p, "/archive/"):
 			_, _ = w.Write(payload)
 		case strings.HasPrefix(p, "/asset/"):
 			_, _ = w.Write(payload)
 		case strings.Contains(p, "/releases/tags/"):
-			assetNames := []string{
-				"z3-5.4.2-x64-glibc-2.43.zip",
-				"verus-0.2026.11.29.f823b28-x86-linux.zip",
-				"verus-0.2026.11.29.f823b28-arm64-linux.zip",
-				"cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz",
-				"cargo-audit-aarch64-unknown-linux-gnu-v0.23.0.tgz",
-				"cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz",
-				"cargo-deny-0.22.3-aarch64-unknown-linux-musl.tar.gz",
-				"shellcheck-v0.12.0.linux.x86_64.tar.xz",
-				"kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz",
-				"elan-x86_64-unknown-linux-gnu.tar.gz",
-				"cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz",
-				"cargo-llvm-cov-aarch64-unknown-linux-musl.tar.gz",
-				"hugo_extended_0.171.0_linux-amd64.tar.gz",
-				"hugo_extended_0.171.0_linux-arm64.tar.gz",
-				"gitleaks_8.30.1_linux_x64.tar.gz",
-				"cdx-convert-linux-amd64",
-				"cdx-convert-linux-arm64",
-				"cosign-linux-amd64",
-				"cosign-linux-arm64",
-			}
 			assets := make([]map[string]any, 0, len(assetNames))
 			for _, name := range assetNames {
 				assets = append(assets, map[string]any{
