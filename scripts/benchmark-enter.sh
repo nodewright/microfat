@@ -10,8 +10,10 @@ if [[ "${EUID}" != 0 ]]; then
     XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR \
     NO_COLOR COLOR CI \
     GOTOOLCHAIN GOROOT GOPATH GOBIN GOCACHE GOMODCACHE GOENV GOFLAGS CGO_ENABLED \
+    GOMAXPROCS GOMEMLIMIT GOGC GODEBUG GOAMD64 GOARM64 \
     CARGO_HOME RUSTUP_HOME RUSTUP_TOOLCHAIN \
-    "${!MICROFAT_@}" "${!GITHUB_@}"; do
+    ImageOS ImageVersion \
+    "${!MICROFAT_@}" "${!GITHUB_@}" "${!BENCHMARK_@}" "${!RUNNER_@}"; do
     if [[ -n "${!name+x}" ]]; then
       env_args+=("${name}=${!name}")
     fi
