@@ -3,6 +3,7 @@ package toolpins
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -111,8 +112,10 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "all_zero_sha256_rejected",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				oldHex := "e8013a406d87d0f196b10d45a9b3da8001adab56144518c6233023c97e0f5515"
-				env = strings.Replace(env, oldHex, strings.Repeat("0", sha256HexLen), 1)
+				env = mutateEnvPin(t, env, "Z3_LINUX_AMD64", func(v string) string {
+					ver, _, _ := strings.Cut(v, "@")
+					return ver + "@" + strings.Repeat("0", sha256HexLen)
+				})
 				return env, ren, z3s, boot
 			},
 			wantError: "all-zero SHA-256 digest",
@@ -120,8 +123,10 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "all_zero_git_commit_rejected",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				oldCommit := "adf732f8d97cb8e149d4aba232a449d41cd9e38c"
-				env = strings.Replace(env, oldCommit, strings.Repeat("0", gitSHALen), 1)
+				env = mutateEnvPin(t, env, "HEXTRA_SOURCE", func(v string) string {
+					tag, _, _ := strings.Cut(v, "@")
+					return tag + "@" + strings.Repeat("0", gitSHALen)
+				})
 				return env, ren, z3s, boot
 			},
 			wantError: "all-zero commit SHA",
@@ -129,18 +134,13 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "all_zero_raw_sha256_and_oci_rejected",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				env = strings.Replace(
-					env,
-					"f60fc17457a34b522c0d91a56d9bcbb6827a2da8dfb1dd88bf777320a9d9ec14",
-					strings.Repeat("0", sha256HexLen),
-					1,
-				)
-				env = strings.Replace(
-					env,
-					"5e96431b06c2e6209aa767df9153bb4cf8b2620598598f1d7d3f3a74c09c14f9",
-					strings.Repeat("0", sha256HexLen),
-					1,
-				)
+				env = mutateEnvPin(t, env, "HEXTRA_TARBALL_SHA256", func(_ string) string {
+					return strings.Repeat("0", sha256HexLen)
+				})
+				env = mutateEnvPin(t, env, "GOBRA_LINUX_AMD64", func(v string) string {
+					tag, _, _ := strings.Cut(v, "@sha256:")
+					return tag + "@sha256:" + strings.Repeat("0", sha256HexLen)
+				})
 				return env, ren, z3s, boot
 			},
 			wantError: "all-zero OCI digest",
@@ -148,7 +148,10 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "paired_arch_version_mismatch",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				env = strings.Replace(env, "CARGO_DENY_LINUX_ARM64=0.22.3@", "CARGO_DENY_LINUX_ARM64=0.22.2@", 1)
+				env = mutateEnvPin(t, env, "CARGO_DENY_LINUX_ARM64", func(v string) string {
+					_, sha, _ := strings.Cut(v, "@")
+					return "0.0.1@" + sha
+				})
 				return env, ren, z3s, boot
 			},
 			wantError: "paired cargo-deny pins mismatch",
@@ -164,7 +167,7 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "bad_pin_format_rejected",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				env = strings.Replace(env, "TASK_VERSION=3.55.0", "TASK_VERSION=invalid", 1)
+				env = mutateEnvPin(t, env, "TASK_VERSION", func(_ string) string { return "invalid" })
 				return env, ren, z3s, boot
 			},
 			wantError: "failed format validation",
@@ -193,7 +196,8 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "bootstrap_cosign_drift",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				boot = strings.Replace(boot, "v3.1.6@318a99ad", "v3.1.5@318a99ad", 1)
+				re := regexp.MustCompile(`(readonly cosign_amd64=')[^']+(')`)
+				boot = re.ReplaceAllString(boot, "${1}v0.0.1@"+strings.Repeat("a", sha256HexLen)+"${2}")
 				return env, ren, z3s, boot
 			},
 			wantError: "disagrees with .config/tool-versions.env COSIGN_LINUX_AMD64",
@@ -428,4 +432,17 @@ func TestCheckStaticMissingRepoFilesAndJSON5Helpers(t *testing.T) {
 	require.NoError(t, os.Truncate(bigPath, maxConfigFileBytes+1))
 	_, err = readRepoFile(tmpRoot, "oversized.env")
 	require.ErrorContains(t, err, "exceeds")
+}
+
+func mutateEnvPin(t *testing.T, env, key string, fn func(string) string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?m)^(` + regexp.QuoteMeta(key) + `=)([^\r\n]+)$`)
+	replaced := false
+	out := re.ReplaceAllStringFunc(env, func(line string) string {
+		replaced = true
+		k, v, _ := strings.Cut(line, "=")
+		return k + "=" + fn(v)
+	})
+	require.True(t, replaced, "expected pin key %s in fixture", key)
+	return out
 }
