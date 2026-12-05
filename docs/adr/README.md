@@ -4,7 +4,7 @@ This directory is the canonical index of Architecture Decision Records for `micr
 
 `ADR-0001` remains at its original path ([`docs/design/adr-0001-formal-verification-and-v3-lab.md`](../design/adr-0001-formal-verification-and-v3-lab.md)) to preserve immutable historical references; all subsequent ADRs use `docs/adr/ADR-NNNN-<slug>.md`. Use [the ADR template](TEMPLATE.md) when authoring new ADRs.
 
-> **Backfill status (`v0.5.0`):** Retroactive ADRs `ADR-0002` through `ADR-0011` (`v0.1.0`–`v0.4.1`) and `v0.5.0` architectural ADRs (`ADR-0013`, `ADR-0014`) have been completed under [#526](https://github.com/nodewright/microfat/issues/526). Normative specifications (`SPEC-0001`–`SPEC-0010`) and formal proof expansions are tracked in [#527](https://github.com/nodewright/microfat/issues/527), [#528](https://github.com/nodewright/microfat/issues/528), and [#529](https://github.com/nodewright/microfat/issues/529).
+> **Backfill status (`v0.5.0`):** Retroactive ADRs `ADR-0002` through `ADR-0011` (`v0.1.0`–`v0.4.1`) and `v0.5.0` architectural ADRs (`ADR-0012`–`ADR-0016`, including the Diátaxis Hugo documentation portal in `ADR-0015`/`ADR-0016`) have been completed under [#526](https://github.com/nodewright/microfat/issues/526) and [#650](https://github.com/nodewright/microfat/pull/650)/[#661](https://github.com/nodewright/microfat/pull/661). Normative specifications (`SPEC-0001`–`SPEC-0011`) and formal proof expansions are recorded under [#527](https://github.com/nodewright/microfat/issues/527), [#528](https://github.com/nodewright/microfat/issues/528), [#529](https://github.com/nodewright/microfat/issues/529), and [#661](https://github.com/nodewright/microfat/pull/661).
 
 | ADR | Title | Status | Date | Related Issues |
 | :--- | :--- | :--- | :--- | :--- |

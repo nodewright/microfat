@@ -61,8 +61,9 @@ described below. The release workflow qualified the exact signed candidate befor
 
 ## Bootstrap and version selection
 
-Obtain and review `scripts/install.sh` from a trusted, pinned source revision. Its embedded helper
-version is v0.4.1, independently of the product version you request. Downloading and executing a
+Obtain and review `scripts/install.sh` from a trusted, pinned source revision. The published `v0.4.1`
+bootstrap embeds helper version `0.4.1` (independently of the product version you request), while
+`main` prepares `0.5.0` for the upcoming `v0.5.0` release. Downloading and executing a
 script over HTTPS trusts that source and transport. For a stronger operator workflow, download it
 first, compare its digest with an independently trusted provisioning record, review it, then run it.
 Do not treat a checksum fetched beside an untrusted script as an independent trust anchor.

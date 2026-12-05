@@ -33,14 +33,15 @@ func TestStubProfile_DirectPack_AutoDiscoveryAndExecution(t *testing.T) {
 
 	t.Run("DirectPack_MinimalProfile_AutoDiscoversSiblingMinimalStub", func(t *testing.T) {
 		fatOut := filepath.Join(testDir, "app_minimal.fat")
-		cmd := exec.Command(siblingCLI,
-			"pack",
-			"--arch", currentHostArch,
-			"--stub-profile", "minimal",
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI,
+				"pack",
+				"--arch", currentHostArch,
+				"--stub-profile", "minimal",
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.NoError(t, err, "direct pack with minimal profile failed: %s", string(out))
 		assert.Contains(t, string(out), "microfat-stub-minimal")
 
@@ -48,28 +49,31 @@ func TestStubProfile_DirectPack_AutoDiscoveryAndExecution(t *testing.T) {
 		verifyFatIntegrity(t, fatOut)
 
 		// Execute with --microfat-info: minimal stub must explicitly reject meta-commands
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.Error(t, infoErr, "minimal stub should reject meta-commands")
 		assert.Contains(t, string(infoOut), "meta-commands are disabled in minimal launcher stub profile")
 
 		// Normal execution without meta-commands must succeed
-		runCmd := exec.Command(fatOut)
-		runOut, runErr := runCmd.CombinedOutput()
+		runOut, runErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut)
+		})
 		require.NoError(t, runErr, "execution failed: %s", string(runOut))
 		assert.Contains(t, string(runOut), "golden:variant=")
 	})
 
 	t.Run("DirectPack_FullProfile_AutoDiscoversSiblingFullStub", func(t *testing.T) {
 		fatOut := filepath.Join(testDir, "app_full.fat")
-		cmd := exec.Command(siblingCLI,
-			"pack",
-			"--arch", currentHostArch,
-			"--stub-profile", "full",
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI,
+				"pack",
+				"--arch", currentHostArch,
+				"--stub-profile", "full",
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.NoError(t, err, "direct pack with full profile failed: %s", string(out))
 		assert.Contains(t, string(out), "microfat-stub")
 
@@ -77,38 +81,43 @@ func TestStubProfile_DirectPack_AutoDiscoveryAndExecution(t *testing.T) {
 		verifyFatIntegrity(t, fatOut)
 
 		// Execute with --microfat-info: full stub must succeed and output json info
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.NoError(t, infoErr, "full stub should support meta-commands: %s", string(infoOut))
 		assert.Contains(t, string(infoOut), "=== Microfat Binary Info ===")
 	})
 
 	t.Run("DirectPack_DefaultProfile_SelectsMinimalStub", func(t *testing.T) {
 		fatOut := filepath.Join(testDir, "app_default.fat")
-		cmd := exec.Command(siblingCLI,
-			"pack",
-			"--arch", currentHostArch,
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI,
+				"pack",
+				"--arch", currentHostArch,
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.NoError(t, err, "direct pack with default profile failed: %s", string(out))
 		assert.Contains(t, string(out), "microfat-stub-minimal")
 
 		// Verify inspect exposes rust-minimal stub_engine
-		inspectCmd := exec.Command(siblingCLI, "inspect", "--json", fatOut)
-		inspectOut, inspectErr := inspectCmd.CombinedOutput()
+		inspectOut, inspectErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI, "inspect", "--json", fatOut)
+		})
 		require.NoError(t, inspectErr, "inspect failed: %s", string(inspectOut))
 		assert.Contains(t, string(inspectOut), `"stub_engine": "rust-minimal"`)
 
 		// Verify minimal default rejects meta-commands and launches payload
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.Error(t, infoErr, "default minimal stub should reject meta-commands")
 		assert.Contains(t, string(infoOut), "meta-commands are disabled in minimal launcher stub profile")
 
-		runCmd := exec.Command(fatOut)
-		runOut, runErr := runCmd.CombinedOutput()
+		runOut, runErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut)
+		})
 		require.NoError(t, runErr, "execution failed: %s", string(runOut))
 		assert.Contains(t, string(runOut), "golden:variant=")
 	})
@@ -127,54 +136,59 @@ func TestStubProfile_Conflicts(t *testing.T) {
 	fatOut := filepath.Join(testDir, "app.fat")
 
 	t.Run("DirectPack_StubFull_With_StubProfileMinimal_WinsWithNotice", func(t *testing.T) {
-		cmd := exec.Command(cliPath,
-			"pack",
-			"--arch", currentHostArch,
-			"--stub", fullStubPath,
-			"--stub-profile", "minimal",
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(cliPath,
+				"pack",
+				"--arch", currentHostArch,
+				"--stub", fullStubPath,
+				"--stub-profile", "minimal",
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.NoError(t, err, "pack failed: %s", string(out))
 		assert.Contains(t, string(out), "automatic stub-profile selection was bypassed")
 
 		// Verify explicit full stub won: meta-commands should work
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.NoError(t, infoErr, "info failed: %s", string(infoOut))
 		assert.Contains(t, string(infoOut), "Embedded Variants")
 	})
 
 	t.Run("DirectPack_StubMinimal_With_StubProfileFull_WinsWithNotice", func(t *testing.T) {
-		cmd := exec.Command(cliPath,
-			"pack",
-			"--arch", currentHostArch,
-			"--stub", minStubPath,
-			"--stub-profile", "full",
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(cliPath,
+				"pack",
+				"--arch", currentHostArch,
+				"--stub", minStubPath,
+				"--stub-profile", "full",
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.NoError(t, err, "pack failed: %s", string(out))
 		assert.Contains(t, string(out), "automatic stub-profile selection was bypassed")
 
 		// Verify explicit minimal stub won: meta-commands should be disabled
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.Error(t, infoErr)
 		assert.Contains(t, string(infoOut), "meta-commands are disabled in minimal launcher stub profile")
 	})
 
 	t.Run("DirectPack_InvalidStubProfile_Fails", func(t *testing.T) {
-		cmd := exec.Command(cliPath,
-			"pack",
-			"--arch", currentHostArch,
-			"--stub-profile", "invalid_profile",
-			"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
-			"-o", fatOut,
-		)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(cliPath,
+				"pack",
+				"--arch", currentHostArch,
+				"--stub-profile", "invalid_profile",
+				"-v", currentHostLevel+"="+goldenVariantBins[currentHostLevel],
+				"-o", fatOut,
+			)
+		})
 		require.Error(t, err)
 		assert.Contains(t, string(out), "invalid stub profile")
 	})
@@ -247,13 +261,15 @@ variants:
 		manifestPath := filepath.Join(testDir, "manifest_min.yaml")
 		require.NoError(t, os.WriteFile(manifestPath, []byte(manifestContent), 0o644))
 
-		cmd := exec.Command(siblingCLI, "pack", "--manifest", manifestPath, "-o", fatOut)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI, "pack", "--manifest", manifestPath, "-o", fatOut)
+		})
 		require.NoError(t, err, "manifest pack failed: %s", string(out))
 
 		// Verify rejection of meta-commands
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.Error(t, infoErr)
 		assert.Contains(t, string(infoOut), "meta-commands are disabled in minimal launcher stub profile")
 	})
@@ -271,13 +287,15 @@ variants:
 		manifestPath := filepath.Join(testDir, "manifest_pgo.yaml")
 		require.NoError(t, os.WriteFile(manifestPath, []byte(manifestContent), 0o644))
 
-		cmd := exec.Command(siblingCLI, "pgo-pack", "--manifest", manifestPath, "--stub-profile", "minimal", "-o", fatOut)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI, "pgo-pack", "--manifest", manifestPath, "--stub-profile", "minimal", "-o", fatOut)
+		})
 		require.NoError(t, err, "pgo-pack failed: %s", string(out))
 
 		// CLI flag --stub-profile minimal overrode manifest full, so meta-commands should be disabled
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.Error(t, infoErr)
 		assert.Contains(t, string(infoOut), "meta-commands are disabled in minimal launcher stub profile")
 	})
@@ -295,14 +313,16 @@ variants:
 		manifestPath := filepath.Join(testDir, "manifest_conflict.yaml")
 		require.NoError(t, os.WriteFile(manifestPath, []byte(manifestContent), 0o644))
 
-		cmd := exec.Command(siblingCLI, "pgo-pack", "--manifest", manifestPath, "--stub-profile", "minimal", "-o", fatOut)
-		out, err := cmd.CombinedOutput()
+		out, err := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(siblingCLI, "pgo-pack", "--manifest", manifestPath, "--stub-profile", "minimal", "-o", fatOut)
+		})
 		require.NoError(t, err, "pgo-pack failed: %s", string(out))
 		assert.Contains(t, string(out), "automatic stub-profile selection was bypassed")
 
 		// Manifest stub (full) wins over CLI profile: meta-commands should work
-		infoCmd := exec.Command(fatOut, "--microfat:info")
-		infoOut, infoErr := infoCmd.CombinedOutput()
+		infoOut, infoErr := runFixtureCommandCombinedOutput(func() *exec.Cmd {
+			return exec.Command(fatOut, "--microfat:info")
+		})
 		require.NoError(t, infoErr, "info failed: %s", string(infoOut))
 		assert.Contains(t, string(infoOut), "Embedded Variants")
 	})
