@@ -6,6 +6,7 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,7 +34,38 @@ const (
 	testRawSignalKill          = 9
 	testTimeoutWindow          = 80 * time.Millisecond
 	testIsolatedCleanupTimeout = 5 * time.Second
+	testBusyRetryAttempts      = 25
+	testBusyRetryDelay         = 10 * time.Millisecond
 )
+
+func runIsolatedRetry(ctx context.Context, trampolinePath string, spec IsolatedSpec) (IsolatedResult, error) {
+	for attempt := range testBusyRetryAttempts {
+		res, err := RunIsolated(ctx, trampolinePath, spec)
+		if !errors.Is(err, syscall.ETXTBSY) || ctx.Err() != nil || attempt == testBusyRetryAttempts-1 {
+			return res, err
+		}
+		timer := time.NewTimer(testBusyRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return res, err
+		case <-timer.C:
+		}
+	}
+	return IsolatedResult{}, nil
+}
+
+func runCommandCombinedOutputRetry(path string) (*exec.Cmd, []byte, error) {
+	for attempt := range testBusyRetryAttempts {
+		cmd := exec.Command(path)
+		out, err := cmd.CombinedOutput()
+		if !errors.Is(err, syscall.ETXTBSY) || attempt == testBusyRetryAttempts-1 {
+			return cmd, out, err
+		}
+		time.Sleep(testBusyRetryDelay)
+	}
+	return nil, nil, nil
+}
 
 func buildTinyStaticELF(t *testing.T, arch string, exitCode byte, infiniteLoop bool) string {
 	t.Helper()
@@ -130,8 +162,7 @@ func TestRunIsolatedEliminatesParentVmHWMInheritance(t *testing.T) {
 	payloadPath := buildTinyStaticELF(t, runtime.GOARCH, 0, false)
 
 	// 1. Direct child via standard os/exec inherits the Go parent's CLONE_VFORK|CLONE_VM high-water floor.
-	directCmd := exec.Command(payloadPath)
-	directOut, err := directCmd.CombinedOutput()
+	directCmd, directOut, err := runCommandCombinedOutputRetry(payloadPath)
 	require.NoError(t, err)
 	assert.Equal(t, testPayloadMarker, string(directOut))
 	directUsage, ok := directCmd.ProcessState.SysUsage().(*syscall.Rusage)
@@ -144,7 +175,7 @@ func TestRunIsolatedEliminatesParentVmHWMInheritance(t *testing.T) {
 	cgroupDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(cgroupDir, "memory.peak"), []byte("1048576\n"), controlMode))
 
-	isolatedRes, err := RunIsolated(context.Background(), trampolinePath, IsolatedSpec{
+	isolatedRes, err := runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{
 		Path:        payloadPath,
 		Args:        []string{"--arg-check"},
 		Env:         []string{"MICROFAT_ISOLATED_TEST=1"},
@@ -170,7 +201,7 @@ func TestRunIsolatedEliminatesParentVmHWMInheritance(t *testing.T) {
 
 	// 3. Also verify a real dynamic binary (/bin/sh) reports positive non-zero RSS (< 16 MiB) well below parent 64+ MiB floor.
 	if shPath, lookErr := exec.LookPath("sh"); lookErr == nil {
-		shRes, runErr := RunIsolated(context.Background(), trampolinePath, IsolatedSpec{
+		shRes, runErr := runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{
 			Path: shPath,
 			Args: []string{"-c", "printf sh-ok"},
 		})
@@ -192,23 +223,23 @@ func TestRunIsolatedErrorAndCancellationPaths(t *testing.T) {
 
 	// Relative paths rejected fail-fast.
 	failPayload := buildTinyStaticELF(t, runtime.GOARCH, testCustomExitCode, false)
-	_, err = RunIsolated(context.Background(), "relative/trampoline", IsolatedSpec{Path: failPayload})
+	_, err = runIsolatedRetry(context.Background(), "relative/trampoline", IsolatedSpec{Path: failPayload})
 	require.ErrorContains(t, err, "must be absolute")
-	_, err = RunIsolated(context.Background(), trampolinePath, IsolatedSpec{Path: "relative/target"})
+	_, err = runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{Path: "relative/target"})
 	require.ErrorContains(t, err, "must be absolute")
 
 	// Missing trampoline binary fails cmd.Start cleanly without leaking FDs.
-	_, err = RunIsolated(context.Background(), filepath.Join(t.TempDir(), "missing-trampoline"), IsolatedSpec{Path: failPayload})
+	_, err = runIsolatedRetry(context.Background(), filepath.Join(t.TempDir(), "missing-trampoline"), IsolatedSpec{Path: failPayload})
 	require.Error(t, err)
 
 	// Missing target executable propagates exact kernel ENOENT over FD 4.
-	_, err = RunIsolated(context.Background(), trampolinePath, IsolatedSpec{
+	_, err = runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{
 		Path: filepath.Join(t.TempDir(), "missing-target"),
 	})
 	require.ErrorIs(t, err, syscall.ENOENT)
 
 	// Non-zero exit code returns *IsolatedExitError while preserving resource observation.
-	res, err := RunIsolated(context.Background(), trampolinePath, IsolatedSpec{Path: failPayload})
+	res, err := runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{Path: failPayload})
 	var exitErr *IsolatedExitError
 	require.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, testCustomExitCode, exitErr.ExitCode)
@@ -217,14 +248,14 @@ func TestRunIsolatedErrorAndCancellationPaths(t *testing.T) {
 
 	// Non-trampoline executable produces an incomplete wait4 report and fails closed.
 	noopPayload := buildTinyStaticELF(t, runtime.GOARCH, 0, false)
-	_, err = RunIsolated(context.Background(), noopPayload, IsolatedSpec{Path: noopPayload})
+	_, err = runIsolatedRetry(context.Background(), noopPayload, IsolatedSpec{Path: noopPayload})
 	require.ErrorContains(t, err, "incomplete isolated wait4 report")
 
 	// Context timeout terminates both trampoline and grandchild process group cleanly.
 	loopPayload := buildTinyStaticELF(t, runtime.GOARCH, 0, true)
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeoutWindow)
 	defer cancel()
-	_, err = RunIsolated(ctx, trampolinePath, IsolatedSpec{Path: loopPayload})
+	_, err = runIsolatedRetry(ctx, trampolinePath, IsolatedSpec{Path: loopPayload})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -320,7 +351,7 @@ func TestRunIsolatedPropagatesWaitDelay(t *testing.T) {
 
 	// The target exits successfully, but its background child keeps the output pipe open.
 	// Preserve cmd.Wait's ErrWaitDelay instead of reporting a successful measurement.
-	res, err := RunIsolated(ctx, trampolinePath, IsolatedSpec{
+	res, err := runIsolatedRetry(ctx, trampolinePath, IsolatedSpec{
 		Path: shPath,
 		Args: []string{"-c", "sleep 30 & exit 0"},
 	})
@@ -349,7 +380,7 @@ func TestRunIsolatedOutputLimitCancelsWorkload(t *testing.T) {
 			if output == "stderr" {
 				script = "printf overflow >&2; exec sleep 30"
 			}
-			_, runErr := RunIsolated(ctx, trampolinePath, IsolatedSpec{Path: shPath, Args: []string{"-c", script}})
+			_, runErr := runIsolatedRetry(ctx, trampolinePath, IsolatedSpec{Path: shPath, Args: []string{"-c", script}})
 			require.ErrorIs(t, runErr, process.ErrOutputLimit)
 			require.NoError(t, ctx.Err(), "output overflow must cancel the workload before the caller's deadline")
 		})
@@ -365,7 +396,7 @@ func TestRunIsolatedPreservesEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	trampolinePath, err := WriteTrampolineELF(t.TempDir(), runtime.GOARCH)
 	require.NoError(t, err)
-	res, err := RunIsolated(context.Background(), trampolinePath, IsolatedSpec{
+	res, err := runIsolatedRetry(context.Background(), trampolinePath, IsolatedSpec{
 		Path: shPath,
 		Args: []string{"-c", `printf "%s|%s" "$MICROFAT_ENV_A" "$MICROFAT_ENV_B"`},
 		Env:  []string{"MICROFAT_ENV_A=alpha", "MICROFAT_ENV_B=beta"},
