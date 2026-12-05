@@ -32,7 +32,16 @@ if [[ -d "${benchmark_bundle}" ]]; then
     "${BENCHMARK_BINARY}" benchmark report --input "${benchmark_bundle}" --format markdown > "${BENCHMARK_OUTPUT}/summary.md"
   fi
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    cat "${BENCHMARK_OUTPUT}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+    step_summary_max_bytes=524288
+    summary_bytes="$(wc -c < "${BENCHMARK_OUTPUT}/summary.md")"
+    summary_bytes="${summary_bytes//[[:space:]]/}"
+    if [[ "${summary_bytes}" -le "${step_summary_max_bytes}" ]]; then
+      cat "${BENCHMARK_OUTPUT}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+    else
+      head -c "${step_summary_max_bytes}" "${BENCHMARK_OUTPUT}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+      printf '\n\n> **Note:** Step summary truncated to 512 KiB of %s bytes to stay under GitHub'\''s 1024 KiB limit; inspect %s in the uploaded workflow artifact.\n' \
+        "${summary_bytes}" "\`summary.md\`" >> "${GITHUB_STEP_SUMMARY}"
+    fi
   fi
 fi
 if [[ "${BENCHMARK_HOSTED_RELEASE:-0}" == 1 && -d "${benchmark_bundle}" ]]; then
