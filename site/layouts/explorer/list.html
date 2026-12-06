@@ -85,7 +85,7 @@
                 <div class="mf-field">
                   <label for="mf-run-select">Benchmark Run</label>
                   <select id="mf-run-select" class="mf-select">
-                    <option value="v050-paired-47335809560">v0.5.0-main Paired CLI Matrix (47335809560)</option>
+                    <option value="v050-release-47570227283">v0.5.0 Release Server Suite (run 47570227283)</option>
                   </select>
                 </div>
                 <div class="mf-field">
@@ -376,7 +376,7 @@
               </footer>
             </div>
 
-            <!-- Suite B: release-server-suite (v0.3.0..v0.4.1 & local ExperimentV2) -->
+            <!-- Suite B: release-server-suite (v0.3.0..v0.5.0 & local ExperimentV2) -->
             <div id="mf-server-sections" class="mf-tabpanel" hidden>
               <section class="mf-section" aria-labelledby="mf-server-heading">
                 <h2 id="mf-server-heading">1. Server Suite Configurations &amp; Latencies</h2>
@@ -662,7 +662,7 @@
             </div>
 
             <div id="mf-trend-callout" class="mf-trend-callout">
-              <strong>Methodology Boundary:</strong> <code>v0.3.0</code> through <code>v0.4.1</code> measure the published <code>release-server-suite</code>, whereas <code>v0.5.0-main</code> reflects pre-publication <code>paired-cli-matrix</code> measurements (marked with a dashed boundary and diamond/triangle indicators).
+              <strong>Methodology Boundary:</strong> <code>v0.3.0</code> through <code>v0.5.0</code> measure the published <code>release-server-suite</code>, whereas <code>v0.5.0-main</code> reflects historical pre-publication <code>paired-cli-matrix</code> measurements past the dashed suite boundary (marked with diamond/triangle indicators).
             </div>
 
             <figure class="mf-chart-card">
@@ -1338,10 +1338,23 @@
 
             function populateRunSelectors() {
               const runs = allRuns();
+              const primaryRun = runs[0];
+              const compatibleRunA = primaryRun
+                ? runs.find(
+                    (r) =>
+                      r.run_id !== primaryRun.run_id &&
+                      r.suite_kind === primaryRun.suite_kind &&
+                      r.startup_protocol &&
+                      r.startup_protocol === primaryRun.startup_protocol
+                  )
+                : null;
+              const defaultRunA = compatibleRunA
+                ? compatibleRunA.run_id
+                : (runs.length > 1 ? runs[1].run_id : (primaryRun ? primaryRun.run_id : ""));
               const selValues = [
-                { el: controls.runSelect, def: runs[0] ? runs[0].run_id : "" },
-                { el: controls.compareRunA, def: runs.length > 1 ? runs[1].run_id : (runs[0] ? runs[0].run_id : "") },
-                { el: controls.compareRunB, def: runs[0] ? runs[0].run_id : "" },
+                { el: controls.runSelect, def: primaryRun ? primaryRun.run_id : "" },
+                { el: controls.compareRunA, def: defaultRunA },
+                { el: controls.compareRunB, def: primaryRun ? primaryRun.run_id : "" },
               ];
               selValues.forEach(({ el, def }) => {
                 if (!el) {
@@ -2445,8 +2458,17 @@
               const pal = themePalette();
               const points = [];
 
+              function trendSuiteRank(run) {
+                if (run && run.suite_kind === "release-server-suite" && !run.is_local) return 0;
+                if (run && run.is_local) return 2;
+                return 1;
+              }
+
               const releaseRuns = allRuns().filter((r) => r.suite_kind !== "parallel-pack-matrix");
               releaseRuns.sort((a, b) => {
+                const sa = trendSuiteRank(a);
+                const sb = trendSuiteRank(b);
+                if (sa !== sb) return sa - sb;
                 const oa = a.trend_summary && Number.isFinite(Number(a.trend_summary.order)) ? Number(a.trend_summary.order) : 999;
                 const ob = b.trend_summary && Number.isFinite(Number(b.trend_summary.order)) ? Number(b.trend_summary.order) : 999;
                 if (oa !== ob) return oa - ob;
@@ -2528,7 +2550,7 @@
                 });
 
                 // Draw boundary divider before pre-publication / non-server suite point.
-                const boundaryIdx = coords.findIndex((c) => c.p.suiteKind !== "release-server-suite");
+                const boundaryIdx = coords.findIndex((c) => c.p.suiteKind !== "release-server-suite" || c.p.status === "local");
                 if (boundaryIdx > 0) {
                   const bx = (coords[boundaryIdx - 1].x + coords[boundaryIdx].x) / 2;
                   svg.appendChild(svgEl("line", { x1: bx, y1: padT, x2: bx, y2: padT + plotH, stroke: pal.accent, "stroke-width": 1.5, "stroke-dasharray": "5 4" }));
@@ -2540,7 +2562,7 @@
                   const a = coords[i - 1];
                   const b = coords[i];
                   if (a.y === null || b.y === null) continue;
-                  const sameSuite = a.p.suiteKind === b.p.suiteKind;
+                  const sameSuite = a.p.suiteKind === b.p.suiteKind && a.p.status !== "local" && b.p.status !== "local";
                   svg.appendChild(
                     svgEl("line", {
                       x1: a.x,
@@ -2591,8 +2613,8 @@
               }
 
               [
-                ["Circle — Published release-server-suite (v0.3.0..v0.4.1)", pal.primary],
-                ["Diamond — Pre-publication paired-cli-matrix (v0.5.0-main)", pal.accent],
+                ["Circle — Published release-server-suite (v0.3.0..v0.5.0)", pal.primary],
+                ["Diamond — Historical pre-publication paired-cli-matrix (v0.5.0-main)", pal.accent],
                 ["Triangle — Local uploaded run", pal.secondary],
               ].forEach(([label, color]) => {
                 const item = document.createElement("span");

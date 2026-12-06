@@ -2,6 +2,65 @@
   "schema_version": 1,
   "runs": [
     {
+      "run_id": "v050-release-47570227283",
+      "title": "v0.5.0 Release Server Suite (run 47570227283)",
+      "suite_kind": "release-server-suite",
+      "release_tag": "v0.5.0",
+      "is_pre_publication": false,
+      "commit": "605aad16389d4ffd1d836ad80594b7d1c48b5830",
+      "base_commit": "118fd760d22db272b9e35883928906a2f1705a56",
+      "workflow_run_id": "47570227283",
+      "workflow_attempt": "1",
+      "startup_protocol": "helper-spawn-to-ready-line-v2",
+      "workload": "fortio HTTP server (mixed, cpu, memory; standard \u0026 heavy)",
+      "runner_class": "github-hosted (ubuntu26, ubuntu26-arm64)",
+      "kernels": {
+        "amd64": "7.0.0-1020-azure",
+        "arm64": "7.0.0-1020-azure"
+      },
+      "architectures": [
+        "amd64",
+        "arm64"
+      ],
+      "archive_sha256": "f15ecc1557d8c9ccb73e06a6b57ad6fe0c0ae8ad777c12ed5cfa20cd2ecb81e9",
+      "verdict": "advisory",
+      "files": {
+        "comparisons": "runs/v050-release-47570227283/comparisons.tsv",
+        "provenance": "runs/v050-release-47570227283/provenance.tsv",
+        "summary": "runs/v050-release-47570227283/summary.tsv"
+      },
+      "trend_summary": {
+        "order": 7,
+        "payload_scope": "server-fortio-zstd-full-f2",
+        "by_arch": {
+          "amd64": {
+            "artifact_bytes": 6080049,
+            "stub_bytes": 309472,
+            "native_bytes": 6869255,
+            "cold_memfd_startup_p50_ms": 37.233,
+            "cold_cache_startup_p50_ms": 72.255,
+            "warm_auto_startup_p50_ms": 20.614,
+            "max_rss_mib": 1143.24,
+            "http_p50_ms": 0.086,
+            "http_p99_ms": 0.21,
+            "http_qps": 999.48
+          },
+          "arm64": {
+            "artifact_bytes": 5498573,
+            "stub_bytes": 291992,
+            "native_bytes": 6291719,
+            "cold_memfd_startup_p50_ms": 32.054,
+            "cold_cache_startup_p50_ms": 52.035,
+            "warm_auto_startup_p50_ms": 18.809,
+            "max_rss_mib": 1095.82,
+            "http_p50_ms": 0.08,
+            "http_p99_ms": 0.15,
+            "http_qps": 999.48
+          }
+        }
+      }
+    },
+    {
       "run_id": "v050-paired-47335809560",
       "title": "v0.5.0-main Paired CLI Qualification (run 47335809560)",
       "suite_kind": "paired-cli-matrix",

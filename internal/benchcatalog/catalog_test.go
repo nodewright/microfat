@@ -963,7 +963,9 @@ func TestHelpersAndDefaults(t *testing.T) {
 	t.Parallel()
 
 	sources := DefaultReleaseSources()
-	assert.Len(t, sources, 4)
+	assert.Len(t, sources, 5)
+	assert.Equal(t, RunIDV050Release, sources[0].RunID)
+	assert.Equal(t, v050ReleaseOrder, sources[0].Order)
 	assert.Equal(t, 0.0, quantileR7Float64(nil, 0.5))
 	assert.Equal(t, 5.0, quantileR7Float64([]float64{5.0}, 0.5))
 	assert.Equal(t, 1.0, quantileR7Float64([]float64{3.0, 1.0, 2.0}, 0.0))

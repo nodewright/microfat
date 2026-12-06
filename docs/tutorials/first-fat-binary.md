@@ -3,28 +3,28 @@
 This hands-on tutorial walks through installing `microfat`, inspecting host CPU and kernel capabilities, compiling three Go microarchitecture variants (`GOAMD64` or `GOARM64`), packaging them into a single self-dispatching Linux executable, and testing runtime dispatch and diagnostics.
 
 > [!NOTE]
-> **Published Release vs. `main` (`v0.5.0` Pre-Publication):** Published release installers and Homebrew target `v0.4.1` (Format v2 with Go launcher stubs). If you want `v0.5.0` features (`#![no_std]` Rust stubs and opt-in `--format-version 3`), build from a `main` checkout with `task build` as shown below.
+> **Published `v0.5.0` Defaults:** Both the published Homebrew cask and verified standalone installer deliver `v0.5.0` (`#![no_std]` static-musl Rust launcher stubs, `--stub-profile=minimal` / `--format-version 2` default, and opt-in `--stub-profile=full` / `--format-version 3`). If you are upgrading from an older `EpicBlackWolfZ/tap` (`<= v0.4.1`) installation, see [Linux Installation](../installation.md).
 
 ---
 
 ## 1. Install `microfat`
 
-Choose either the latest immutable `v0.4.1` release or a local source build from `main`:
+Choose either the latest immutable `v0.5.0` release or a local source build from `main`:
 
-### Option A: Published `v0.4.1` Release (Homebrew or Verified Installer)
+### Option A: Published `v0.5.0` Release (Homebrew or Verified Installer)
 
 ```bash
 # Homebrew on Linux (amd64 / arm64)
 brew install --cask nodewright/tap/microfat
 
 # Or verified standalone installer (no Go or preinstalled Cosign required)
-curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-  https://raw.githubusercontent.com/nodewright/microfat/v0.4.1/scripts/install.sh | bash -s --
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
+  https://raw.githubusercontent.com/nodewright/microfat/v0.5.0/scripts/install.sh | bash -s --
 ```
 
 See [Linux Installation](../installation.md) if you are upgrading from an older `EpicBlackWolfZ/tap` Homebrew installation.
 
-### Option B: Build from a `main` Source Checkout (`v0.5.0` Pre-Publication)
+### Option B: Build from a Source Checkout
 
 ```bash
 task build
@@ -98,9 +98,9 @@ microfat pack --name hello-fat \
   -o bin/hello-fat
 ```
 
-For ARM64, pass `--arch arm64` with `-v v8.0=... -v v8.2=... -v v9.0=...`. On `v0.5.0` `main`, `--stub-profile=minimal` is the default (`microfat-stub-minimal`) and Format v2 is the default container format.
+For ARM64, pass `--arch arm64` with `-v v8.0=... -v v8.2=... -v v9.0=...`. Starting in `v0.5.0`, `--stub-profile=minimal` is the default (`microfat-stub-minimal`) and Format v2 is the default container format.
 
-### Opt-In `full` Stub & Format v3 Block Deduplication (`main` / Pre-Publication)
+### Opt-In `full` Stub & Format v3 Block Deduplication
 
 To enable `--microfat:*` meta-commands (`--microfat:info`, `--microfat:trim`, `--microfat:prewarm`) and Format v3 block deduplication:
 

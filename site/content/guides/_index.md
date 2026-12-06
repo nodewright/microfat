@@ -8,7 +8,7 @@ sidebar:
 
 Task-oriented operational guides for installing, tuning, optimizing, verifying, and troubleshooting `microfat`.
 
-- [Linux Installation](installation/) — Install `v0.4.1` via Homebrew (`nodewright/tap/microfat`) or the verified standalone installer, plus `EpicBlackWolfZ` -> `nodewright` upgrade steps.
+- [Linux Installation](installation/) — Install `v0.5.0` via Homebrew (`nodewright/tap/microfat`) or the verified standalone installer, plus `EpicBlackWolfZ` -> `nodewright` upgrade steps.
 - [Container Runtime Tuning](runtime-tuning/) — Configure `GOMEMLIMIT`, `GOMAXPROCS`, `MICROFAT_GC_PROFILE`, and standalone `runtimeinit/autoload`.
 - [Advanced Optimizations](advanced-optimizations/) — Profile-guided optimization (`microfat pgo-pack`), shared Zstd dictionaries, and codec policy selection.
 - [Release Verification](release-verification/) — Verify Cosign OIDC signatures, SLSA Build L2 provenance, CycloneDX/SPDX SBOMs, and OpenVEX attestations.
