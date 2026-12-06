@@ -15,11 +15,13 @@ const (
 
 	// SuiteKindPairedCLIMatrix identifies the v0.5.0-main vs v0.4.1 CLI paired matrix.
 	SuiteKindPairedCLIMatrix = "paired-cli-matrix"
-	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.4.1 hosted Fortio server suite.
+	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.5.0 hosted Fortio server suite.
 	SuiteKindReleaseServerSuite = "release-server-suite"
 	// SuiteKindParallelPackMatrix identifies the parallel Pack qualification matrix.
 	SuiteKindParallelPackMatrix = "parallel-pack-matrix"
 
+	// RunIDV050Release is the canonical catalog run_id for the v0.5.0 release server suite.
+	RunIDV050Release = "v050-release-47570227283"
 	// RunIDV050Paired is the canonical catalog run_id for the pre-publication v0.5.0 paired matrix.
 	RunIDV050Paired = "v050-paired-47335809560"
 	// RunIDV041Release is the canonical catalog run_id for the v0.4.1 release server suite.
@@ -57,10 +59,11 @@ const (
 	fileKeyProvenance  = "provenance"
 	colArch            = "arch"
 
-	v030Order = 1
-	v031Order = 2
-	v040Order = 3
-	v041Order = 4
+	v030Order        = 1
+	v031Order        = 2
+	v040Order        = 3
+	v041Order        = 4
+	v050ReleaseOrder = 7
 )
 
 var (
@@ -189,9 +192,24 @@ type Options struct {
 	ReleaseSources        []ReleaseSource
 }
 
-// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.4.1.
+// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.5.0.
 func DefaultReleaseSources() []ReleaseSource {
 	return []ReleaseSource{
+		{
+			RunID:         RunIDV050Release,
+			Title:         "v0.5.0 Release Server Suite (run 47570227283)",
+			ReleaseTag:    "v0.5.0",
+			Order:         v050ReleaseOrder,
+			Commit:        "605aad16389d4ffd1d836ad80594b7d1c48b5830",
+			BaseCommit:    "118fd760d22db272b9e35883928906a2f1705a56",
+			WorkflowRunID: "47570227283",
+			Attempt:       "1",
+			ArchiveName:   "benchmark-evidence-605aad16389d4ffd1d836ad80594b7d1c48b5830-47570227283-1.tar.gz",
+			URL: "https://github.com/nodewright/microfat/releases/download/v0.5.0/" +
+				"benchmark-evidence-605aad16389d4ffd1d836ad80594b7d1c48b5830-47570227283-1.tar.gz",
+			ArchiveSHA256: "f15ecc1557d8c9ccb73e06a6b57ad6fe0c0ae8ad777c12ed5cfa20cd2ecb81e9",
+			Verdict:       "advisory",
+		},
 		{
 			RunID:         RunIDV041Release,
 			Title:         "v0.4.1 Release Server Suite (run 45025185980)",

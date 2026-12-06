@@ -1,0 +1,577 @@
+bundle_id	arch	workload	intensity	baseline	candidate	metric	unit	pairs	median_diff	relative_percent	ci_low	ci_high	significant	status
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	latency_p50	s	20	0.000	0.332	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	latency_p95	s	20	0.000	0.499	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	latency_p99	s	20	0.000	0.231	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	-0.000	-1.486	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-524288.000	-0.061	-6856704.000	3678208.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	-1834538.500	-10.667	-3047308.000	2916440.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.000	0.000	-0.013	0.005	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-0.511	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-0.240	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.629	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-7.944	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	65536.000	0.008	0.000	5607424.000	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	703879.000	4.595	-1069686.000	1465737.500	false	complete
+bundles/00	amd64	cpu	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.002	0.000	-0.017	0.016	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.207	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	0.000	0.244	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	0.000	0.474	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	7.046	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1744896.000	-0.216	-6164480.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-1047503.500	-2.707	-3997727.000	-157273.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.006	0.001	0.002	0.015	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.312	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.337	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-2.308	-0.000	-0.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-5.754	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-196608.000	20119552.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-1557273.000	-2.146	-3819850.500	1852299.500	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.004	0.000	-0.003	0.010	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.435	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	0.525	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	0.355	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	14.702	-0.000	0.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	7473152.000	1.551	-34471936.000	14028800.000	false	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-3032974.500	-13.500	-4594425.500	-1415789.000	true	complete
+bundles/00	amd64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.004	0.000	-0.005	0.012	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	latency_p50	s	20	0.000	1.029	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	latency_p95	s	20	0.000	0.074	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	latency_p99	s	20	-0.000	-0.193	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	3.336	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-5570560.000	-0.739	-12779520.000	2803712.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	startup_ns	ns	20	47357.500	0.263	-3001021.000	1470906.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.004	-0.000	-0.011	0.011	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.459	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	0.000	0.445	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	0.000	0.303	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-4.009	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	131072.000	0.024	0.000	2097152.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	795532.000	4.371	-685225.000	2330295.000	false	complete
+bundles/01	amd64	cpu	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.004	0.000	-0.006	0.011	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.259	-3610560.000	-3610560.000	true	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.195	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-0.090	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	0.000	0.825	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	-0.115	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.385	0.843	0.843	true	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-393216.000	-0.060	-5068800.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-1925776.000	-4.259	-3736766.500	-1504012.000	true	complete
+bundles/01	amd64	cpu	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.004	0.000	-0.003	0.011	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.259	-3610560.000	-3610560.000	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.072	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	0.000	0.549	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	0.000	0.926	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	0.000	2.293	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.385	0.843	0.843	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-1114112.000	27197440.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-5605284.500	-10.665	-7052818.500	-3559509.500	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	-0.000	-0.000	-0.004	0.005	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.259	-3610560.000	-3610560.000	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	-0.000	-0.805	-0.000	-0.000	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	-0.000	-1.199	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	-0.000	-1.043	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	5.939	-0.000	0.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.385	0.843	0.843	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	1769472.000	0.182	-19972096.000	20316160.000	false	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-2463001.000	-10.103	-3927125.500	-977085.500	true	complete
+bundles/01	amd64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	-0.003	-0.000	-0.017	0.008	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-0.671	-0.000	-0.000	true	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-1.682	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	latency_p99	s	20	-0.000	-0.793	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	-0.000	-0.529	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-1703936.000	-0.412	-12255232.000	131072.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	862435.000	5.404	-601274.000	1995856.500	false	complete
+bundles/02	amd64	memory	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.002	0.000	-0.022	0.014	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-1.444	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-2.882	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.819	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-1.180	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	65536.000	0.012	0.000	6619136.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	-129961.500	-0.732	-1528152.000	1628457.000	false	complete
+bundles/02	amd64	memory	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.007	-0.001	-0.031	0.014	false	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.810	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-1.781	-0.000	-0.000	true	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-1.819	-0.000	-0.000	true	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	0.061	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-65536.000	-0.006	-3538944.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	724384.500	1.676	-600429.500	2248601.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.001	0.000	-0.047	0.047	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.131	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.824	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	0.000	2.791	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-0.155	-0.001	0.001	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-65536.000	21274624.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-1227522.000	-2.428	-2831930.500	267284.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.024	0.002	-0.039	0.061	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.800	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	1.309	-0.000	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	2.126	-0.000	0.001	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	1.203	-0.001	0.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	1572864.000	0.183	-7077888.000	14460928.000	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1122834.000	-5.037	-3324502.000	775224.500	false	complete
+bundles/02	amd64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.003	0.000	-0.019	0.039	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	latency_p50	s	20	0.000	0.033	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.027	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	latency_p99	s	20	0.000	1.336	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	-0.000	-2.912	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-9076736.000	-1.558	-24772608.000	7860224.000	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	startup_ns	ns	20	-792112.000	-4.684	-2645269.000	1302775.500	false	complete
+bundles/03	amd64	memory	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.000	-0.000	-0.016	0.011	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-0.165	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	0.000	0.264	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	0.000	2.109	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	0.000	-0.015	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	655360.000	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	-637404.500	-3.606	-1722573.000	400980.500	false	complete
+bundles/03	amd64	memory	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.007	-0.001	-0.016	-0.000	true	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.181	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	0.000	0.682	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.579	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	1.506	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-262144.000	-0.118	-9961472.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-1401359.000	-3.368	-3460170.500	934242.500	false	complete
+bundles/03	amd64	memory	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	-0.000	-0.000	-0.007	0.010	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	0.000	0.330	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.132	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-5.996	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-0.423	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	-65536.000	-0.007	-7045120.000	31868928.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-3093068.500	-3.897	-7998158.500	-28553.500	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.005	0.000	-0.002	0.011	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.562	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	0.373	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	0.437	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	-0.000	-2.146	-0.000	0.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	6258688.000	1.612	-15925248.000	16449536.000	false	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1841275.500	-8.008	-3214758.000	-430495.500	true	complete
+bundles/03	amd64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.002	0.000	-0.008	0.011	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-0.134	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	latency_p95	s	20	0.000	0.002	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	latency_p99	s	20	0.000	0.898	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	10.991	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-16384000.000	-2.447	-25165824.000	5767168.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	330463.500	1.875	-2050190.000	1154442.500	false	complete
+bundles/04	amd64	mixed	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.002	-0.000	-0.006	0.010	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.494	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-0.030	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	0.000	0.356	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-15.483	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	1228800.000	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	995121.500	5.919	-2002626.000	1803383.500	false	complete
+bundles/04	amd64	mixed	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.009	0.001	-0.000	0.014	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.297	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	0.000	0.555	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	0.000	0.022	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	-0.000	-1.568	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-196608.000	-0.028	-8323072.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	65845.000	0.166	-1385533.500	1521426.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	-0.002	-0.000	-0.006	0.006	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.621	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	0.000	0.047	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-0.550	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-2.674	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	0.000	23267328.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-8714843.000	-12.202	-10951070.500	-1225359.000	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.003	0.000	-0.006	0.006	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.760	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	-0.000	-0.236	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	-0.000	-0.296	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	-0.000	-4.727	-0.000	0.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	3215360.000	0.366	-23324672.000	9517056.000	false	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1936930.000	-8.237	-4030958.000	-1315471.500	true	complete
+bundles/04	amd64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.001	0.000	-0.008	0.009	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-0.019	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.593	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	latency_p99	s	20	-0.000	-4.055	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	8.844	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-12713984.000	-1.384	-22413312.000	5257216.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	startup_ns	ns	20	-1254735.500	-6.662	-2173737.500	794277.500	false	complete
+bundles/05	amd64	mixed	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.005	0.001	-0.001	0.012	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.498	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	0.000	0.618	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.394	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	0.000	1.351	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	1703936.000	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	600954.500	3.981	-797736.500	1553367.500	false	complete
+bundles/05	amd64	mixed	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.006	0.001	-0.006	0.012	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.209	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-0.175	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.370	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	-0.000	-15.870	-0.000	-0.000	true	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-65536.000	-0.008	-11796480.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-964368.500	-2.590	-1953116.500	388298.500	false	complete
+bundles/05	amd64	mixed	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.000	0.000	-0.017	0.009	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	0.000	0.323	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.858	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-3.593	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-8.005	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-12288.000	24324096.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-3973193.000	-5.175	-7423161.500	5612832.500	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.003	0.000	-0.007	0.018	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3610560.000	-37.258	-3610560.000	-3610560.000	true	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.067	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	-0.000	-0.975	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	0.618	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	-0.000	-4.222	-0.000	0.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.843	59.384	0.843	0.843	true	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	8454144.000	1.945	-4339712.000	15118336.000	false	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-2169039.000	-9.744	-2633966.500	-60830.000	true	complete
+bundles/05	amd64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.001	0.000	-0.006	0.005	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	latency_p50	s	20	0.000	0.205	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.253	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	latency_p99	s	20	0.000	0.090	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	7.449	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-16187392.000	-1.899	-21626880.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	-462745.000	-3.092	-3744117.000	1081303.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.001	-0.000	-0.017	0.007	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-0.178	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-0.943	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.124	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-6.952	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	131072.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	2173662.000	15.739	-412006.500	3241980.000	false	complete
+bundles/06	arm64	cpu	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.002	-0.000	-0.008	0.005	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.748	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-1.487	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.163	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	-0.000	-1.111	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1869824.000	-0.321	-4653056.000	-65536.000	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-3564336.500	-10.518	-4212041.500	-1653183.000	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.004	0.000	0.000	0.008	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	0.000	0.647	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	0.000	2.587	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	0.000	0.286	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-1.123	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-1345536.000	32309248.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-6157203.500	-9.347	-38218912.500	-1718444.500	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.003	0.000	-0.003	0.011	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	0.102	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	0.582	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	0.120	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	0.993	-0.000	0.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	3473408.000	0.642	-19726336.000	11927552.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-938093.500	-4.818	-1892767.000	773155.000	false	complete
+bundles/06	arm64	cpu	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	-0.001	-0.000	-0.014	0.009	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-0.424	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.564	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	latency_p99	s	20	-0.000	-0.317	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	1.300	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-6356992.000	-1.554	-18327552.000	1245184.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	startup_ns	ns	20	2094635.500	13.988	498446.500	3074853.000	true	complete
+bundles/07	arm64	cpu	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.004	-0.000	-0.013	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-0.056	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	0.000	0.172	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	0.000	0.149	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	0.000	9.006	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	65536.000	0.010	0.000	3473408.000	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	-307576.000	-1.737	-1782635.000	909327.500	false	complete
+bundles/07	arm64	cpu	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.002	-0.000	-0.010	0.002	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.484	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-0.286	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.158	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	5.796	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-2359296.000	-0.636	-7733248.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-2350381.000	-6.646	-3885770.000	-1274267.500	true	complete
+bundles/07	arm64	cpu	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	-0.005	-0.000	-0.009	0.009	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	0.000	0.006	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.174	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-0.146	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	0.000	3.591	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-196608.000	29818880.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-35591195.500	-35.821	-51853103.000	-4414846.500	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	-0.005	-0.001	-0.015	0.002	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	-0.000	-0.152	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	0.100	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	0.198	-0.000	0.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	11.585	0.000	0.000	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	6217728.000	1.797	-20340736.000	11403264.000	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-619744.500	-2.786	-1989386.500	383582.500	false	complete
+bundles/07	arm64	cpu	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.001	0.000	-0.008	0.012	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	latency_p50	s	20	0.000	0.328	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.243	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	latency_p99	s	20	0.000	1.802	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	2.586	0.000	0.000	true	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-3276800.000	-0.631	-12845056.000	4587520.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	-199343.500	-1.360	-644416.000	1004578.500	false	complete
+bundles/08	arm64	memory	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.011	0.001	-0.015	0.024	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.107	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-1.696	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.180	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	0.000	0.054	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	262144.000	0.030	0.000	983040.000	false	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	1229056.500	7.875	99067.000	2183576.000	true	complete
+bundles/08	arm64	memory	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.012	0.001	-0.013	0.023	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.175	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-1.292	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.713	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	0.344	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1441792.000	-0.160	-8671232.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-2826419.000	-8.085	-3821635.500	-417782.000	true	complete
+bundles/08	arm64	memory	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.005	0.001	-0.047	0.019	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.112	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	0.000	2.323	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-1.211	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	0.000	0.053	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-4147200.000	24248320.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-8484989.500	-13.676	-40803285.500	981111.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.004	0.000	-0.003	0.014	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	-0.000	-0.569	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	-0.000	-5.964	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	-0.000	-1.363	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	0.305	-0.000	0.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	7536640.000	2.383	-3735552.000	15138816.000	false	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1477277.500	-6.884	-2468539.500	-521514.500	true	complete
+bundles/08	arm64	memory	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	0.005	0.000	-0.011	0.018	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-1.574	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-1.429	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	latency_p99	s	20	0.000	9.554	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	0.605	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-3801088.000	-0.616	-11356160.000	7864320.000	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	startup_ns	ns	20	-642061.500	-3.816	-3095044.500	1305761.500	false	complete
+bundles/09	arm64	memory	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.005	0.000	-0.001	0.010	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.070	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-0.311	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-4.034	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-2.317	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	196608.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	-193296.000	-1.209	-1208755.500	1329517.000	false	complete
+bundles/09	arm64	memory	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	0.002	0.000	-0.004	0.010	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.264	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-0.363	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.750	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	1.625	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1114112.000	-0.225	-6160384.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-2018322.000	-6.010	-3835184.500	-230487.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	-0.001	-0.000	-0.010	0.007	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.220	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-1.687	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	-0.000	-3.677	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-3.284	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-524288.000	30867456.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-4844301.000	-6.314	-7469957.500	-2105165.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.002	0.000	-0.015	0.011	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	0.000	1.484	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	1.401	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	0.000	8.620	0.000	0.000	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	0.000	0.514	-0.000	0.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	65536.000	0.006	-10158080.000	6356992.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1693728.500	-8.513	-4029769.500	135817.000	false	complete
+bundles/09	arm64	memory	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	-0.004	-0.000	-0.011	0.006	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	latency_p50	s	20	0.000	0.033	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	latency_p95	s	20	0.000	0.073	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	latency_p99	s	20	0.000	0.450	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	7.592	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-4521984.000	-0.651	-10551296.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	startup_ns	ns	20	-1086805.000	-7.097	-3336979.000	190229.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-generic	head-native-generic	throughput_qps	requests/s	20	0.002	0.000	-0.004	0.010	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p50	s	20	0.000	0.019	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-0.042	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-0.082	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	latency_p99.9	s	20	0.000	2.159	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	3014656.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	startup_ns	ns	20	39569.000	0.483	-648512.500	1722483.000	false	complete
+bundles/10	arm64	mixed	heavy	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.003	-0.000	-0.007	0.009	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p50	s	20	-0.000	-0.086	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p95	s	20	-0.000	-0.176	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p99	s	20	0.000	0.002	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	-0.000	-7.025	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1189888.000	-0.188	-7143424.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-914217.500	-2.634	-2289230.500	967443.500	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.004	0.000	0.001	0.012	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	-0.000	-0.045	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	-0.000	-0.118	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	0.000	0.141	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-5.989	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-1052672.000	27697152.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-1999897.500	-4.441	-4884444.500	-589738.000	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	0.002	0.000	-0.003	0.016	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	-0.000	-0.109	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	0.000	0.039	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	-0.000	-0.687	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	-0.000	-4.416	-0.000	0.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	3475456.000	0.646	-5046272.000	10590208.000	false	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-715145.000	-3.261	-2483823.500	-93545.500	true	complete
+bundles/10	arm64	mixed	heavy	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	-0.002	-0.000	-0.008	0.005	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	latency_p50	s	20	-0.000	-0.163	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	latency_p95	s	20	-0.000	-0.932	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	latency_p99	s	20	-0.000	-1.840	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	latency_p99.9	s	20	0.000	12.137	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	peak_rss_bytes	bytes	20	-9502720.000	-0.940	-19791872.000	9646080.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	startup_ns	ns	20	442437.000	2.580	-1619247.500	1796552.500	false	complete
+bundles/11	arm64	mixed	standard	base-native-generic	head-native-generic	throughput_qps	requests/s	20	-0.004	-0.000	-0.014	0.002	false	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	artifact_bytes	bytes	20	0.000	0.000	0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	latency_p50	s	20	-0.000	-0.806	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	latency_p95	s	20	-0.000	-1.379	-0.000	-0.000	true	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	latency_p99	s	20	-0.000	-1.916	-0.000	-0.000	true	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	latency_p99.9	s	20	-0.000	-19.631	-0.000	-0.000	true	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	peak_rss_bytes	bytes	20	0.000	0.000	0.000	3745792.000	false	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	startup_ns	ns	20	-85726.500	-0.585	-552964.000	1230228.500	false	complete
+bundles/11	arm64	mixed	standard	base-native-specialized	head-native-specialized	throughput_qps	requests/s	20	-0.001	-0.000	-0.017	0.015	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p50	s	20	0.000	0.292	0.000	0.000	true	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p95	s	20	0.000	1.041	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p99	s	20	-0.000	-0.037	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	latency_p99.9	s	20	0.000	14.325	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	peak_rss_bytes	bytes	20	-1179648.000	-0.129	-4925440.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	startup_ns	ns	20	-640160.500	-1.820	-4022425.000	1151984.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-memfd	head-fat-memfd	throughput_qps	requests/s	20	0.006	0.001	-0.007	0.009	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p50	s	20	0.000	0.839	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p95	s	20	0.000	0.419	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99	s	20	0.000	0.953	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	latency_p99.9	s	20	-0.000	-3.558	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	peak_rss_bytes	bytes	20	0.000	0.000	-2686976.000	31457280.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	startup_ns	ns	20	-3217373.000	-5.478	-7053831.500	2488593.500	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-cold	head-fat-cache-cold	throughput_qps	requests/s	20	-0.001	-0.000	-0.007	0.006	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	artifact_bytes	bytes	20	-3312648.000	-37.596	-3312648.000	-3312648.000	true	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	extraction_peak_bytes	bytes	0	0.000		0.000	0.000	false	inconclusive
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p50	s	20	-0.000	-0.675	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p95	s	20	-0.000	-1.143	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99	s	20	-0.000	-1.127	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	latency_p99.9	s	20	-0.000	-10.728	-0.000	0.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	packaging_ratio	ratio	20	0.860	60.246	0.860	0.860	true	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	peak_rss_bytes	bytes	20	5308416.000	1.209	-24379392.000	19005440.000	false	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	startup_ns	ns	20	-1606972.000	-7.804	-3437638.500	-608517.000	true	complete
+bundles/11	arm64	mixed	standard	base-fat-cache-warm	head-fat-cache-warm	throughput_qps	requests/s	20	-0.001	-0.000	-0.009	0.004	false	complete

@@ -8,6 +8,10 @@ Updated 2026-12-04: v0.5.0 source implementation, native paired qualification ev
 research archival ([#539](https://github.com/nodewright/microfat/issues/539)) are integrated on `main`;
 final release qualification, draft publication, and public acceptance remain tracked in
 [#540](https://github.com/nodewright/microfat/issues/540).
+Updated 2026-12-06: v0.5.0 passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
+and advisory scan gates and was published immutable (`470682664`). Independently reviewed public
+archive audits and clean native bootstrap checks passed, the authenticated v0.5.0 Homebrew recipe
+is merged, and final combined public installer/tap acceptance passed on both native architectures.
 Updated 2026-12-05: Diátaxis GitHub Pages documentation portal (`ADR-0015`, `ADR-0016`, `SPEC-0011`,
 Mermaid pan-zoom inspector, and 4-mode Multi-Run Benchmark Explorer), `runtimeinfo` Format v3 and SLSA/OpenVEX
 hardening, and `ubuntu-26.04` / pinned toolchain completion (`task lint-pins`) are integrated on `main`.
@@ -15,8 +19,15 @@ GitHub Projects track remaining planning, benchmark, and research scope; GitHub 
 
 ## Current baseline
 
-[v0.4.1](https://github.com/nodewright/microfat/releases/tag/v0.4.1) is the latest published
-release, published on 2026-11-22 at 15:31:10 UTC as immutable release `454465507` from source
+[v0.5.0](https://github.com/nodewright/microfat/releases/tag/v0.5.0) is the latest published
+release, published on 2026-12-06 at 00:16:02 UTC as immutable release `470682664` from source
+`605aad16389d4ffd1d836ad80594b7d1c48b5830`, built with Go 1.27.4 and Rust 1.100.1. Its
+[acceptance record](releases/v0.5.0.md#release-acceptance) separates signed-candidate qualification,
+hosted measurements, SLSA/OpenVEX verification, publication, advisory scan, archive audit, and public
+installer/tap results.
+
+[v0.4.1](https://github.com/nodewright/microfat/releases/tag/v0.4.1) was published on
+2026-11-22 at 15:31:10 UTC as immutable release `454465507` from source
 `118fd760d22db272b9e35883928906a2f1705a56`, built with Go 1.27.4. Its
 [acceptance record](releases/v0.4.1.md#release-acceptance) separates source CI, signed-candidate
 qualification, hosted measurements, publication, advisory scan and public installer/tap results.
@@ -75,7 +86,7 @@ added ShellCheck. They are merged into `main`; they are not new work to implemen
 | [v0.3.1](releases/v0.3.1.md) | Installer/dictionary corrections and dependency/toolchain updates | New binary formats and dedicated-hardware certification |
 | [v0.4.0](releases/v0.4.0.md) | Observability, Format v2 migration and evidence-backed cold-cache improvements | Arbitrary latency targets and dedicated-hardware availability |
 | [v0.4.1](releases/v0.4.1.md) | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
-| [v0.5.0](releases/v0.5.0.md) | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance (source integrated; qualification in [#540](https://github.com/nodewright/microfat/issues/540)) | Public `v0.5.0` tag, signed draft qualification, and native tap/installer acceptance |
+| [v0.5.0](releases/v0.5.0.md) | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
 migration must not hold a known runtime fix. Work can proceed independently where dependencies
@@ -243,9 +254,9 @@ block-deduplicated container coexistence (`--format-version 3`, Format v2 defaul
 [ADR-0014](adr/ADR-0014-format-v3-block-deduplicated-container-with-v2-coexistence.md) and
 [SPEC-0010](specs/SPEC-0010-format-v3-container.md)), docs-as-code governance (`ADR-0012`), mandatory
 multi-toolchain formal verification ([Verification Ledger](verification/README.md)), and SLSA / BSI TR-03183-2 /
-OpenVEX supply-chain compliance ahead of [#540](https://github.com/nodewright/microfat/issues/540) release qualification.
+OpenVEX supply-chain compliance, published immutable in [#540](https://github.com/nodewright/microfat/issues/540).
 See [the v0.5.0 paired native qualification results](benchmarks/v050-paired-results.md) and
-[the v0.5.0 release notes](releases/v0.5.0.md).
+[the v0.5.0 release notes](releases/v0.5.0.md#release-acceptance).
 
 | Scope | Issues |
 | --- | --- |
@@ -257,11 +268,12 @@ See [the v0.5.0 paired native qualification results](benchmarks/v050-paired-resu
 | Format/stub hardening, `inspect --buildinfo`, `extract`, standalone `sbom`, `runtimeinit.Executable()`, `runtimeinfo` Format v3, Rust `EINTR`/`O(1)` bitset, `native` CPU policy, and live memfd ceiling | [#516](https://github.com/nodewright/microfat/issues/516)–[#522](https://github.com/nodewright/microfat/issues/522), [#573](https://github.com/nodewright/microfat/issues/573), [#659](https://github.com/nodewright/microfat/pull/659) |
 | TLS 1.3 + NIST CAVP SHA-256, CodeQL Rust, SLSA provenance (OpenVEX), Scorecard, license audit, BSI SBOM/OpenVEX, namespace migration, `ubuntu-26.04` / `task lint-pins`, and module/dupl gates | [#536](https://github.com/nodewright/microfat/issues/536), [#538](https://github.com/nodewright/microfat/issues/538), [#542](https://github.com/nodewright/microfat/issues/542), [#544](https://github.com/nodewright/microfat/issues/544)–[#546](https://github.com/nodewright/microfat/issues/546), [#572](https://github.com/nodewright/microfat/issues/572), [#620](https://github.com/nodewright/microfat/issues/620), [#630](https://github.com/nodewright/microfat/issues/630), [#640](https://github.com/nodewright/microfat/issues/640), [#658](https://github.com/nodewright/microfat/pull/658), [#659](https://github.com/nodewright/microfat/pull/659) |
 | Canonical hosted `amd64`/`arm64` paired benchmarks (`opt-in` Format v3) and `v3lab` prototype archival | [#537](https://github.com/nodewright/microfat/issues/537), [#539](https://github.com/nodewright/microfat/issues/539), [#642](https://github.com/nodewright/microfat/pull/642), [#644](https://github.com/nodewright/microfat/pull/644) |
-| Signed draft qualification, immutable `v0.5.0` publication, and native installer/Homebrew acceptance | [#540](https://github.com/nodewright/microfat/issues/540) *(open release step)* |
+| Signed draft qualification, immutable `v0.5.0` publication, and native installer/Homebrew acceptance | [#540](https://github.com/nodewright/microfat/issues/540) |
 
-Exit: all source, formal-proof, conformance, coverage (`>= 95%`), hosted paired benchmark, and `v3lab` cleanup gates
-are met on `main`; `v0.5.0` remains unpublished until [#540](https://github.com/nodewright/microfat/issues/540) completes signed
-draft qualification, immutable release publication, and native `amd64`/`arm64` public installer and Homebrew tap acceptance.
+Exit: all source, formal-proof, conformance, coverage (`>= 95%`), hosted paired benchmark, `v3lab` cleanup,
+signed draft qualification, immutable `v0.5.0` publication (`470682664`), and native `amd64`/`arm64`
+public installer and Homebrew tap acceptance gates are complete; see the
+[v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance).
 
 ## Research / uncommitted
 

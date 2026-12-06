@@ -23,15 +23,15 @@ relative paths, mismatching bytes and nonexecutable tools fail. Ambient `COSIGN_
 options are removed before verification. Same-UID and privileged malicious writers remain outside
 this boundary.
 
-The `v0.5.0` bootstrap is fixed to helper release `v0.5.0`. Once published immutable, it authenticates
-that release's checksum file with Cosign (under `nodewright/microfat`), verifies
+The `v0.5.0` bootstrap is fixed to immutable helper release `v0.5.0`. It authenticates that
+release's checksum file with Cosign (under `nodewright/microfat`), verifies
 `microfat-install_0.5.0_linux_<arch>`, and executes only the authenticated helper.
 Immutable `v0.3.0`, `v0.3.1`, `v0.4.0`, and `v0.4.1` bootstraps retain their original helper pins (`EpicBlackWolfZ/microfat`).
 Each bootstrap's helper version is independent of the requested product release and can install supported
 historical archives. A versioned bootstrap is usable only after its pinned helper release is published;
 an unsigned snapshot proves packaging, not publisher authentication.
-The [v0.4.1 acceptance record](releases/v0.4.1.md#release-acceptance) remains the latest published
-acceptance record until `v0.5.0` completes draft-first qualification and publication ([#540](https://github.com/nodewright/microfat/issues/540)).
+The [v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance) is the latest published
+acceptance record.
 
 ## Exact product release policy
 
