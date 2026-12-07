@@ -21,14 +21,33 @@ use microfat_stub_runtime::telemetry::push_json_escaped;
 
 use crate::ParsedFullIndex;
 
+const FLAG_INFO: &[u8] = b"--microfat:info";
 const FLAG_INFO_JSON: &[u8] = b"--microfat:info=json";
+const FLAG_INFO_PREFIX: &[u8] = b"--microfat:info=";
 
 pub fn has_json_flag(args: &[&[u8]]) -> bool {
     args.iter().any(|&a| a == b"--json" || a == b"-json")
 }
 
-pub fn is_info_json(arg1: &[u8], rest_args: &[&[u8]]) -> bool {
-    arg1 == FLAG_INFO_JSON || has_json_flag(rest_args)
+pub fn parse_info_json(arg1: &[u8], rest_args: &[&[u8]]) -> Result<bool, alloc::string::String> {
+    if arg1 == FLAG_INFO {
+        return Ok(has_json_flag(rest_args));
+    }
+    if arg1 == FLAG_INFO_JSON {
+        return Ok(true);
+    }
+    if let Some(val) = arg1.strip_prefix(FLAG_INFO_PREFIX) {
+        return Err(crate::join_strs(&[
+            "invalid --microfat:info format \"",
+            &crate::lossy(val),
+            "\": expected \"json\"",
+        ]));
+    }
+    Err(crate::join_strs(&[
+        "unrecognized --microfat:info invocation \"",
+        &crate::lossy(arg1),
+        "\"",
+    ]))
 }
 
 fn push_u64(out: &mut Vec<u8>, v: u64) {
@@ -959,5 +978,18 @@ mod tests {
         );
         assert_eq!(tiny_plan.gomemlimit, b"0B");
         assert_eq!(tiny_plan.constraining_limit, "max");
+    }
+
+    #[test]
+    fn parse_info_json_accepts_valid_and_rejects_unknown_format() {
+        assert_eq!(parse_info_json(b"--microfat:info", &[]), Ok(false));
+        assert_eq!(parse_info_json(b"--microfat:info", &[b"--json"]), Ok(true));
+        assert_eq!(parse_info_json(b"--microfat:info=json", &[]), Ok(true));
+        let err = parse_info_json(b"--microfat:info=bogus", &[])
+            .expect_err("unknown info format must fail");
+        assert!(err.contains("invalid --microfat:info format"));
+        let empty_err =
+            parse_info_json(b"--microfat:info=", &[]).expect_err("empty info format must fail");
+        assert!(empty_err.contains("invalid --microfat:info format"));
     }
 }

@@ -363,6 +363,66 @@ mod tests {
         assert_eq!(app2, Some("force_level"));
         assert_eq!(tok2, Some(b"v2".as_slice()));
     }
+
+    #[test]
+    fn arm64_disable_variants_honors_all_16_ranks_independently_of_order() {
+        use crate::microarch::{should_replace_variant_with_policy, ARM_LVL_V8_0};
+
+        let arm_all = HostCaps::Arm64(u16::MAX);
+        // 9 distinct ranks: v8.0 last vs first must both exclude v8.0
+        for list in [
+            b"v8.1,v8.2,v8.3,v8.4,v8.5,v8.6,v8.7,v8.8,v8.0".as_slice(),
+            b"v8.0,v8.1,v8.2,v8.3,v8.4,v8.5,v8.6,v8.7,v8.8".as_slice(),
+            b"v8.1,v8.1,v8.2,v8.3,v8.4,v8.5,v8.6,v8.7,v8.8,v8.0,v8.0".as_slice(),
+        ] {
+            let (p, app, _) =
+                resolve_selection_policy_bounds(arm_all, None, None, Some(list), None, None, false);
+            assert_eq!(app, Some("disable_variants"));
+            assert!(p.is_disabled(80), "v8.0 must be disabled in list");
+            assert!(
+                !should_replace_variant_with_policy(None, 80, HostCaps::Arm64(ARM_LVL_V8_0), &p),
+                "sole bundled v8.0 must be excluded"
+            );
+            assert!(
+                should_replace_variant_with_policy(None, 89, arm_all, &p),
+                "allowed v8.9 must remain selectable"
+            );
+        }
+
+        // All 16 ARM64 ranks excluded (with duplicates) -> every rank disabled
+        let all_16 = b"v9.5,v9.4,v9.3,v9.2,v9.1,v9.0,v8.9,v8.8,v8.7,v8.6,v8.5,v8.4,v8.3,v8.2,v8.1,v8.0,v9.5,v8.0";
+        let (p_all, _, _) = resolve_selection_policy_bounds(
+            arm_all,
+            None,
+            None,
+            Some(all_16.as_slice()),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(p_all.disabled_len, 16);
+        for r in 80..=95u8 {
+            assert!(p_all.is_disabled(r), "rank {r} must be disabled");
+            assert!(!should_replace_variant_with_policy(
+                None, r, arm_all, &p_all
+            ));
+        }
+
+        // 15 excluded, leaving only v8.0 allowed
+        let fifteen = b"v9.5,v9.4,v9.3,v9.2,v9.1,v9.0,v8.9,v8.8,v8.7,v8.6,v8.5,v8.4,v8.3,v8.2,v8.1";
+        let (p_15, _, _) = resolve_selection_policy_bounds(
+            arm_all,
+            None,
+            None,
+            Some(fifteen.as_slice()),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(p_15.disabled_len, 15);
+        assert!(!p_15.is_disabled(80));
+        assert!(should_replace_variant_with_policy(None, 80, arm_all, &p_15));
+    }
 }
 
 #[cfg(kani)]

@@ -188,7 +188,33 @@ fn push_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(format_u64_decimal(v, &mut buf));
 }
 
-fn emit_prewarm_json(app_name: &[u8], cache_dir: &[u8], results: &[PrewarmResultItem<'_>]) {
+fn format_prewarm_json(
+    app_name: &[u8],
+    cache_dir: &[u8],
+    results: &[PrewarmResultItem<'_>],
+) -> Result<Vec<u8>, String> {
+    if core::str::from_utf8(app_name).is_err() {
+        return Err(String::from(
+            "cannot encode non-UTF-8 value in prewarm JSON output: /app_name",
+        ));
+    }
+    if core::str::from_utf8(cache_dir).is_err() {
+        return Err(String::from(
+            "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
+        ));
+    }
+    for r in results {
+        if core::str::from_utf8(r.level).is_err() {
+            return Err(String::from(
+                "cannot encode non-UTF-8 value in prewarm JSON output: /results/level",
+            ));
+        }
+        if core::str::from_utf8(&r.cached_path).is_err() {
+            return Err(String::from(
+                "cannot encode non-UTF-8 path in prewarm JSON output: /results/cached_path",
+            ));
+        }
+    }
     let mut out = Vec::with_capacity(512 + results.len() * 256);
     out.extend_from_slice(b"{\n  \"event\": \"prewarm\",\n  \"timestamp_unix_nano\": ");
     push_u64(&mut out, realtime_ns() as u64);
@@ -233,7 +259,17 @@ fn emit_prewarm_json(app_name: &[u8], cache_dir: &[u8], results: &[PrewarmResult
         out.extend_from_slice(b"\n    }");
     }
     out.extend_from_slice(b"\n  ]\n}\n");
+    Ok(out)
+}
+
+fn emit_prewarm_json(
+    app_name: &[u8],
+    cache_dir: &[u8],
+    results: &[PrewarmResultItem<'_>],
+) -> Result<(), String> {
+    let out = format_prewarm_json(app_name, cache_dir, results)?;
     write_stdout(&out);
+    Ok(())
 }
 
 fn log_json_requested() -> bool {
@@ -267,6 +303,11 @@ pub fn run_prewarm(
     if verify_only {
         let (dir_fd, cache_dir) = resolve_existing_cache_dir_for_verify(euid)
             .map_err(|err| crate::join_strs(&["resolving cache directory: ", err.msg()]))?;
+        if emit_json && core::str::from_utf8(&cache_dir).is_err() {
+            return Err(String::from(
+                "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
+            ));
+        }
         let mut results = Vec::with_capacity(targets.len());
         let mut all_valid = true;
         for &idx in &targets {
@@ -305,7 +346,7 @@ pub fn run_prewarm(
             });
         }
         if emit_json {
-            emit_prewarm_json(index.app_name(), &cache_dir, &results);
+            emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
         } else {
             for r in &results {
                 let mut line = Vec::with_capacity(192);
@@ -344,6 +385,11 @@ pub fn run_prewarm(
     check_prewarm_admission(index, &targets)?;
     let (dir_fd, cache_dir) = resolve_or_create_cache_dir_with_path(euid)
         .map_err(|err| crate::join_strs(&["resolving cache directory: ", err.msg()]))?;
+    if emit_json && core::str::from_utf8(&cache_dir).is_err() {
+        return Err(String::from(
+            "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
+        ));
+    }
 
     let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
     let mut results = Vec::with_capacity(targets.len());
@@ -440,7 +486,7 @@ pub fn run_prewarm(
     }
 
     if emit_json {
-        emit_prewarm_json(index.app_name(), &cache_dir, &results);
+        emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
     } else {
         for r in &results {
             let mut line = Vec::with_capacity(192);
@@ -657,5 +703,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_prewarm_json_rejects_non_utf8_and_roundtrips_unicode_and_escapes() {
+        let valid_item = PrewarmResultItem {
+            level: b"v3",
+            sha256_hex: [b'a'; 64],
+            uncompressed_size: 4096,
+            cached_path: "/tmp/cache-日本語-\"q\"\\x/aaa".as_bytes().to_vec(),
+            already_cached: true,
+            decompression_us: 0,
+            valid: true,
+            status: "already_cached",
+            error: "",
+        };
+        let encoded = format_prewarm_json(
+            b"demo",
+            "/tmp/cache-日本語-\"q\"\\x".as_bytes(),
+            &[valid_item],
+        )
+        .expect("valid UTF-8 Unicode path with quotes/backslashes must encode");
+        let text = core::str::from_utf8(&encoded).expect("output must be strict UTF-8");
+        assert!(text.contains("cache-日本語-\\\"q\\\"\\\\x"));
+
+        let bad_dir = b"/tmp/cache-\xff";
+        let bad_item = PrewarmResultItem {
+            level: b"v3",
+            sha256_hex: [b'a'; 64],
+            uncompressed_size: 4096,
+            cached_path: b"/tmp/cache-\xff/aaa".to_vec(),
+            already_cached: false,
+            decompression_us: 10,
+            valid: true,
+            status: "extracted",
+            error: "",
+        };
+        let err = format_prewarm_json(b"demo", bad_dir, &[bad_item])
+            .expect_err("non-UTF-8 cache_dir must fail closed");
+        assert!(err.contains("/cache_dir"));
     }
 }

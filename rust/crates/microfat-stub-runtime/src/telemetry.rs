@@ -51,9 +51,9 @@ pub fn realtime_ns() -> i64 {
     }
 }
 
-pub fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+fn push_json_escaped_str(out: &mut Vec<u8>, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &b in bytes {
+    for &b in s.as_bytes() {
         match b {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -66,6 +66,28 @@ pub fn push_json_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
                 out.push(HEX[(b & 0x0f) as usize]);
             }
             _ => out.push(b),
+        }
+    }
+}
+
+pub fn push_json_escaped(out: &mut Vec<u8>, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match core::str::from_utf8(bytes) {
+            Ok(valid) => {
+                push_json_escaped_str(out, valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(valid) = core::str::from_utf8(&bytes[..valid_len]) {
+                        push_json_escaped_str(out, valid);
+                    }
+                }
+                out.extend_from_slice(b"\\ufffd");
+                let skip = err.error_len().unwrap_or(bytes.len() - valid_len);
+                bytes = &bytes[valid_len + skip..];
+            }
         }
     }
 }
@@ -543,5 +565,27 @@ mod tests {
             reentrant_stderr,
             "[microfat] error: fatal allocation failure\n"
         );
+    }
+
+    #[test]
+    fn push_json_escaped_always_emits_valid_utf8() {
+        let mut out = Vec::new();
+        push_json_escaped(&mut out, "日本語-\"q\"\\b\n".as_bytes());
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            "日本語-\\\"q\\\"\\\\b\\n"
+        );
+
+        out.clear();
+        push_json_escaped(&mut out, b"bad-\xff-tail");
+        assert_eq!(core::str::from_utf8(&out).unwrap(), "bad-\\ufffd-tail");
+
+        out.clear();
+        push_json_escaped(&mut out, b"trunc-\xe2\x82");
+        assert_eq!(core::str::from_utf8(&out).unwrap(), "trunc-\\ufffd");
+
+        out.clear();
+        push_json_escaped(&mut out, b"\xff\xfe");
+        assert_eq!(core::str::from_utf8(&out).unwrap(), "\\ufffd\\ufffd");
     }
 }
