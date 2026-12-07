@@ -388,3 +388,64 @@ func TestRuntimeInfoResolveVerifiedExecutableFormatV3(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeInfoCgroupHighAndMaxTelemetry(t *testing.T) {
+	t.Parallel()
+	reporter, fat := runtimeInfoProducts(t)
+
+	const (
+		mem512MiB = int64(512 * 1024 * 1024)
+		mem256MiB = int64(256 * 1024 * 1024)
+	)
+
+	// 1. Subprocess runtimeinfo.Read() verification for all three memory.max / memory.high shapes (#683).
+	t.Run("HighLessThanMax", func(t *testing.T) {
+		t.Parallel()
+		snap := runRuntimeInfoReporter(t, reporter, runtimeInfoEnvironment(t,
+			"MICROFAT_CGROUP_VERSION=2",
+			"MICROFAT_CGROUP_LIMIT_BYTES=536870912",
+			"MICROFAT_CGROUP_HIGH_BYTES=268435456",
+			"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES=268435456",
+		))
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.MemoryLimitBytes, mem512MiB)
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.MemoryHighBytes, mem256MiB)
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.EffectiveMemoryLimitBytes, mem256MiB)
+	})
+
+	t.Run("HighOnlyWhenMaxUnlimited", func(t *testing.T) {
+		t.Parallel()
+		snap := runRuntimeInfoReporter(t, reporter, runtimeInfoEnvironment(t,
+			"MICROFAT_CGROUP_VERSION=2",
+			"MICROFAT_CGROUP_HIGH_BYTES=268435456",
+			"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES=268435456",
+		))
+		assert.Equal(t, runtimeinfo.StatusMissing, snap.Launcher.Cgroup.MemoryLimitBytes.Status)
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.MemoryHighBytes, mem256MiB)
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.EffectiveMemoryLimitBytes, mem256MiB)
+	})
+
+	t.Run("MaxOnlyWhenHighUnlimited", func(t *testing.T) {
+		t.Parallel()
+		snap := runRuntimeInfoReporter(t, reporter, runtimeInfoEnvironment(t,
+			"MICROFAT_CGROUP_VERSION=2",
+			"MICROFAT_CGROUP_LIMIT_BYTES=536870912",
+			"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES=536870912",
+		))
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.MemoryLimitBytes, mem512MiB)
+		assert.Equal(t, runtimeinfo.StatusMissing, snap.Launcher.Cgroup.MemoryHighBytes.Status)
+		assertRuntimeInfoField(t, snap.Launcher.Cgroup.EffectiveMemoryLimitBytes, mem512MiB)
+	})
+
+	// 2. Both minimal and full Rust launchers scrub spoofed ambient MICROFAT_CGROUP_HIGH_BYTES.
+	for _, profile := range []string{launcherFullProfile, launcherMinimalProfile} {
+		t.Run("ScrubsSpoofedHighBytes/"+profile, func(t *testing.T) {
+			t.Parallel()
+			cacheDir := filepath.Join(t.TempDir(), "cache")
+			env := stubInfoProcessEnvironment(cacheDir, "MICROFAT_CGROUP_HIGH_BYTES=99999")
+			snap := runRuntimeInfoReporter(t, fat[profile], env)
+			if snap.Launcher.Cgroup.MemoryHighBytes.Status == runtimeinfo.StatusPresent {
+				assert.NotEqual(t, int64(99999), snap.Launcher.Cgroup.MemoryHighBytes.Value)
+			}
+		})
+	}
+}

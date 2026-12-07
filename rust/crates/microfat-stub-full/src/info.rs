@@ -256,10 +256,7 @@ fn build_candidate_plan(
 
     let mut computed_gomemlimit: Option<i64> = None;
     if let Some(ceiling) = lim.effective_memory_limit {
-        if ceiling == 0 {
-            plan.gomemlimit = b"0B".to_vec();
-            plan.constraining_limit = lim.constraining_limit();
-        } else {
+        if ceiling >= 0 {
             let adj_limit = retained_memory_limit(ceiling, retained_bytes);
             if let Some(budget) =
                 compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
@@ -270,6 +267,10 @@ fn build_candidate_plan(
                 push_u64(&mut tmp, budget as u64);
                 tmp.push(b'B');
                 plan.gomemlimit = tmp;
+                let cl = lim.constraining_limit();
+                plan.constraining_limit = if cl.is_empty() { "max" } else { cl };
+            } else if adj_limit < UNLIMITED_CGROUP_V1_THRESHOLD {
+                plan.gomemlimit = b"0B".to_vec();
                 let cl = lim.constraining_limit();
                 plan.constraining_limit = if cl.is_empty() { "max" } else { cl };
             }
@@ -886,5 +887,77 @@ mod tests {
         out.clear();
         push_quota(&mut out, 200_000, 100_000);
         assert_eq!(&out, b"2");
+    }
+
+    #[test]
+    fn info_tuning_plan_emits_zero_gomemlimit_when_retained_exhausts_ceiling() {
+        let lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(64 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(64 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let plan = build_candidate_plan(
+            &[],
+            64 * 1024 * 1024,
+            Some(lim),
+            true,
+            "memfd",
+            "enabled",
+            CpuPolicy::Native,
+        );
+        assert_eq!(plan.gomemlimit, b"0B");
+        assert_eq!(plan.gomemlimit_bytes, 0);
+        assert_eq!(plan.constraining_limit, "max");
+        assert_eq!(plan.env_gomemlimit.value, b"0B");
+
+        // Zero memory.high with unlimited or larger memory.max must report constraining_limit = "high".
+        for mem_max in [None, Some(512 * 1024 * 1024)] {
+            let high_zero = CgroupLimits {
+                version: 2,
+                memory_limit: mem_max,
+                memory_high: Some(0),
+                effective_memory_limit: Some(0),
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            };
+            let high_plan = build_candidate_plan(
+                &[],
+                0,
+                Some(high_zero),
+                true,
+                "cache",
+                "enabled",
+                CpuPolicy::Native,
+            );
+            assert_eq!(high_plan.gomemlimit, b"0B");
+            assert_eq!(high_plan.constraining_limit, "high");
+        }
+
+        // Tiny positive remaining budget (1 byte) whose ratio floors to 0 must also report 0B.
+        let tiny_lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(1),
+            memory_high: None,
+            effective_memory_limit: Some(1),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let tiny_plan = build_candidate_plan(
+            &[],
+            0,
+            Some(tiny_lim),
+            true,
+            "cache",
+            "enabled",
+            CpuPolicy::Native,
+        );
+        assert_eq!(tiny_plan.gomemlimit, b"0B");
+        assert_eq!(tiny_plan.constraining_limit, "max");
     }
 }

@@ -7,7 +7,7 @@ use microfat_stub_core::cgroup::{
     compute_gomaxprocs, compute_gomemlimit, parse_byte_size_i64, parse_gc_profile, parse_ratio_bps,
     parse_runtime_memory_limit, profile_default_ratio_bps, resolve_cpu_policy,
     resolve_profile_gogc, retained_memory_limit, CpuPolicy, GcProfile, GogcOutcome,
-    DEFAULT_MIN_HEADROOM_BYTES,
+    DEFAULT_MIN_HEADROOM_BYTES, UNLIMITED_CGROUP_V1_THRESHOLD,
 };
 use microfat_stub_core::microarch::{highest_arm64_level_str, HostCaps, SelectionPolicy};
 use microfat_stub_core::policy::{
@@ -17,7 +17,6 @@ use microfat_stub_core::policy::{
 
 use crate::cgroup_linux::CgroupLimits;
 use crate::extract::DispatchVariant;
-use crate::io::getenv_bytes;
 
 extern "C" {
     static environ: *const *const libc::c_char;
@@ -157,6 +156,12 @@ pub fn env_val_of<'a>(env_lines: &'a [Vec<u8>], key: &[u8]) -> Option<&'a [u8]> 
     None
 }
 
+fn lookup_ambient<'a>(ambient: &[&'a [u8]], key: &[u8]) -> Option<&'a [u8]> {
+    ambient
+        .iter()
+        .find_map(|e| e.strip_prefix(key).and_then(|rest| rest.strip_prefix(b"=")))
+}
+
 pub fn build_runtime_exec_env(
     original_exe: &[u8],
     host: HostCaps,
@@ -167,10 +172,30 @@ pub fn build_runtime_exec_env(
     limits: Option<CgroupLimits>,
 ) -> Vec<Vec<u8>> {
     let ambient = collect_ambient_env();
-    let ambient_gomemlimit = ambient
-        .iter()
-        .find(|e| env_key_of(e) == b"GOMEMLIMIT")
-        .and_then(|e| e.iter().position(|&b| b == b'=').map(|i| &e[i + 1..]));
+    build_runtime_exec_env_from(
+        &ambient,
+        original_exe,
+        host,
+        variant,
+        exec_mode_str,
+        policy_applied,
+        override_reason,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_exec_env_from(
+    ambient: &[&[u8]],
+    original_exe: &[u8],
+    host: HostCaps,
+    variant: &DispatchVariant<'_>,
+    exec_mode_str: &[u8],
+    policy_applied: Option<&'static str>,
+    override_reason: Option<&[u8]>,
+    limits: Option<CgroupLimits>,
+) -> Vec<Vec<u8>> {
+    let ambient_gomemlimit = lookup_ambient(ambient, b"GOMEMLIMIT");
     let has_gomemlimit = ambient_gomemlimit.is_some();
     let has_gomaxprocs = ambient.iter().any(|e| env_key_of(e) == b"GOMAXPROCS");
     let has_gogc = ambient.iter().any(|e| env_key_of(e) == b"GOGC");
@@ -190,7 +215,7 @@ pub fn build_runtime_exec_env(
         HostCaps::Arm64(mask) => highest_arm64_level_str(mask).as_bytes(),
     };
 
-    let mut owned_vals: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(18);
+    let mut owned_vals: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(21);
     owned_vals.push((b"MICROFAT_ORIGINAL_EXE", original_exe.to_vec()));
     owned_vals.push((b"MICROFAT_SELECTED_VARIANT", variant.level.to_vec()));
     owned_vals.push((b"MICROFAT_HOST_ARCH", arch_bytes.to_vec()));
@@ -206,8 +231,8 @@ pub fn build_runtime_exec_env(
     }
 
     let autotune = runtime_autotune_enabled(
-        getenv_bytes(b"MICROFAT_AUTOTUNE\0"),
-        getenv_bytes(b"MICROFAT_DRY_RUN\0"),
+        lookup_ambient(ambient, b"MICROFAT_AUTOTUNE"),
+        lookup_ambient(ambient, b"MICROFAT_DRY_RUN"),
     );
 
     if let Some(lim) = limits {
@@ -217,7 +242,7 @@ pub fn build_runtime_exec_env(
             format_u64_decimal(lim.version as u64, &mut ver_buf).to_vec(),
         ));
 
-        let gc_profile = parse_gc_profile(getenv_bytes(b"MICROFAT_GC_PROFILE\0"));
+        let gc_profile = parse_gc_profile(lookup_ambient(ambient, b"MICROFAT_GC_PROFILE"));
         if gc_profile != GcProfile::Default {
             owned_vals.push((
                 b"MICROFAT_CGROUP_GC_PROFILE",
@@ -225,33 +250,60 @@ pub fn build_runtime_exec_env(
             ));
         }
 
-        let ratio_bps = getenv_bytes(b"MICROFAT_MEM_RATIO\0")
+        let ratio_bps = lookup_ambient(ambient, b"MICROFAT_MEM_RATIO")
             .and_then(parse_ratio_bps)
             .unwrap_or_else(|| profile_default_ratio_bps(gc_profile));
+
+        if let Some(mem_max) = lim.memory_limit {
+            if mem_max >= 0 {
+                let mut lim_buf = [0u8; 24];
+                owned_vals.push((
+                    b"MICROFAT_CGROUP_LIMIT_BYTES",
+                    format_u64_decimal(mem_max as u64, &mut lim_buf).to_vec(),
+                ));
+            }
+        }
+        if let Some(mem_high) = lim.memory_high {
+            if mem_high >= 0 {
+                let mut high_buf = [0u8; 24];
+                owned_vals.push((
+                    b"MICROFAT_CGROUP_HIGH_BYTES",
+                    format_u64_decimal(mem_high as u64, &mut high_buf).to_vec(),
+                ));
+            }
+        }
 
         let mut computed_gomemlimit: Option<i64> = None;
         if let Some(ceiling) = lim.effective_memory_limit {
             if ceiling >= 0 {
-                let mut lim_buf = [0u8; 24];
-                let ce_bytes = format_u64_decimal(ceiling as u64, &mut lim_buf).to_vec();
-                owned_vals.push((b"MICROFAT_CGROUP_LIMIT_BYTES", ce_bytes.clone()));
-                owned_vals.push((b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES", ce_bytes));
-            }
-            let retained =
-                page_aligned_retained_bytes(variant.uncompressed_size, exec_mode_str == b"memfd");
-            let adj_limit = retained_memory_limit(ceiling, retained);
-            if let Some(budget) =
-                compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
-            {
-                computed_gomemlimit = Some(budget);
-                let mut mem_buf = [0u8; 24];
-                let dec = format_u64_decimal(budget as u64, &mut mem_buf);
-                let mut val = Vec::with_capacity(dec.len() + 1);
-                val.extend_from_slice(dec);
-                val.push(b'B');
-                owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
-                if autotune && !has_gomemlimit {
-                    owned_vals.push((b"GOMEMLIMIT", val));
+                let mut eff_buf = [0u8; 24];
+                owned_vals.push((
+                    b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES",
+                    format_u64_decimal(ceiling as u64, &mut eff_buf).to_vec(),
+                ));
+                let retained = page_aligned_retained_bytes(
+                    variant.uncompressed_size,
+                    exec_mode_str == b"memfd",
+                );
+                let adj_limit = retained_memory_limit(ceiling, retained);
+                if let Some(budget) =
+                    compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
+                {
+                    computed_gomemlimit = Some(budget);
+                    let mut mem_buf = [0u8; 24];
+                    let dec = format_u64_decimal(budget as u64, &mut mem_buf);
+                    let mut val = Vec::with_capacity(dec.len() + 1);
+                    val.extend_from_slice(dec);
+                    val.push(b'B');
+                    owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
+                    if autotune && !has_gomemlimit {
+                        owned_vals.push((b"GOMEMLIMIT", val));
+                    }
+                } else if adj_limit < UNLIMITED_CGROUP_V1_THRESHOLD {
+                    owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", b"0B".to_vec()));
+                    if autotune && !has_gomemlimit {
+                        owned_vals.push((b"GOMEMLIMIT", b"0B".to_vec()));
+                    }
                 }
             }
         }
@@ -263,7 +315,8 @@ pub fn build_runtime_exec_env(
             ));
         }
 
-        if resolve_cpu_policy(getenv_bytes(b"MICROFAT_CPU_POLICY\0")) == CpuPolicy::Static {
+        if resolve_cpu_policy(lookup_ambient(ambient, b"MICROFAT_CPU_POLICY")) == CpuPolicy::Static
+        {
             if let Some(cpus) = compute_gomaxprocs(lim.quota_us, lim.period_us) {
                 let mut cpu_buf = [0u8; 24];
                 let val = format_u64_decimal(cpus as u64, &mut cpu_buf).to_vec();
@@ -278,7 +331,7 @@ pub fn build_runtime_exec_env(
             .and_then(parse_runtime_memory_limit)
             .or(computed_gomemlimit);
         let live_heap =
-            getenv_bytes(b"MICROFAT_LIVE_HEAP_ESTIMATE\0").and_then(parse_byte_size_i64);
+            lookup_ambient(ambient, b"MICROFAT_LIVE_HEAP_ESTIMATE").and_then(parse_byte_size_i64);
         match resolve_profile_gogc(gc_profile, computed_gomemlimit, eff_batch_limit, live_heap) {
             GogcOutcome::Value(g) => {
                 let mut g_buf = [0u8; 24];
@@ -308,7 +361,7 @@ pub fn build_runtime_exec_env(
     }
 
     let pairs: Vec<(&[u8], &[u8])> = owned_vals.iter().map(|(k, v)| (*k, v.as_slice())).collect();
-    build_exec_env_from(&ambient, &pairs)
+    build_exec_env_from(ambient, &pairs)
 }
 
 #[cfg(test)]
@@ -395,5 +448,197 @@ mod tests {
         assert!(p_dis.is_disabled(82));
         assert!(p_dis.is_disabled(81));
         assert_eq!(r_dis, Some("max_level"));
+    }
+
+    #[test]
+    fn runtime_exec_env_exports_distinct_memory_max_high_effective_and_zero_gomemlimit() {
+        let variant = DispatchVariant {
+            level: b"v3",
+            sha256: [0xaa; 32],
+            uncompressed_size: 32 * 1024 * 1024,
+        };
+
+        // 1. memory.high < memory.max: export all three distinctly
+        let lim_both = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: Some(256 * 1024 * 1024),
+            effective_memory_limit: Some(256 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let env_both = build_runtime_exec_env_from(
+            &[],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim_both),
+        );
+        assert_eq!(
+            env_val_of(&env_both, b"MICROFAT_CGROUP_LIMIT_BYTES"),
+            Some(b"536870912".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&env_both, b"MICROFAT_CGROUP_HIGH_BYTES"),
+            Some(b"268435456".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&env_both, b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES"),
+            Some(b"268435456".as_slice())
+        );
+
+        // 2. memory.max == "max" (None) + finite memory.high: omit LIMIT_BYTES, emit HIGH + EFFECTIVE
+        let lim_high_only = CgroupLimits {
+            version: 2,
+            memory_limit: None,
+            memory_high: Some(256 * 1024 * 1024),
+            effective_memory_limit: Some(256 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let env_high_only = build_runtime_exec_env_from(
+            &[],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim_high_only),
+        );
+        assert_eq!(
+            env_val_of(&env_high_only, b"MICROFAT_CGROUP_LIMIT_BYTES"),
+            None
+        );
+        assert_eq!(
+            env_val_of(&env_high_only, b"MICROFAT_CGROUP_HIGH_BYTES"),
+            Some(b"268435456".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&env_high_only, b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES"),
+            Some(b"268435456".as_slice())
+        );
+
+        // 3. memory.max only: emit LIMIT_BYTES + EFFECTIVE, omit HIGH_BYTES
+        let lim_max_only = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(512 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let env_max_only = build_runtime_exec_env_from(
+            &[],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim_max_only),
+        );
+        assert_eq!(
+            env_val_of(&env_max_only, b"MICROFAT_CGROUP_LIMIT_BYTES"),
+            Some(b"536870912".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&env_max_only, b"MICROFAT_CGROUP_HIGH_BYTES"),
+            None
+        );
+        assert_eq!(
+            env_val_of(&env_max_only, b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES"),
+            Some(b"536870912".as_slice())
+        );
+
+        // 4. Zero ceiling OR retained memfd exhaustion must emit GOMEMLIMIT=0B and keep batch_etl GOGC=off suppressed
+        let batch_ambient: &[&[u8]] = &[b"MICROFAT_GC_PROFILE=batch_etl"];
+        for lim_zero in [
+            CgroupLimits {
+                version: 2,
+                memory_limit: Some(0),
+                memory_high: None,
+                effective_memory_limit: Some(0),
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            },
+            CgroupLimits {
+                version: 2,
+                memory_limit: Some(32 * 1024 * 1024),
+                memory_high: None,
+                effective_memory_limit: Some(32 * 1024 * 1024),
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            },
+            // Tiny positive post-deduction ceiling (1 byte) whose ratio budget floors to 0 must also emit 0B.
+            CgroupLimits {
+                version: 2,
+                memory_limit: Some(1),
+                memory_high: None,
+                effective_memory_limit: Some(1),
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            },
+        ] {
+            let env_zero = build_runtime_exec_env_from(
+                batch_ambient,
+                b"/app.fat",
+                HostCaps::Amd64(3),
+                &variant,
+                b"memfd",
+                None,
+                None,
+                Some(lim_zero),
+            );
+            assert_eq!(
+                env_val_of(&env_zero, b"MICROFAT_CGROUP_GOMEMLIMIT"),
+                Some(b"0B".as_slice())
+            );
+            assert_eq!(env_val_of(&env_zero, b"GOMEMLIMIT"), Some(b"0B".as_slice()));
+            assert_eq!(
+                env_val_of(&env_zero, b"GOGC"),
+                None,
+                "batch_etl must not set GOGC=off when budget is 0B"
+            );
+            assert!(env_val_of(&env_zero, b"MICROFAT_CGROUP_GOGC_SKIPPED_REASON").is_some());
+        }
+
+        // 5. Explicit user GOMEMLIMIT is preserved even when cgroup ceiling yields 0B telemetry.
+        let explicit_ambient: &[&[u8]] = &[b"GOMEMLIMIT=128MiB"];
+        let env_preserved = build_runtime_exec_env_from(
+            explicit_ambient,
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"memfd",
+            None,
+            None,
+            Some(CgroupLimits {
+                version: 2,
+                memory_limit: Some(0),
+                memory_high: None,
+                effective_memory_limit: Some(0),
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            }),
+        );
+        assert_eq!(
+            env_val_of(&env_preserved, b"MICROFAT_CGROUP_GOMEMLIMIT"),
+            Some(b"0B".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&env_preserved, b"GOMEMLIMIT"),
+            Some(b"128MiB".as_slice())
+        );
     }
 }

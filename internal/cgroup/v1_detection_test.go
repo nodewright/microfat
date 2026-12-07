@@ -133,8 +133,12 @@ func TestReadLimitsCustomV1ControllerDetection(t *testing.T) {
 			files: map[string]string{cpuQuotaPath: "200000", cpuPeriodPath: "0"},
 		},
 		{
-			name: "missing period", proc: cpuRootProc, want: Limits{CgroupVersion: VersionV1},
+			name: "missing period with finite quota fails closed", proc: cpuRootProc, wantErr: ErrCgroupLimitCorrupted,
 			files: map[string]string{cpuQuotaPath: "200000"},
+		},
+		{
+			name: "missing period with unlimited quota", proc: cpuRootProc, want: Limits{CgroupVersion: VersionV1},
+			files: map[string]string{cpuQuotaPath: "-1"},
 		},
 		{
 			name: "v2 detection retains precedence", proc: "0::/\n4:cpu:/\n", want: Limits{CgroupVersion: VersionV2},
