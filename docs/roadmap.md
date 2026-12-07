@@ -1,13 +1,14 @@
 # Production roadmap
 
-Updated 2026-11-22: v0.4.1 passed source/candidate qualification, hosted evidence and advisory
-scan gates and was published immutable. Independently reviewed public archive audits and clean native
-bootstrap checks passed, the authenticated v0.4.1 Homebrew recipe is merged, and final combined
-public installer/tap acceptance passed on both native architectures.
-Updated 2026-12-04: v0.5.0 source implementation, native paired qualification evidence, and `v3lab`
-research archival ([#539](https://github.com/nodewright/microfat/issues/539)) are integrated on `main`;
-final release qualification, draft publication, and public acceptance remain tracked in
-[#540](https://github.com/nodewright/microfat/issues/540).
+Updated 2026-12-07: `v0.5.0` milestone `#16` is closed; `v0.5.1` is planned across five ordered
+waves ([#703](https://github.com/nodewright/microfat/issues/703),
+[milestone v0.5.1](https://github.com/nodewright/microfat/milestone/17)) covering post-`v0.5.0`
+security hardening, Rust stub/cgroup/cache regressions, Format v2/v3 & CLI fixes, formal-model
+reconciliation, CI/benchmark hygiene, two directly overlapping Go performance wins (`#701`, `#702`),
+and companion `nodewright/homebrew-tap` fixes (`#20`, `#21`).
+[GitHub Project #1 (`microfat Roadmap & Delivery`)](https://github.com/users/nodewright/projects/1)
+now serves as the unified control plane across `v0.5.1`, `v0.6.0`, `v0.7.0`, `v1.0.0`,
+`Future / Demand-Driven`, and `Research / Parked`.
 Updated 2026-12-06: v0.5.0 passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
 and advisory scan gates and was published immutable (`470682664`). Independently reviewed public
 archive audits and clean native bootstrap checks passed, the authenticated v0.5.0 Homebrew recipe
@@ -15,7 +16,11 @@ is merged, and final combined public installer/tap acceptance passed on both nat
 Updated 2026-12-05: Diátaxis GitHub Pages documentation portal (`ADR-0015`, `ADR-0016`, `SPEC-0011`,
 Mermaid pan-zoom inspector, and 4-mode Multi-Run Benchmark Explorer), `runtimeinfo` Format v3 and SLSA/OpenVEX
 hardening, and `ubuntu-26.04` / pinned toolchain completion (`task lint-pins`) are integrated on `main`.
-GitHub Projects track remaining planning, benchmark, and research scope; GitHub Issues track bugs, regressions, focused feature requests, and accessibility barriers. Milestones group deliverable outcomes; they are not dates.
+Updated 2026-11-22: v0.4.1 passed source/candidate qualification, hosted evidence and advisory
+scan gates and was published immutable. Independently reviewed public archive audits and clean native
+bootstrap checks passed, the authenticated v0.4.1 Homebrew recipe is merged, and final combined
+public installer/tap acceptance passed on both native architectures.
+GitHub Projects coordinate active multi-wave releases alongside long-horizon planning, benchmark, and research tracks; GitHub Issues track actionable bugs, regressions, focused feature requests, and accessibility barriers. Milestones group deliverable outcomes; they are not dates.
 
 ## Current baseline
 
@@ -78,15 +83,37 @@ added ShellCheck. They are merged into `main`; they are not new work to implemen
 
 ## Delivery sequence
 
-| Milestone | Outcome | What must not delay it |
-| --- | --- | --- |
-| [v0.2.4](https://github.com/nodewright/microfat/milestone/12) | Correct existing runtime, packaging, verification and documentation defects | Tooling migrations and new distribution features |
-| [v0.2.5](https://github.com/nodewright/microfat/milestone/13) | Consolidate tooling, release trust and CI without losing validation | Installer/updater/tap features or speculative attestations |
-| [v0.3.0](https://github.com/nodewright/microfat/milestone/2) | Coherent installation and executable lifecycle contracts | Native macOS support and new compression formats |
-| [v0.3.1](releases/v0.3.1.md) | Installer/dictionary corrections and dependency/toolchain updates | New binary formats and dedicated-hardware certification |
-| [v0.4.0](releases/v0.4.0.md) | Observability, Format v2 migration and evidence-backed cold-cache improvements | Arbitrary latency targets and dedicated-hardware availability |
-| [v0.4.1](releases/v0.4.1.md) | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
-| [v0.5.0](releases/v0.5.0.md) | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
+```mermaid
+flowchart LR
+    v050["`v0.5.0 (Shipped)
+    Rust stubs, opt-in Format v3,
+    formal gates, Diátaxis portal`"] --> v051["`v0.5.1 (Active Patch)
+    Security hardening, v0.5.0 fixes,
+    formal sync, CI/tap, #701/#702`"]
+    v051 --> v060["`v0.6.0 (Format v3 Perf)
+    Direct mmap v3 decode, packV3 RAM/pipe,
+    CLI perf & ADR-0014 default gate`"]
+    v060 --> v070["`v0.7.0 (Enterprise)
+    fs-verity warm cache, GOFIPS140,
+    extended fuzzing, DISA STIG, OpenSSF/SLSA L3`"]
+    v070 --> v100["`v1.0.0 (GA Stability)
+    Wire/CLI/API freeze &
+    supported release lifecycle`"]
+```
+
+| Milestone | Status | Outcome | What must not delay it |
+| --- | --- | --- | --- |
+| [v0.2.4](https://github.com/nodewright/microfat/milestone/12) | Shipped | Correct existing runtime, packaging, verification and documentation defects | Tooling migrations and new distribution features |
+| [v0.2.5](https://github.com/nodewright/microfat/milestone/13) | Shipped | Consolidate tooling, release trust and CI without losing validation | Installer/updater/tap features or speculative attestations |
+| [v0.3.0](https://github.com/nodewright/microfat/milestone/2) | Shipped | Coherent installation and executable lifecycle contracts | Native macOS support and new compression formats |
+| [v0.3.1](releases/v0.3.1.md) | Shipped | Installer/dictionary corrections and dependency/toolchain updates | New binary formats and dedicated-hardware certification |
+| [v0.4.0](releases/v0.4.0.md) | Shipped | Observability, Format v2 migration and evidence-backed cold-cache improvements | Arbitrary latency targets and dedicated-hardware availability |
+| [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
+| [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
+| [v0.5.1](https://github.com/nodewright/microfat/milestone/17) | Active | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
+| [v0.6.0](https://github.com/users/nodewright/projects/1) | Planned | Format v3 decode/pack performance wave, CLI I/O elimination, `zrip-decode` evaluation, and paired native `amd64`/`arm64` re-qualification for `ADR-0014` Format v3 default promotion | Enterprise STIG/FIPS lanes, macOS portability, and parked delta/graph research |
+| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, `GOFIPS140` compatibility lane, extended continuous fuzzing, DISA STIG host qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Fleet policy/tuner UIs and dedicated-hardware certification |
+| [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance | Uncommitted `Future / Demand-Driven` proposals |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
 migration must not hold a known runtime fix. Work can proceed independently where dependencies
@@ -275,35 +302,135 @@ signed draft qualification, immutable `v0.5.0` publication (`470682664`), and na
 public installer and Homebrew tap acceptance gates are complete; see the
 [v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance).
 
+## v0.5.1: security hardening, regression fixes & verification hygiene
+
+[Milestone v0.5.1](https://github.com/nodewright/microfat/milestone/17) (delivery index
+[#703](https://github.com/nodewright/microfat/issues/703), tracked on
+[GitHub Project #1](https://github.com/users/nodewright/projects/1)) is a focused patch release
+addressing security findings, post-`v0.5.0` Rust launcher/cgroup/cache regressions, Format v2/v3
+and CLI correctness, formal-model drift, OpenVEX/SBOM accuracy, CI/benchmark hygiene, two directly
+overlapping low-risk Go performance fixes ([#701](https://github.com/nodewright/microfat/issues/701),
+[#702](https://github.com/nodewright/microfat/issues/702)), and companion `nodewright/homebrew-tap`
+automation and qualification fixes
+([`homebrew-tap#20`](https://github.com/nodewright/homebrew-tap/issues/20),
+[`homebrew-tap#21`](https://github.com/nodewright/homebrew-tap/issues/21)).
+
+| Wave | Focus | Issues |
+| --- | --- | --- |
+| Wave 1 | Security-critical (`P0`) env isolation, Zstd skippable-frame budget / `LAW-KANI-06` wiring, cache-origin hardening, `lifecycle.Execute` TOCTOU, and archive/open bounds | [#678](https://github.com/nodewright/microfat/issues/678), [#679](https://github.com/nodewright/microfat/issues/679), [#680](https://github.com/nodewright/microfat/issues/680), [#688](https://github.com/nodewright/microfat/issues/688), [#696](https://github.com/nodewright/microfat/issues/696) |
+| Wave 2 | Rust stub cgroup enforcement (`--microfat:prewarm`/`optimize`), `MICROFAT_CGROUP_HIGH_BYTES` & `GOMEMLIMIT=0B`, strict int CPU quota parsing, cache-dir parity, all 16 ARM64 disabled ranks, fail-closed `--microfat:*`, and UTF-8 prewarm JSON | [#682](https://github.com/nodewright/microfat/issues/682), [#683](https://github.com/nodewright/microfat/issues/683), [#684](https://github.com/nodewright/microfat/issues/684), [#685](https://github.com/nodewright/microfat/issues/685), [#671](https://github.com/nodewright/microfat/issues/671), [#672](https://github.com/nodewright/microfat/issues/672), [#689](https://github.com/nodewright/microfat/issues/689), [#670](https://github.com/nodewright/microfat/issues/670) |
+| Wave 3 | `extract`/`sbom` input-overwrite guard, bounded ELF/provenance parsing, strict `--level` validation, canonical wire levels + Format v3 block verification & decoder reuse, v2 `trim` dict pruning/checksum, `BuildAndPack` paths, `ProfileAdaptive`, CLI flag checks, and `memfd` adapter/mode cleanup | [#669](https://github.com/nodewright/microfat/issues/669), [#686](https://github.com/nodewright/microfat/issues/686), [#687](https://github.com/nodewright/microfat/issues/687), [#690](https://github.com/nodewright/microfat/issues/690), [#701](https://github.com/nodewright/microfat/issues/701), [#691](https://github.com/nodewright/microfat/issues/691), [#693](https://github.com/nodewright/microfat/issues/693), [#694](https://github.com/nodewright/microfat/issues/694), [#697](https://github.com/nodewright/microfat/issues/697), [#698](https://github.com/nodewright/microfat/issues/698) |
+| Wave 4 | OpenVEX `(advisory, PURL)` dedup & `Fixed in: N/A`, third-party `microfat sbom` attribution, Lean/Z3/Verus/Gobra & `install-kani.sh` sync, `v050bench`/trial hygiene & `TraceExec` early-stop, CI/GoReleaser/release/Pages hardening, `v0.5.0` archive-size erratum, and pre-tag Homebrew tap fixes | [#681](https://github.com/nodewright/microfat/issues/681), [#695](https://github.com/nodewright/microfat/issues/695), [#692](https://github.com/nodewright/microfat/issues/692), [#699](https://github.com/nodewright/microfat/issues/699), [#702](https://github.com/nodewright/microfat/issues/702), [#700](https://github.com/nodewright/microfat/issues/700), [#673](https://github.com/nodewright/microfat/issues/673), [`homebrew-tap#20`](https://github.com/nodewright/homebrew-tap/issues/20), [`homebrew-tap#21`](https://github.com/nodewright/homebrew-tap/issues/21) |
+| Wave 5 | Signed draft qualification, SLSA/OpenVEX & archive-member verification, immutable `v0.5.1` publication, and native `amd64`/`arm64` public installer/Homebrew acceptance | [#703](https://github.com/nodewright/microfat/issues/703) |
+
+Exit: Waves 1–4 land via reviewed PRs with `task all`, `task verify-formal`, Rust coverage/Miri,
+`task lint-docs`, `task docs-build`, and `task verify-reproducible` green; companion tap fixes
+merge before tagging; signed draft qualification and combined native `amd64`/`arm64` public
+acceptance pass and are recorded in `docs/releases/v0.5.1.md`. Larger Format v3 stub/packer and
+CLI I/O performance refactors remain cleanly scoped to `v0.6.0`.
+
+## v0.6.0: Format v3 performance & default-promotion gate
+
+Tracked under `Horizon: v0.6.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
+In `v0.5.0`, [ADR-0014](adr/ADR-0014-format-v3-block-deduplicated-container-with-v2-coexistence.md)
+kept Format v3 opt-in solely due to `pack_wall_ns` overhead (`+165%` median on `amd64`) and
+`none`/`lz4` cold startup regressions on `amd64` (plus the cold `zstd` delta vs `v0.4.1`). `v0.6.0`
+directly targets those measured bottlenecks and eliminates redundant full-binary I/O across CLI
+workflows before re-running paired native qualification:
+
+- **Format v3 runtime decode (`perf(stub,v3)`):** Decode verified disjoint Format v3 extents directly
+  into `MappedWritableFile` (`MAP_SHARED`, dropped before `F_SEAL_WRITE`) and stream `orig_sha256`
+  hot in cache, removing per-extent `pwrite` syscall overhead and cold post-decode re-reads.
+- **Format v3 packing throughput & peak RAM (`perf(pack,v3)` & [#575](https://github.com/nodewright/microfat/issues/575)):** Reuse probe/chunk
+  buffers, deduplicate before filtering, release raw blocks after compression, avoid retaining
+  losing dictionary-trial pools simultaneously, and pipeline baseline `GOCACHE` warmup with
+  streaming Format v3 filtering/chunking/compression while preserving bit-identical output under
+  `SOURCE_DATE_EPOCH`.
+- **Format v3 deduplication visibility & aliasing ([#574](https://github.com/nodewright/microfat/issues/574)):** Report per-variant unique block and
+  marginal compressed-byte contributions in `pack`/`inspect`, and add opt-in `--prune-redundant`
+  static recipe aliasing when higher tiers add zero unique blocks.
+- **Codec cold-decode evaluation (`zrip-decode` vs `minio/minlz`):** Benchmark `zrip-decode`
+  SIMD/BMI2/FSE fast paths (improving both Format v2 and Format v3 with zero container/proof churn)
+  against offline `minio/minlz` Format v3 blocks while keeping `#![no_std]` static-musl footprint
+  and TCB boundaries intact.
+- **CLI I/O & hashing efficiency (`perf(update)`, `perf(prewarm)`, `perf(pack,inspect)`):** Reduce
+  `microfat update` full-generation SHA-256 passes from `6–8x` to `1–2x`, eliminate double
+  full-file hashing and pin a single validated `dirFD` in non-executing `microfat prewarm`, try
+  `FICLONE` / private-artifact reuse in `BuildAndPack`, and eliminate full-variant heap buffering
+  in `InspectBuildInfo` and `releasecheck.ValidateArchive`.
+- **ADR-0014 default-promotion gate:** Re-run canonical paired `amd64`/`arm64` benchmarks and
+  `128/256/512 MiB` memory envelopes to decide via an updated ADR whether `--format-version 3`
+  graduates to default (globally or per profile). Retaining Format v2 as default remains a valid
+  evidence-backed outcome if regressions persist.
+
+## v0.7.0: enterprise hardening & operator polish
+
+Tracked under `Horizon: v0.7.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
+Builds on `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix](security-standards-compliance.md)):
+
+- **Linux `fs-verity` O(1) warm-cache verification (rescoped from [#498](https://github.com/nodewright/microfat/issues/498)):**
+  Evaluate `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY` in the Rust launcher and `prewarm` for
+  O(1) kernel Merkle-root warm hits and kernel-enforced immutability against same-UID writers on
+  verity-capable filesystems (`ext4`/`f2fs`/`btrfs`), with fail-safe fallback to full descriptor
+  SHA-256 on `tmpfs`/`overlayfs`. (Window-accurate Zstd budgets and SHA-NI/ARMv8-SHA2 dispatch
+  already shipped in `v0.5.0`.)
+- **Regulated enterprise hardening ([#547](https://github.com/nodewright/microfat/issues/547)):**
+  Add a scheduled `GOFIPS140` / `GODEBUG=fips140=only` CI compatibility lane with explicit module
+  boundary documentation, expand beyond `2s` PR smoke fuzzing to scheduled extended continuous
+  fuzzing, and qualify hardened Linux hosts (SELinux enforcing, `fapolicyd`, IMA/EVM, kernel FIPS
+  mode).
+- **Supply-chain assurance follow-through:** Register the public OpenSSF Best Practices Passing
+  badge (`bestpractices.dev`) and evaluate isolated reusable builder architecture for migrating
+  from SLSA v1.0 Build L2 to **SLSA Build L3**.
+
+## v1.0.0: GA stability & supported lifecycle
+
+Tracked under `Horizon: v1.0.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
+Graduating to `v1.0.0` requires sustained production adoption after `v0.6.0` and `v0.7.0` rather
+than a fixed calendar date:
+
+- **Wire-format stability freeze:** Lock Format v2 (`SPEC-0001`) and Format v3 (`SPEC-0010`)
+  compatibility guarantees with cross-version golden conformance suites.
+- **CLI & Go library API freeze:** Stabilize `cmd/microfat` flags, `--json` schemas, exit codes,
+  `MICROFAT_*` environment contracts (`SPEC-0009`), and public `runtimeinfo` / `runtimeinit` APIs.
+- **Supported security maintenance lifecycle:** Transition [`SECURITY.md`](../SECURITY.md#1-supported-versions)
+  from pre-`1.0.0` forward-only releases to a documented supported `v1.x` release-branch window
+  backed by automated advisory/OpenVEX publishing and formal verification gates.
+
 ## Research / uncommitted
 
-[Research milestone](https://github.com/nodewright/microfat/milestone/4)
+[Research milestone](https://github.com/nodewright/microfat/milestone/4) ·
+`Research / Parked Archive` view on [GitHub Project #1](https://github.com/users/nodewright/projects/1)
 
 The old v0.5.0/v0.6.0/v0.7.0/v1.0.0-lab sequence implied releases before feasibility was known.
-These proposals now share an uncommitted track. Empty successor placeholders are retired; closing
-them does not mean the research was delivered.
+Promoted Format v3 block deduplication and chunk-local reversible ISA filters (`#500` -> `#537`)
+shipped in `v0.5.0`; window-accurate extraction budgets and hardware SHA-2 (`#498`) shipped in
+`v0.5.0` while its `fs-verity` track graduated to `v0.7.0`. The twelve remaining pre-`v0.5.0`
+proposals are explicitly **parked** (`Status: Parked` on Project #1) with their negative or
+inconclusive evidence and restart gates preserved intact:
 
 | Scope | Issues |
 | --- | --- |
 | Delta baseline → bounded reconstruction → bounded-depth topology | [#45](https://github.com/nodewright/microfat/issues/45), [#46](https://github.com/nodewright/microfat/issues/46), [#162](https://github.com/nodewright/microfat/issues/162) |
-| Section study, reversible normalization, instruction streams and joint representation | [#47](https://github.com/nodewright/microfat/issues/47), [#163](https://github.com/nodewright/microfat/issues/163), [#164](https://github.com/nodewright/microfat/issues/164), [#165](https://github.com/nodewright/microfat/issues/165) |
-| Advanced feasibility: post-link rewriting, lazy materialization and simple entropy models | [#166](https://github.com/nodewright/microfat/issues/166), [#167](https://github.com/nodewright/microfat/issues/167), [#168](https://github.com/nodewright/microfat/issues/168) |
+| Section study, pangenome range paths, and broader reversible transforms | [#47](https://github.com/nodewright/microfat/issues/47), [#379](https://github.com/nodewright/microfat/issues/379), [#163](https://github.com/nodewright/microfat/issues/163) *(closed/retired: [#164](https://github.com/nodewright/microfat/issues/164)–[#168](https://github.com/nodewright/microfat/issues/168))* |
+| Dictionary sampling/superstrings, regret predictors, encoder Reset/pooling, adaptive prewarm, and calibration methodology | [#160](https://github.com/nodewright/microfat/issues/160), [#161](https://github.com/nodewright/microfat/issues/161), [#375](https://github.com/nodewright/microfat/issues/375), [#376](https://github.com/nodewright/microfat/issues/376), [#377](https://github.com/nodewright/microfat/issues/377), [#380](https://github.com/nodewright/microfat/issues/380) |
 
-Start with isolated, bounded experiments. Require byte-exact reconstruction for reversible encoding
-and explicit semantic proof obligations for code-changing transforms. Count model/metadata/base sizes,
-packaging cost, peak memory and full startup. A compression ratio alone is insufficient. Production
-promotion requires an explicit format/decoder design, corruption/fuzz validation, the complete supported
-format/profile/codec/mode matrix and a compatibility/rollback plan.
+Start with isolated, bounded experiments only when a restart gate clears. Require byte-exact
+reconstruction for reversible encoding and explicit semantic proof obligations for code-changing
+transforms. Count model/metadata/base sizes, packaging cost, peak memory and full startup. A
+compression ratio alone is insufficient. Production promotion requires an explicit format/decoder
+design, corruption/fuzz validation, the complete supported format/profile/codec/mode matrix and a
+compatibility/rollback plan.
 
 ## Future / uncommitted
 
-[Future milestone](https://github.com/nodewright/microfat/milestone/11)
+[Future milestone](https://github.com/nodewright/microfat/milestone/11) ·
+`Horizon: Future / Demand-Driven` on [GitHub Project #1](https://github.com/users/nodewright/projects/1)
 
 | Scope | Issues |
 | --- | --- |
-| Fleet files, native macOS and generalized non-level CPU capabilities | [#16](https://github.com/nodewright/microfat/issues/16), [#17](https://github.com/nodewright/microfat/issues/17), [#159](https://github.com/nodewright/microfat/issues/159) |
+| Fleet policy files, reduced-capability macOS launcher, and generalized non-level CPU capabilities | [#16](https://github.com/nodewright/microfat/issues/16), [#17](https://github.com/nodewright/microfat/issues/17), [#159](https://github.com/nodewright/microfat/issues/159) |
 | Workload analysis first; packaging search and capacity/cost models consume its evidence | [#95](https://github.com/nodewright/microfat/issues/95), [#48](https://github.com/nodewright/microfat/issues/48), [#94](https://github.com/nodewright/microfat/issues/94) |
-| Bounded compression prediction and dictionary-mining experiments | [#160](https://github.com/nodewright/microfat/issues/160), [#161](https://github.com/nodewright/microfat/issues/161) |
 | Optional dedicated-hardware qualification with explicit host availability/ownership | [#182](https://github.com/nodewright/microfat/issues/182) |
 
 These proposals have no promised release/date. A concrete user need, focused design, owner and
