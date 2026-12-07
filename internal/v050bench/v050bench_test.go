@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/benchmarks/process"
 	"github.com/nodewright/microfat/benchmarks/schema"
 	"github.com/nodewright/microfat/benchmarks/system"
@@ -917,4 +918,97 @@ func (failingPackDeps) execMeasured(ctx context.Context, cfg Config, p buildProd
 		}
 	}
 	return fakeRunDeps{}.execMeasured(ctx, cfg, p, req)
+}
+
+func TestSummarizeADR0014RevisionFilteringAndEnvelopeFailures(t *testing.T) {
+	t.Parallel()
+	const (
+		pairCount    = 6
+		f2WallNS     = int64(10_000_000)
+		f3WallNS     = int64(9_500_000)
+		f2BundleSize = int64(20_000_000)
+		f3BundleSize = int64(14_000_000)
+	)
+	cfg := Config{
+		Revision: RevisionCurrent,
+		Seed:     1,
+		Formats:  []int{format.FormatVersion2, format.FormatVersion3},
+		Profiles: []string{ProfileMinimal},
+		Codecs:   []string{CodecZstd},
+	}
+	arms := BuildArms(cfg)
+	f2ID := ArmID(RevisionCurrent, format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+	f3ID := ArmID(RevisionCurrent, format.FormatVersion3, ProfileMinimal, CodecZstd, false)
+	legacyF2ID := ArmID(RevisionBaseline, format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+
+	arts := map[string]ArtifactMeta{
+		f2ID: {Bytes: f2BundleSize},
+		f3ID: {Bytes: f3BundleSize},
+	}
+	var startups []StartupObservation
+	for blk := range pairCount {
+		startups = append(startups,
+			StartupObservation{ArmID: f2ID, Mode: ModeColdMemfd, Block: blk, WallNS: f2WallNS},
+			StartupObservation{ArmID: f3ID, Mode: ModeColdMemfd, Block: blk, WallNS: f3WallNS},
+		)
+	}
+	comps, err := ComputeComparisons(cfg, arms, arts, nil, startups)
+	require.NoError(t, err)
+
+	t.Run("legacy_v041_oom_kills_excluded_from_v2_tally", func(t *testing.T) {
+		t.Parallel()
+		siblingRevF2ID := ArmID(RevisionCurrent+"-rc1", format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+		envelopes := []EnvelopeObservation{
+			{ArmID: legacyF2ID, OOMKills: 3, ExitCode: 137},
+			{ArmID: siblingRevF2ID, OOMKills: 2, ExitCode: 137},
+			{ArmID: f2ID, OOMKills: 0, ExitCode: 0},
+			{ArmID: f3ID, OOMKills: 1, ExitCode: 137},
+		}
+		dec := SummarizeADR0014ForRevision(RevisionCurrent, comps, envelopes)
+		assert.Equal(t, 0, dec.V2OOMKills)
+		assert.Equal(t, 1, dec.V3OOMKills)
+		assert.Equal(t, 0, dec.V2EnvelopeFailures)
+		assert.Equal(t, 1, dec.V3EnvelopeFailures)
+		assert.Equal(t, DecisionOptIn, dec.Recommendation)
+	})
+
+	t.Run("preemptive_budget_refusal_blocks_default_candidate", func(t *testing.T) {
+		t.Parallel()
+		envelopes := []EnvelopeObservation{
+			{ArmID: f2ID, OOMKills: 0, ExitCode: 0},
+			{ArmID: f3ID, OOMKills: 0, ExitCode: 1, Error: "cgroup extraction ceiling refused"},
+		}
+		dec := SummarizeADR0014ForRevision(RevisionCurrent, comps, envelopes)
+		assert.Equal(t, 0, dec.V3OOMKills)
+		assert.Equal(t, 0, dec.V2OOMKills)
+		assert.Equal(t, 1, dec.V3EnvelopeFailures)
+		assert.Equal(t, 0, dec.V2EnvelopeFailures)
+		assert.Equal(t, DecisionOptIn, dec.Recommendation)
+	})
+}
+
+func TestEnvBuildersDeduplicateInheritedKeys(t *testing.T) {
+	t.Setenv("TMPDIR", "/inherited/tmp")
+	t.Setenv("RUSTUP_TOOLCHAIN", "nightly-inherited")
+
+	execEnv := executionEnv(ModeColdMemfd, "/trial/cache")
+	var tmpEntries []string
+	for _, kv := range execEnv {
+		if strings.HasPrefix(kv, "TMPDIR=") {
+			tmpEntries = append(tmpEntries, kv)
+		}
+	}
+	assert.Equal(t, []string{"TMPDIR=/trial/cache"}, tmpEntries)
+
+	rustEnv := rustToolchainEnv(cleanBaseEnv())
+	var rustEntries []string
+	for _, kv := range rustEnv {
+		if strings.HasPrefix(kv, "RUSTUP_TOOLCHAIN=") {
+			rustEntries = append(rustEntries, kv)
+		}
+	}
+	wantRust := microfat.ToolPin("RUST_VERSION")
+	require.NotEmpty(t, wantRust)
+	assert.Equal(t, []string{"RUSTUP_TOOLCHAIN=" + wantRust}, rustEntries)
+	assert.Equal(t, []string{"A=1"}, setEnvPairs([]string{"A=0"}, "NOEQUALS", "A=1"))
 }

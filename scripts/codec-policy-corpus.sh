@@ -4,8 +4,13 @@ IFS=$'\n\t'
 
 # Build inputs outside all measurement windows. Never execute downloaded tools here.
 corpus_root="${1:?usage: codec-policy-corpus.sh NEW_OUTPUT [amd64|arm64] [GO_VERSION]}"
-corpus_expected_go="${3:-go1.27.3}"
 corpus_repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+corpus_mod_go="$(awk '$1 == "go" { print $2; exit }' "${corpus_repo}/go.mod")"
+if [[ -z "${corpus_mod_go}" ]]; then
+  echo 'Failed to read Go version from go.mod.' >&2
+  exit 1
+fi
+corpus_expected_go="${3:-go${corpus_mod_go}}"
 corpus_lock="${corpus_repo}/experiments/codecpolicy/sources.lock.json"
 corpus_generator="tests/e2e/testdata/codecboundary/main.go"
 corpus_go="$(command -v "${GO:-go}")"

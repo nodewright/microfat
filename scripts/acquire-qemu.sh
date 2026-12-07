@@ -24,6 +24,7 @@ if [[ ! "${digest}" =~ ^[a-f0-9]{64}$ ]]; then
     exit 1
 fi
 download=$(mktemp -d "${output}/download-XXXXXX")
+trap 'rm -rf -- "${download}"' EXIT
 (
     cd -- "${download}"
     apt-get -o APT::Get::AllowUnauthenticated=false download "${pkg_name}=${version}"

@@ -87,6 +87,7 @@ func runProcessTrial(ctx context.Context, cfg ExperimentConfig, opts RunOptions,
 		trial.Reason = err.Error()
 		return trial, files
 	}
+	defer func() { _ = os.RemoveAll(cacheDir) }()
 	if config.Cache == "warm" {
 		if err := prewarm(artifact.Path, config.Level, cacheDir); err != nil {
 			trial.Reason = err.Error()
@@ -201,6 +202,7 @@ func diagnostics(ctx context.Context, url string) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	request.Close = true
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		return nil, err
@@ -311,11 +313,30 @@ func (s *sampler) stop() ([]schema.ResourceSample, error) {
 	return samples, err
 }
 
+func isLifetimeHighWaterMetric(name string) bool {
+	switch name {
+	case "memory.peak", "memory.max_usage_in_bytes", "lifetime_peak_rss_bytes":
+		return true
+	default:
+		return false
+	}
+}
+
 func addPhaseMetrics(metrics map[string]schema.Measurement, samples []schema.ResourceSample) {
 	first := make(map[string]schema.Measurement)
 	for _, sample := range samples {
 		for name, value := range sample.Metrics {
 			if value.Value == nil {
+				continue
+			}
+			if isLifetimeHighWaterMetric(name) {
+				key := "lifetime_high_water_" + name
+				current := metrics[key]
+				if current.Value == nil || *current.Value < *value.Value {
+					value.Phase = "lifetime"
+					value.Kind = "derived"
+					metrics[key] = value
+				}
 				continue
 			}
 			key := sample.Phase + "_sampled_peak_" + name
@@ -460,6 +481,7 @@ func (c trialCleanup) diagnose() {
 		trial.Warnings = append(trial.Warnings, "exec diagnostic cache: "+err.Error())
 		return
 	}
+	defer func() { _ = os.RemoveAll(cache) }()
 	for i, value := range environment {
 		if strings.HasPrefix(value, "MICROFAT_CACHE_DIR=") {
 			environment[i] = "MICROFAT_CACHE_DIR=" + cache
@@ -471,8 +493,8 @@ func (c trialCleanup) diagnose() {
 			return
 		}
 	}
-	diagnostic := system.TraceExec(parentCtx, target.Wrap(opts.Helper,
-		process.Spec{Path: artifact.Path, Args: args, Env: environment}))
+	diagnostic := system.TraceExecUntil(parentCtx, target.Wrap(opts.Helper,
+		process.Spec{Path: artifact.Path, Args: args, Env: environment}), expectedExecEntries(c.config.Mode))
 	qualifyExecDiagnostic(&diagnostic, c.config.Mode)
 	if diagnostic.Status != "observed" {
 		trial.Warnings = append(trial.Warnings, "exec diagnostic: "+diagnostic.Reason)
@@ -482,13 +504,17 @@ func (c trialCleanup) diagnose() {
 	}
 }
 
-func qualifyExecDiagnostic(diagnostic *system.ExecDiagnostic, mode string) {
+func expectedExecEntries(mode string) int {
 	// The child helper precedes the native payload, or the launcher and its payload.
 	const nativeEntries, fatEntries = 2, 3
-	minimum := nativeEntries
 	if mode != nativeMode {
-		minimum = fatEntries
+		return fatEntries
 	}
+	return nativeEntries
+}
+
+func qualifyExecDiagnostic(diagnostic *system.ExecDiagnostic, mode string) {
+	minimum := expectedExecEntries(mode)
 	if diagnostic.Status != "observed" || len(diagnostic.Events) >= minimum {
 		return
 	}

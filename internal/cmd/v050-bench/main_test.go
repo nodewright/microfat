@@ -70,6 +70,7 @@ func TestRunMainDispatchAndFlags(t *testing.T) {
 			args []string
 		}{
 			{name: "bad_flag", args: []string{"-unknown-flag"}},
+			{name: "unexpected_positional", args: []string{"-repo", "/tmp/head", "extra-arg"}},
 			{name: "bad_formats", args: []string{"-formats", "two"}},
 			{name: "bad_budgets", args: []string{"-budgets", "128,bad"}},
 			{name: "bad_child_argc", args: []string{"benchmark", "child"}},

@@ -84,3 +84,110 @@ func TestExecBoundaryDiagnostic(t *testing.T) {
 	result = TraceExec(short, process.Spec{Path: "/bin/sleep", Args: []string{"1"}})
 	assert.NotEmpty(t, result.Events)
 }
+
+func TestTraceExecUntilStopsEarlyOnExpectedExecChain(t *testing.T) {
+	t.Parallel()
+	const (
+		expectedTwoEvents = 2
+		earlyStopCeiling  = time.Second
+	)
+	execStop := unix.WaitStatus((unix.PTRACE_EVENT_EXEC << 16) | (int(unix.SIGTRAP) << 8) | 0x7f)
+	stopped := unix.WaitStatus(int(unix.SIGTRAP)<<8 | 0x7f)
+	waits, kills := 0, 0
+	calls := traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			waits++
+			switch waits {
+			case 1:
+				*status = stopped
+				return pid, nil
+			case 2:
+				*status = execStop
+				return pid, nil
+			default:
+				return 0, nil
+			}
+		},
+		options: func(int, int) error { return nil },
+		resume:  func(int, int) error { return nil },
+		kill:    func(int, unix.Signal) error { kills++; return nil },
+	}
+	start := time.Now()
+	result := observeTraceUntil(context.Background(), 2147483647, start,
+		ExecDiagnostic{Status: "unavailable"}, calls, expectedTwoEvents)
+	elapsed := time.Since(start)
+	assert.Equal(t, "observed", result.Status)
+	assert.Len(t, result.Events, expectedTwoEvents)
+	assert.NotEmpty(t, result.Samples)
+	assert.Positive(t, kills)
+	assert.Less(t, elapsed, earlyStopCeiling)
+
+	liveStart := time.Now()
+	live := TraceExecUntil(context.Background(), process.Spec{Path: "/bin/sh", Args: []string{"-c", "exec /bin/sleep 5"}}, expectedTwoEvents)
+	liveElapsed := time.Since(liveStart)
+	if live.Status == "unavailable" {
+		t.Skipf("ptrace unavailable: %s", live.Reason)
+	}
+	assert.Equal(t, "observed", live.Status)
+	assert.GreaterOrEqual(t, len(live.Events), expectedTwoEvents)
+	assert.NotEmpty(t, live.Samples)
+	assert.Less(t, liveElapsed, earlyStopCeiling, "TraceExecUntil should terminate soon after expected exec chain instead of full 2s")
+}
+
+func TestTerminateTracedChildHandlesEINTRAndPtraceStop(t *testing.T) {
+	t.Parallel()
+
+	stopped := unix.WaitStatus(int(unix.SIGTRAP)<<8 | 0x7f)
+	waits, resumes, kills := 0, 0, 0
+	calls := traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			waits++
+			switch waits {
+			case 1:
+				return 0, unix.EINTR
+			case 2:
+				*status = stopped
+				return pid, nil
+			default:
+				*status = unix.WaitStatus(unix.SIGKILL)
+				return pid, nil
+			}
+		},
+		resume: func(_ int, sig int) error {
+			resumes++
+			assert.Equal(t, int(unix.SIGKILL), sig)
+			return nil
+		},
+		kill: func(_ int, sig unix.Signal) error {
+			kills++
+			assert.Equal(t, unix.SIGKILL, sig)
+			return nil
+		},
+	}
+	res := ExecDiagnostic{Status: "observed"}
+	terminateTracedChild(4242, &res, calls)
+	assert.Equal(t, 1, kills)
+	assert.Equal(t, 1, resumes)
+	assert.Equal(t, 3, waits)
+	assert.Empty(t, res.Reason)
+
+	// Non-ECHILD wait error is recorded cleanly without hanging.
+	errRes := ExecDiagnostic{Status: "observed"}
+	terminateTracedChild(4242, &errRes, traceCalls{
+		wait: func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return 0, unix.EINVAL },
+		kill: func(int, unix.Signal) error { return nil },
+	})
+	assert.Contains(t, errRes.Reason, unix.EINVAL.Error())
+
+	// Non-ESRCH resume error while unwinding a ptrace stop is recorded cleanly without looping.
+	resumeErrRes := ExecDiagnostic{Status: "observed"}
+	terminateTracedChild(4242, &resumeErrRes, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			*status = stopped
+			return pid, nil
+		},
+		resume: func(int, int) error { return unix.EPERM },
+		kill:   func(int, unix.Signal) error { return nil },
+	})
+	assert.Contains(t, resumeErrRes.Reason, unix.EPERM.Error())
+}

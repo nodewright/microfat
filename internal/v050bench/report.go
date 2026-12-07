@@ -155,7 +155,8 @@ func FormatSummaryMarkdown(rep Report) string {
 func writeADR0014Section(b *strings.Builder, decision ADR0014Decision) {
 	fmt.Fprintf(b, "## ADR-0014 Recommendation: `%s`\n\n", decision.Recommendation)
 	fmt.Fprintf(b, "- **Basis**: %s\n", decision.Basis)
-	fmt.Fprintf(b, "- **Envelope OOM Kills**: Format v3=`%d`, Format v2=`%d`\n", decision.V3OOMKills, decision.V2OOMKills)
+	fmt.Fprintf(b, "- **Envelope OOM Kills**: Format v3=`%d`, Format v2=`%d` (failures: v3=`%d`, v2=`%d`)\n",
+		decision.V3OOMKills, decision.V2OOMKills, decision.V3EnvelopeFailures, decision.V2EnvelopeFailures)
 	for _, r := range decision.Rationale {
 		fmt.Fprintf(b, "- %s\n", r)
 	}

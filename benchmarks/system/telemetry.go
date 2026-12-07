@@ -104,6 +104,9 @@ func (s *Sandbox) Read(phase string) map[string]schema.Measurement {
 				continue
 			}
 			for key, text := range ParseFields(string(data)) {
+				if file == "memory.stat" && isStaticMemoryLimit(key) {
+					continue
+				}
 				value, err := firstNumber(text)
 				if err != nil {
 					continue
@@ -128,12 +131,17 @@ func (s *Sandbox) Read(phase string) map[string]schema.Measurement {
 	return result
 }
 
+func isStaticMemoryLimit(key string) bool {
+	key = strings.TrimPrefix(key, "total_")
+	return key == "hierarchical_memory_limit" || key == "hierarchical_memsw_limit"
+}
+
 func isMemoryBytes(key string) bool {
 	key = strings.TrimPrefix(key, "total_") // v1 hierarchical counters preserve the base field's unit.
 	return slices.Contains([]string{"anon", "file", "shmem", "kernel", "kernel_stack", "pagetables", "sock", "slab",
 		"sec_pagetables", "percpu", "vmalloc", "zswap", "zswapped", "file_mapped", "file_dirty", "file_writeback", "swapcached",
 		"anon_thp", "file_thp", "shmem_thp", "unevictable", "slab_reclaimable", "slab_unreclaimable", "hugetlb",
-		"rss", "rss_huge", "cache", "mapped_file", "swap", "dirty", "writeback", "hierarchical_memory_limit", "hierarchical_memsw_limit",
+		"rss", "rss_huge", "cache", "mapped_file", "swap", "dirty", "writeback",
 		"active_anon", "inactive_anon", "active_file", "inactive_file"}, key)
 }
 

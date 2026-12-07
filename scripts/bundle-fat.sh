@@ -3,25 +3,68 @@ set -euo pipefail
 IFS=$'\n\t'
 shopt -s inherit_errexit
 
-# Helper to resolve variant path with retry/wait for concurrent GoReleaser builds
-resolve_variant_with_wait() {
-    local timeout_seconds=60
-    local poll_interval=0.5
-    local max_iterations=$(( timeout_seconds * 2 ))
-    local count=0
-    while [[ ${count} -lt ${max_iterations} ]]; do
-        for p in "$@"; do
-            if [[ -f "${p}" ]]; then
-                echo "${p}"
-                return 0
-            fi
-        done
-        sleep "${poll_interval}"
-        count=$((count + 1))
+resolve_variant() {
+    local p
+    for p in "$@"; do
+        if [[ -f "${p}" ]]; then
+            printf '%s\n' "${p}"
+            return 0
+        fi
     done
-    echo "ERROR: Timed out waiting for build artifact. None of the following paths exist: ${*}" >&2
+    echo "ERROR: Missing required build artifact. None of the following paths exist: ${*}" >&2
     return 1
 }
+
+COMPLETE_PATH=''
+if [[ "${1:-}" == '--complete' ]]; then
+    if [[ "$#" -lt 2 ]]; then
+        echo 'ERROR: --complete requires ARTIFACT_PATH [COMMIT] [EPOCH]' >&2
+        exit 2
+    fi
+    COMPLETE_PATH="${2}"
+    shift 2
+fi
+
+if [[ -n "${COMPLETE_PATH}" ]]; then
+    mkdir -p dist
+    exec 9>dist/.bundle-fat.lock
+    flock -x 9
+    if [[ ! -f "${COMPLETE_PATH}" ]]; then
+        echo "ERROR: Completed build artifact does not exist: ${COMPLETE_PATH}" >&2
+        exit 1
+    fi
+    : > "${COMPLETE_PATH}.ready"
+    ready_groups=(
+        "dist/microfat-amd64_linux_amd64_v1/microfat.ready|dist/microfat-amd64_linux_amd64/microfat.ready"
+        "dist/microfat-amd64_linux_amd64_v2/microfat.ready"
+        "dist/microfat-amd64_linux_amd64_v3/microfat.ready"
+        "dist/microfat-amd64_linux_amd64_v4/microfat.ready"
+        "dist/microfat-arm64-v8.0_linux_arm64_v8.0/microfat.ready|dist/microfat-arm64-v8.0_linux_arm64/microfat.ready"
+        "dist/microfat-arm64-v8.2_linux_arm64_v8.2/microfat.ready|dist/microfat-arm64-v8.2_linux_arm64/microfat.ready"
+        "dist/microfat-arm64-v9.0_linux_arm64_v9.0/microfat.ready|dist/microfat-arm64-v9.0_linux_arm64/microfat.ready"
+    )
+    all_ready=1
+    for group in "${ready_groups[@]}"; do
+        found=0
+        IFS='|' read -r -a candidates <<< "${group}"
+        for candidate in "${candidates[@]}"; do
+            if [[ -f "${candidate}" ]]; then
+                found=1
+                break
+            fi
+        done
+        if [[ "${found}" -eq 0 ]]; then
+            all_ready=0
+            break
+        fi
+    done
+    if [[ "${all_ready}" -eq 0 ]]; then
+        exec 9>&-
+        exit 0
+    fi
+    rm -f -- dist/*/*.ready
+    exec 9>&-
+fi
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 RELEASE_COMMIT="${1:-$(git rev-parse HEAD 2>/dev/null || echo unknown)}"
@@ -38,10 +81,10 @@ bash "${SCRIPT_DIR}/build-rust-stubs.sh" amd64 "${STUB_AMD64}" "${STUB_MIN_AMD64
 bash "${SCRIPT_DIR}/build-rust-stubs.sh" arm64 "${STUB_ARM64}" "${STUB_MIN_ARM64}" "${RELEASE_COMMIT}"
 
 # 1. AMD64 Fat Binary Assembly
-V1=$(resolve_variant_with_wait "dist/microfat-amd64_linux_amd64_v1/microfat" "dist/microfat-amd64_linux_amd64/microfat")
-V2=$(resolve_variant_with_wait "dist/microfat-amd64_linux_amd64_v2/microfat" "dist/microfat-amd64_linux_amd64/microfat")
-V3=$(resolve_variant_with_wait "dist/microfat-amd64_linux_amd64_v3/microfat" "dist/microfat-amd64_linux_amd64/microfat")
-V4=$(resolve_variant_with_wait "dist/microfat-amd64_linux_amd64_v4/microfat" "dist/microfat-amd64_linux_amd64/microfat")
+V1=$(resolve_variant "dist/microfat-amd64_linux_amd64_v1/microfat" "dist/microfat-amd64_linux_amd64/microfat")
+V2=$(resolve_variant "dist/microfat-amd64_linux_amd64_v2/microfat")
+V3=$(resolve_variant "dist/microfat-amd64_linux_amd64_v3/microfat")
+V4=$(resolve_variant "dist/microfat-amd64_linux_amd64_v4/microfat")
 OUT_AMD64="dist/microfat_linux_amd64_fat"
 
 if [[ -n "${V1}" && -n "${V2}" && -n "${V3}" && -n "${V4}" && -n "${STUB_AMD64}" ]]; then
@@ -65,9 +108,9 @@ else
 fi
 
 # 2. ARM64 Fat Binary Assembly
-ARM_V80=$(resolve_variant_with_wait "dist/microfat-arm64-v8.0_linux_arm64_v8.0/microfat" "dist/microfat-arm64-v8.0_linux_arm64/microfat")
-ARM_V82=$(resolve_variant_with_wait "dist/microfat-arm64-v8.2_linux_arm64_v8.2/microfat" "dist/microfat-arm64-v8.2_linux_arm64/microfat")
-ARM_V90=$(resolve_variant_with_wait "dist/microfat-arm64-v9.0_linux_arm64_v9.0/microfat" "dist/microfat-arm64-v9.0_linux_arm64/microfat")
+ARM_V80=$(resolve_variant "dist/microfat-arm64-v8.0_linux_arm64_v8.0/microfat" "dist/microfat-arm64-v8.0_linux_arm64/microfat")
+ARM_V82=$(resolve_variant "dist/microfat-arm64-v8.2_linux_arm64_v8.2/microfat" "dist/microfat-arm64-v8.2_linux_arm64/microfat")
+ARM_V90=$(resolve_variant "dist/microfat-arm64-v9.0_linux_arm64_v9.0/microfat" "dist/microfat-arm64-v9.0_linux_arm64/microfat")
 OUT_ARM64="dist/microfat_linux_arm64_fat"
 
 if [[ -n "${ARM_V80}" && -n "${ARM_V82}" && -n "${ARM_V90}" && -n "${STUB_ARM64}" ]]; then
@@ -89,3 +132,5 @@ else
     echo "ERROR: Missing required ARM64 build artifacts" >&2
     exit 1
 fi
+
+rm -f -- dist/*/*.ready

@@ -401,20 +401,42 @@ func sortedIntersection[V any](left, right map[int]V) []int {
 	return blocks
 }
 
-// SummarizeADR0014 evaluates whether Format v3 wins cleanly over Format v2 per ADR-0014 Section 2.2.
+// SummarizeADR0014 evaluates whether Format v3 wins cleanly over Format v2 per ADR-0014 Section 2.2
+// for the default candidate revision.
 func SummarizeADR0014(comparisons []PairedComparison, envelopes []EnvelopeObservation) ADR0014Decision {
-	decision := ADR0014Decision{Basis: "ADR-0014 Section 2.2 paired size, latency, peak RSS, and pack cost gate"}
+	return SummarizeADR0014ForRevision(RevisionCurrent, comparisons, envelopes)
+}
+
+func tallyRevisionEnvelopes(revision string, envelopes []EnvelopeObservation, decision *ADR0014Decision) {
+	revPrefix := ""
+	if revision != "" {
+		revPrefix = revision + "-f"
+	}
 	for _, env := range envelopes {
-		if env.OOMKills == 0 {
+		if revPrefix != "" && !strings.HasPrefix(env.ArmID, revPrefix) {
 			continue
 		}
+		failed := env.ExitCode != 0 || env.Error != ""
 		switch {
 		case strings.Contains(env.ArmID, "-f3-"):
 			decision.V3OOMKills += int(env.OOMKills)
+			if failed {
+				decision.V3EnvelopeFailures++
+			}
 		case strings.Contains(env.ArmID, "-f2-"):
 			decision.V2OOMKills += int(env.OOMKills)
+			if failed {
+				decision.V2EnvelopeFailures++
+			}
 		}
 	}
+}
+
+// SummarizeADR0014ForRevision evaluates whether Format v3 wins cleanly over Format v2 per ADR-0014 Section 2.2,
+// restricting memory-envelope OOM/exit-failure accounting strictly to arms belonging to revision.
+func SummarizeADR0014ForRevision(revision string, comparisons []PairedComparison, envelopes []EnvelopeObservation) ADR0014Decision {
+	decision := ADR0014Decision{Basis: "ADR-0014 Section 2.2 paired size, latency, peak RSS, and pack cost gate"}
+	tallyRevisionEnvelopes(revision, envelopes, &decision)
 
 	var completedLatencyPairs int
 	regressions := 0
@@ -448,12 +470,14 @@ func SummarizeADR0014(comparisons []PairedComparison, envelopes []EnvelopeObserv
 
 	sizeWin := hasSizeDelta && sizeDeltaPct <= adrSizeWinThreshold
 	oomClean := decision.V3OOMKills <= decision.V2OOMKills
-	if sizeWin && regressions == 0 && oomClean {
+	failuresClean := decision.V3EnvelopeFailures <= decision.V2EnvelopeFailures
+	if sizeWin && regressions == 0 && oomClean && failuresClean {
 		decision.Recommendation = DecisionDefaultCandidate
 		decision.Rationale = []string{
 			fmt.Sprintf("Format v3 reduced bundle size cleanly (median %.2f%% across v3-vs-v2 pairs) with zero significant "+
 				"startup/RSS/pack regressions.", sizeDeltaPct),
-			fmt.Sprintf("Tight-envelope OOM kills did not regress (v3=%d, v2=%d).", decision.V3OOMKills, decision.V2OOMKills),
+			fmt.Sprintf("Tight-envelope OOM kills and failures did not regress (OOM v3=%d, v2=%d; failures v3=%d, v2=%d).",
+				decision.V3OOMKills, decision.V2OOMKills, decision.V3EnvelopeFailures, decision.V2EnvelopeFailures),
 		}
 		return decision
 	}
@@ -470,6 +494,10 @@ func SummarizeADR0014(comparisons []PairedComparison, envelopes []EnvelopeObserv
 	if !oomClean {
 		decision.Rationale = append(decision.Rationale, fmt.Sprintf("Format v3 incurred more envelope OOM kills (v3=%d > v2=%d).",
 			decision.V3OOMKills, decision.V2OOMKills))
+	}
+	if !failuresClean {
+		decision.Rationale = append(decision.Rationale, fmt.Sprintf("Format v3 incurred more tight-envelope failures (v3=%d > v2=%d).",
+			decision.V3EnvelopeFailures, decision.V2EnvelopeFailures))
 	}
 	return decision
 }

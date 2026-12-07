@@ -19,12 +19,19 @@ import (
 )
 
 const (
-	traceInterval = time.Millisecond
-	traceDuration = 2 * time.Second
+	traceInterval     = time.Millisecond
+	traceDuration     = 2 * time.Second
+	traceSettleWindow = 50 * time.Millisecond
 )
 
 // TraceExec is a separate diagnostic pass; ptrace-disturbed timing never enters performance trials.
 func TraceExec(ctx context.Context, spec process.Spec) ExecDiagnostic {
+	return TraceExecUntil(ctx, spec, 0)
+}
+
+// TraceExecUntil traces exec transitions like TraceExec and stops cleanly once expectedExecEvents
+// have been observed plus a brief post-exec settling window, keeping traceDuration as the upper-bound safety timeout.
+func TraceExecUntil(ctx context.Context, spec process.Spec, expectedExecEvents int) ExecDiagnostic {
 	result := ExecDiagnostic{Status: "unavailable", Qualification: "ptrace diagnostic only; sampled maxima can miss peaks; " +
 		"exec-event RSS is cumulative through that boundary, not an allocation attribution or a difference of peaks"}
 	ctx, cancel := context.WithTimeout(ctx, traceDuration)
@@ -43,7 +50,8 @@ func TraceExec(ctx context.Context, spec process.Spec) ExecDiagnostic {
 	pid := cmd.Process.Pid
 	defer func() { _ = cmd.Process.Release() }()
 	start := time.Now()
-	return observeTrace(ctx, pid, start, result, traceCalls{unix.Wait4, unix.PtraceSetOptions, unix.PtraceCont, unix.Kill})
+	return observeTraceUntil(ctx, pid, start, result,
+		traceCalls{unix.Wait4, unix.PtraceSetOptions, unix.PtraceCont, unix.Kill}, expectedExecEvents)
 }
 
 // Syscalls are injected at this boundary for deterministic permission, disappearance and cleanup tests.
@@ -55,6 +63,12 @@ type traceCalls struct {
 }
 
 func observeTrace(ctx context.Context, pid int, start time.Time, result ExecDiagnostic, calls traceCalls) ExecDiagnostic {
+	return observeTraceUntil(ctx, pid, start, result, calls, 0)
+}
+
+func observeTraceUntil(
+	ctx context.Context, pid int, start time.Time, result ExecDiagnostic, calls traceCalls, expectedExecEvents int,
+) ExecDiagnostic {
 	var status unix.WaitStatus
 	var usage unix.Rusage
 	if _, err := calls.wait(pid, &status, 0, &usage); err != nil {
@@ -80,7 +94,7 @@ func observeTrace(ctx context.Context, pid int, start time.Time, result ExecDiag
 		_, _ = calls.wait(pid, &status, 0, nil)
 		return result
 	}
-	return traceLoop(ctx, pid, start, result, calls)
+	return traceLoop(ctx, pid, start, result, calls, expectedExecEvents)
 }
 
 func execEvent(pid int, start time.Time, usage unix.Rusage) ExecEvent {
@@ -96,10 +110,37 @@ func execEvent(pid int, start time.Time, usage unix.Rusage) ExecEvent {
 	return ExecEvent{ElapsedNS: time.Since(start).Nanoseconds(), Executable: executable, PeakRSSBytes: peak}
 }
 
-func traceLoop(ctx context.Context, pid int, start time.Time, result ExecDiagnostic, calls traceCalls) ExecDiagnostic {
+func terminateTracedChild(pid int, result *ExecDiagnostic, calls traceCalls) {
+	var status unix.WaitStatus
+	_ = calls.kill(-pid, unix.SIGKILL)
+	for {
+		waited, waitErr := calls.wait(pid, &status, 0, nil)
+		if waitErr != nil {
+			if errors.Is(waitErr, unix.EINTR) {
+				continue
+			}
+			if !errors.Is(waitErr, unix.ECHILD) {
+				result.Reason = waitErr.Error()
+			}
+			return
+		}
+		if waited == 0 || !status.Stopped() {
+			return
+		}
+		if err := calls.resume(pid, int(unix.SIGKILL)); err != nil && !errors.Is(err, unix.ESRCH) {
+			result.Reason = err.Error()
+			return
+		}
+	}
+}
+
+func traceLoop(
+	ctx context.Context, pid int, start time.Time, result ExecDiagnostic, calls traceCalls, expectedExecEvents int,
+) ExecDiagnostic {
 	ticker := time.NewTicker(traceInterval)
 	defer ticker.Stop()
 	result.Status = "observed"
+	var settleDeadline time.Time
 	for {
 		var status unix.WaitStatus
 		var usage unix.Rusage
@@ -135,16 +176,19 @@ func traceLoop(ctx context.Context, pid int, start time.Time, result ExecDiagnos
 				}
 			}
 		}
+		if expectedExecEvents > 0 && len(result.Events) >= expectedExecEvents && settleDeadline.IsZero() {
+			settleDeadline = time.Now().Add(traceSettleWindow)
+		}
 		phase := "exec-stage-" + strconv.Itoa(len(result.Events))
 		result.Samples = append(result.Samples, schema.ResourceSample{ElapsedNS: time.Since(start).Nanoseconds(), Phase: phase,
 			Metrics: ReadProcess("/proc", pid, phase)})
+		if !settleDeadline.IsZero() && !time.Now().Before(settleDeadline) {
+			terminateTracedChild(pid, &result, calls)
+			return result
+		}
 		select {
 		case <-ctx.Done():
-			_ = calls.kill(-pid, unix.SIGKILL)
-			_, waitErr := calls.wait(pid, &status, 0, nil)
-			if waitErr != nil && !errors.Is(waitErr, unix.ECHILD) {
-				result.Reason = waitErr.Error()
-			}
+			terminateTracedChild(pid, &result, calls)
 			return result
 		case <-ticker.C:
 		}
