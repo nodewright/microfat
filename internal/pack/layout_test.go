@@ -157,8 +157,13 @@ func TestTrimBinary_DictionaryCopyWriteError(t *testing.T) {
 	defer func() { _ = f.Close() }()
 
 	stub := []byte("STUB-HDR")
-	dict := []byte("DICT-PAYLOAD")
-	variant := []byte("VARIANT-PAYLOAD")
+	rawVariant := bytes.Repeat([]byte("VARIANT-PAYLOAD-"), 64)
+	dict, err := codec.TrainDictionary([][]byte{rawVariant, append([]byte("alt"), rawVariant...)}, 0, "default")
+	require.NoError(t, err)
+	enc, err := codec.NewZstdBlockEncoder("default", dict, 64*1024)
+	require.NoError(t, err)
+	compVariant := enc.Encode(nil, rawVariant)
+	require.NoError(t, enc.Close())
 
 	_, err = f.Write(stub)
 	require.NoError(t, err)
@@ -166,11 +171,11 @@ func TestTrimBinary_DictionaryCopyWriteError(t *testing.T) {
 	_, err = f.Write(dict)
 	require.NoError(t, err)
 	varOff := dictOff + int64(len(dict))
-	_, err = f.Write(variant)
+	_, err = f.Write(compVariant)
 	require.NoError(t, err)
 
 	dictSum := sha256.Sum256(dict)
-	varSum := sha256.Sum256(variant)
+	varSum := sha256.Sum256(rawVariant)
 	idx := &format.Index{
 		Version:          format.FormatVersion2,
 		AppName:          "app",
@@ -181,15 +186,15 @@ func TestTrimBinary_DictionaryCopyWriteError(t *testing.T) {
 		DictionarySHA256: hex.EncodeToString(dictSum[:]),
 		DictionaryID:     codec.DefaultDictionaryID,
 		Variants: []format.VariantEntry{{
-			Level:            "amd64_v1",
+			Level:            "v1",
 			Offset:           varOff,
-			CompressedSize:   int64(len(variant)),
-			UncompressedSize: int64(len(variant)),
+			CompressedSize:   int64(len(compVariant)),
+			UncompressedSize: int64(len(rawVariant)),
 			SHA256:           hex.EncodeToString(varSum[:]),
-			Compression:      codec.AlgorithmNone,
+			Compression:      codec.AlgorithmZstd,
 		}},
 	}
-	indexOffset := varOff + int64(len(variant))
+	indexOffset := varOff + int64(len(compVariant))
 	_, err = format.WriteIndexAndTrailer(f, idx, indexOffset)
 	require.NoError(t, err)
 
@@ -197,6 +202,6 @@ func TestTrimBinary_DictionaryCopyWriteError(t *testing.T) {
 	require.NoError(t, err)
 
 	out := &failingWriteSeeker{remaining: len(stub), err: errors.New("disk full")}
-	_, err = TrimBinary(f, info.Size(), "amd64_v1", out)
+	_, err = TrimBinary(f, info.Size(), "v1", out)
 	require.ErrorContains(t, err, "copying dictionary frame")
 }

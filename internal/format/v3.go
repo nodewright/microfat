@@ -724,7 +724,7 @@ func (idx *V3Index) validateV3Variants(targetArch string) error {
 			return fmt.Errorf("%w: variant %d has empty level", ErrInvalidVariant, i)
 		}
 		norm := NormalizeVariant(v.Level)
-		if microarch.Rank(targetArch, norm) <= 0 {
+		if v.Level != norm || microarch.Rank(targetArch, norm) <= 0 {
 			return fmt.Errorf("%w: variant %q invalid for %s", ErrInvalidVariant, v.Level, targetArch)
 		}
 		if _, dup := seen[norm]; dup {

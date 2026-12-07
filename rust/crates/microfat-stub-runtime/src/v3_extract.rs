@@ -28,7 +28,7 @@ use crate::cgroup_linux::CgroupLimits;
 use crate::extract::{
     decompress_lz4_slice, decompress_zstd_slice_with_decoder, extract_variant_to_fd_with_mmap,
     hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_push_decoder,
-    try_load_verified_dict,
+    try_load_verified_dict, verify_variant_integrity,
 };
 use crate::io::{online_cpu_count, pread_exact, pwrite_all_fd, ByteCow, MappedFile};
 use crate::sha256_hw::FastSha256;
@@ -55,6 +55,121 @@ pub enum ExtractionSource<'a> {
         dict_bytes: Option<&'a [u8]>,
         plan: &'a V3ExtractionPlan,
     },
+}
+
+pub fn verify_source_integrity(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    source: ExtractionSource<'_>,
+) -> Result<(), &'static str> {
+    match source {
+        ExtractionSource::V2 {
+            variant,
+            dict_bytes,
+            zstd_max_window,
+        } => verify_variant_integrity(src_fd, mapped, variant, dict_bytes, zstd_max_window),
+        ExtractionSource::V3 {
+            index,
+            dict_bytes,
+            plan,
+        } => verify_v3_variant_integrity(src_fd, mapped, index, dict_bytes, plan),
+    }
+}
+
+pub fn verify_v3_variant_integrity(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    dict_bytes: Option<&[u8]>,
+    plan: &V3ExtractionPlan,
+) -> Result<(), &'static str> {
+    let mapped_slice = mapped.map(MappedFile::as_slice);
+    let mut raw_buf: Vec<u8> = vec![0u8; plan.max_block_raw_size];
+    let mut comp_buf: Vec<u8> = Vec::new();
+    let mut zstd_dec: Option<ZstdPushDecoder> = None;
+    let mut orig_hasher = FastSha256::new();
+    let mut emitted = 0u64;
+
+    for ext_res in index.selected.extents(index.header.machine) {
+        let ext = ext_res.map_err(|_| "invalid Format v3 extent")?;
+        let blk = index
+            .block_meta(ext.block_idx)
+            .ok_or("Format v3 extent references out-of-range block")?;
+        let raw_len = blk.raw_size as usize;
+        if raw_len > raw_buf.len() {
+            return Err("Format v3 block exceeds planned buffer size");
+        }
+        let comp_len = blk.compressed_size as usize;
+        let src_slice: &[u8] = if let Some(s) = mapped_block_slice(mapped_slice, &blk) {
+            s
+        } else {
+            if comp_buf.len() < comp_len {
+                comp_buf.resize(comp_len, 0);
+            }
+            pread_exact(src_fd, &mut comp_buf[..comp_len], blk.offset)
+                .map_err(|_| "failed reading Format v3 compressed block")?;
+            &comp_buf[..comp_len]
+        };
+
+        let mut blk_hasher = FastSha256::new();
+        let produced = match blk.codec {
+            V3BlockCodec::None => {
+                if src_slice.len() != raw_len {
+                    return Err("uncompressed Format v3 block size mismatch");
+                }
+                raw_buf[..raw_len].copy_from_slice(src_slice);
+                blk_hasher.update(src_slice);
+                raw_len
+            }
+            V3BlockCodec::Zstd => {
+                let dec = if let Some(existing) = zstd_dec.as_mut() {
+                    existing
+                } else {
+                    let created = make_zstd_push_decoder(
+                        dict_bytes,
+                        plan.max_block_raw_size,
+                        plan.zstd_max_window,
+                    )?;
+                    zstd_dec.insert(created)
+                };
+                decompress_zstd_slice_with_decoder(
+                    dec,
+                    src_slice,
+                    &mut raw_buf[..raw_len],
+                    &mut blk_hasher,
+                )?
+            }
+            V3BlockCodec::Lz4 => {
+                decompress_lz4_slice(src_slice, &mut raw_buf[..raw_len], &mut blk_hasher)?
+            }
+        };
+
+        if produced != raw_len {
+            return Err("decompressed Format v3 block length mismatch");
+        }
+        if blk_hasher.finalize() != blk.sha256 {
+            return Err("decompressed Format v3 block SHA-256 mismatch");
+        }
+        if ext.filtered {
+            unfilter_block_slice_in_place(
+                index.header.machine,
+                &mut raw_buf[..raw_len],
+                ext.filter_base_pos,
+            )?;
+        }
+        orig_hasher.update(&raw_buf[..raw_len]);
+        emitted = emitted
+            .checked_add(raw_len as u64)
+            .ok_or("Format v3 payload size overflow")?;
+    }
+
+    if emitted != index.selected.uncompressed_size {
+        return Err("reconstructed Format v3 payload byte count mismatch");
+    }
+    if orig_hasher.finalize() != index.selected.orig_sha256 {
+        return Err("reconstructed Format v3 payload SHA-256 checksum mismatch");
+    }
+    Ok(())
 }
 
 pub fn extract_source_to_fd(

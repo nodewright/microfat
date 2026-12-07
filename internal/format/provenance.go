@@ -34,6 +34,16 @@ const (
 	elfNoteHeaderBytes    = 12
 	elfNoteAlignMask      = 3
 	maxNoteSegmentBytes   = 1024 * 1024
+	elf64EhdrSize         = 64
+	elf64PhdrSize         = 56
+	elf64MaxPhnum         = 1024
+	elf64PhoffOffset      = 32
+	elf64PhentsizeOffset  = 54
+	elf64PhnumOffset      = 56
+	elf64PhTypeEnd        = 4
+	elf64PhOffStart       = 8
+	elf64PhFileszStart    = 32
+	elf64MaxOffset        = uint64(1 << 62)
 	stubImplRust          = "rust"
 	stubProfileMin        = "minimal"
 	stubProfileFull       = "full"
@@ -77,30 +87,64 @@ func ReadStubProvenance(path string) (*StubProvenance, error) {
 	return ReadStubProvenanceFromReader(f)
 }
 
-// ReadStubProvenanceFromReader parses MICROFAT PT_NOTE provenance records from r.
-// Returns (nil, nil) if r is not an ELF image or carries no MICROFAT stub note.
+// ReadStubProvenanceFromReader parses MICROFAT PT_NOTE provenance records from r
+// using bounded ELF64 program header reads without touching section headers or .shstrtab.
+// Returns (nil, nil) if r is not a supported ELF64 image or carries no MICROFAT stub note.
 func ReadStubProvenanceFromReader(r io.ReaderAt) (*StubProvenance, error) {
 	if r == nil {
 		return nil, nil
 	}
-	ef, err := elf.NewFile(r)
-	if err != nil {
+	var ehdr [elf64EhdrSize]byte
+	if _, err := readFullAt(r, ehdr[:], 0); err != nil {
 		return nil, nil
 	}
-	defer func() { _ = ef.Close() }()
+	if ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' {
+		return nil, nil
+	}
+	if ehdr[elf.EI_CLASS] != byte(elf.ELFCLASS64) {
+		return nil, nil
+	}
+	var order binary.ByteOrder
+	switch ehdr[elf.EI_DATA] {
+	case byte(elf.ELFDATA2LSB):
+		order = binary.LittleEndian
+	case byte(elf.ELFDATA2MSB):
+		order = binary.BigEndian
+	default:
+		return nil, nil
+	}
+
+	phoff := order.Uint64(ehdr[elf64PhoffOffset : elf64PhoffOffset+8])
+	phentsize := order.Uint16(ehdr[elf64PhentsizeOffset : elf64PhentsizeOffset+2])
+	phnum := order.Uint16(ehdr[elf64PhnumOffset : elf64PhnumOffset+2])
+	if phnum == 0 || phnum > elf64MaxPhnum || phentsize != elf64PhdrSize || phoff > elf64MaxOffset {
+		return nil, nil
+	}
+
+	phTableSize := int(phnum) * elf64PhdrSize
+	phTable := make([]byte, phTableSize)
+	// #nosec G115 -- phoff bounded <= 1<<62 above
+	if _, err := readFullAt(r, phTable, int64(phoff)); err != nil {
+		return nil, nil
+	}
 
 	prov := &StubProvenance{}
 	hasStubNote := false
 
-	for _, prog := range ef.Progs {
-		if prog.Type != elf.PT_NOTE || prog.Filesz == 0 || prog.Filesz > maxNoteSegmentBytes {
+	for i := range int(phnum) {
+		ent := phTable[i*elf64PhdrSize : (i+1)*elf64PhdrSize]
+		pType := elf.ProgType(order.Uint32(ent[:elf64PhTypeEnd]))
+		pOff := order.Uint64(ent[elf64PhOffStart : elf64PhOffStart+8])
+		pFilesz := order.Uint64(ent[elf64PhFileszStart : elf64PhFileszStart+8])
+		if pType != elf.PT_NOTE || pFilesz == 0 || pFilesz > maxNoteSegmentBytes || pOff > elf64MaxOffset {
 			continue
 		}
-		seg, readErr := io.ReadAll(io.LimitReader(prog.Open(), int64(prog.Filesz)))
-		if readErr != nil || uint64(len(seg)) != prog.Filesz {
+		seg := make([]byte, int(pFilesz))
+		// #nosec G115 -- pOff bounded <= 1<<62 above
+		if _, readErr := readFullAt(r, seg, int64(pOff)); readErr != nil {
 			continue
 		}
-		if parseNoteSegment(seg, ef.ByteOrder, prov) {
+		if parseNoteSegment(seg, order, prov) {
 			hasStubNote = true
 		}
 	}
@@ -109,6 +153,17 @@ func ReadStubProvenanceFromReader(r io.ReaderAt) (*StubProvenance, error) {
 		return nil, nil
 	}
 	return prov, nil
+}
+
+func readFullAt(r io.ReaderAt, buf []byte, off int64) (int, error) {
+	n, err := r.ReadAt(buf, off)
+	if n == len(buf) && (err == nil || err == io.EOF) {
+		return n, nil
+	}
+	if err == nil {
+		return n, io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 // DetectStubEngine inspects path and returns the launcher engine identifier.
@@ -139,7 +194,7 @@ func DetectStubEngineFromReader(r io.ReaderAt) string {
 }
 
 func detectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
-	if bi == nil {
+	if bi == nil || !strings.HasSuffix(bi.Path, legacyGoStubPkgSuffix) {
 		return StubEngineUnknown
 	}
 	for _, setting := range bi.Settings {
@@ -151,10 +206,7 @@ func detectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
 			}
 		}
 	}
-	if strings.HasSuffix(bi.Path, legacyGoStubPkgSuffix) {
-		return StubEngineGoFull
-	}
-	return StubEngineUnknown
+	return StubEngineGoFull
 }
 
 func alignUp4(n uint32) (int, bool) {

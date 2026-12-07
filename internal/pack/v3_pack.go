@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -50,6 +51,18 @@ const (
 	v3SplitMixS1           = 30
 	v3SplitMixS2           = 27
 	v3SplitMixS3           = 31
+
+	v3ELF64EhdrSize           = 64
+	v3ELF64ShdrSize           = 64
+	v3ELF64MachineOff         = 18
+	v3ELF64ShoffOff           = 40
+	v3ELF64ShentsizeOff       = 58
+	v3ELF64ShnumOff           = 60
+	v3ELF64ShTypeOff          = 4
+	v3ELF64ShFlagsOff         = 8
+	v3ELF64ShOffsetOff        = 24
+	v3ELF64ShSizeOff          = 32
+	v3VerifyBlockCacheMaxByte = 64 * packMebiByte
 )
 
 var v3GearTable = buildV3GearTable()
@@ -100,17 +113,73 @@ func v3FastCDCMasks(avgSize int) (minSize, maxSize int, maskS, maskL uint64) {
 	return minSize, maxSize, maskS, maskL
 }
 
+type v3ELF64Section struct {
+	shType elf.SectionType
+	flags  uint64
+	offset uint64
+	size   uint64
+}
+
+// parseELF64SectionsBounded parses only ELF64 section header bounds/flags directly from data,
+// avoiding stdlib debug/elf.NewFile which eagerly allocates and decompresses .shstrtab.
+func parseELF64SectionsBounded(data []byte) (elf.Machine, []v3ELF64Section, bool) {
+	if len(data) < v3ELF64EhdrSize {
+		return 0, nil, false
+	}
+	if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
+		return 0, nil, false
+	}
+	if data[elf.EI_CLASS] != byte(elf.ELFCLASS64) {
+		return 0, nil, false
+	}
+	var order binary.ByteOrder
+	switch data[elf.EI_DATA] {
+	case byte(elf.ELFDATA2LSB):
+		order = binary.LittleEndian
+	case byte(elf.ELFDATA2MSB):
+		order = binary.BigEndian
+	default:
+		return 0, nil, false
+	}
+
+	machine := elf.Machine(order.Uint16(data[v3ELF64MachineOff : v3ELF64MachineOff+2]))
+	shoff := order.Uint64(data[v3ELF64ShoffOff : v3ELF64ShoffOff+8])
+	shentsize := order.Uint16(data[v3ELF64ShentsizeOff : v3ELF64ShentsizeOff+2])
+	shnum := order.Uint16(data[v3ELF64ShnumOff : v3ELF64ShnumOff+2])
+	if shnum == 0 || shoff == 0 {
+		return machine, nil, true
+	}
+	if shentsize != v3ELF64ShdrSize {
+		return 0, nil, false
+	}
+	tableBytes := uint64(shnum) * v3ELF64ShdrSize
+	totalLen := uint64(len(data))
+	if shoff > totalLen || tableBytes > totalLen-shoff {
+		return 0, nil, false
+	}
+
+	sections := make([]v3ELF64Section, 0, shnum)
+	for i := range uint64(shnum) {
+		base := shoff + i*v3ELF64ShdrSize
+		ent := data[base : base+v3ELF64ShdrSize]
+		sections = append(sections, v3ELF64Section{
+			shType: elf.SectionType(order.Uint32(ent[v3ELF64ShTypeOff : v3ELF64ShTypeOff+4])),
+			flags:  order.Uint64(ent[v3ELF64ShFlagsOff : v3ELF64ShFlagsOff+8]),
+			offset: order.Uint64(ent[v3ELF64ShOffsetOff : v3ELF64ShOffsetOff+8]),
+			size:   order.Uint64(ent[v3ELF64ShSizeOff : v3ELF64ShSizeOff+8]),
+		})
+	}
+	return machine, sections, true
+}
+
 func v3ExecutableRangesELF(elfBytes []byte) ([]format.V3ExecRange, uint16, error) {
-	ef, err := elf.NewFile(bytes.NewReader(elfBytes))
-	if err != nil {
+	elfMachine, sections, ok := parseELF64SectionsBounded(elfBytes)
+	if !ok {
 		return nil, format.V3MachineNone, nil
 	}
-	defer func() {
-		_ = ef.Close()
-	}()
 
 	var machine uint16
-	switch ef.Machine {
+	switch elfMachine {
 	case elf.EM_X86_64:
 		machine = format.V3MachineX86_64
 	case elf.EM_AARCH64:
@@ -121,15 +190,15 @@ func v3ExecutableRangesELF(elfBytes []byte) ([]format.V3ExecRange, uint16, error
 
 	totalLen := uint64(len(elfBytes))
 	var ranges []format.V3ExecRange
-	for _, s := range ef.Sections {
-		if s.Type == elf.SHT_NOBITS || (s.Flags&elf.SHF_EXECINSTR) == 0 || s.Size == 0 {
+	for i, s := range sections {
+		if s.shType == elf.SHT_NOBITS || (s.flags&uint64(elf.SHF_EXECINSTR)) == 0 || s.size == 0 {
 			continue
 		}
-		if s.Offset > totalLen || s.Size > totalLen-s.Offset {
-			return nil, machine, fmt.Errorf("%w: section %s [%d,+%d) outside %d",
-				format.ErrInvalidELFRange, s.Name, s.Offset, s.Size, totalLen)
+		if s.offset > totalLen || s.size > totalLen-s.offset {
+			return nil, machine, fmt.Errorf("%w: section %d [%d,+%d) outside %d",
+				format.ErrInvalidELFRange, i, s.offset, s.size, totalLen)
 		}
-		ranges = append(ranges, format.V3ExecRange{Start: s.Offset, End: s.Offset + s.Size})
+		ranges = append(ranges, format.V3ExecRange{Start: s.offset, End: s.offset + s.size})
 	}
 	sort.Slice(ranges, func(i, j int) bool {
 		if ranges[i].Start == ranges[j].Start {
@@ -162,22 +231,22 @@ func v3SectionAlignedSpans(raw []byte) []format.V3ExecRange {
 	if total == 0 {
 		return nil
 	}
-	ef, err := elf.NewFile(bytes.NewReader(raw))
-	if err != nil {
+	_, sections, ok := parseELF64SectionsBounded(raw)
+	if !ok {
 		return []format.V3ExecRange{{Start: 0, End: total}}
 	}
-	defer func() {
-		_ = ef.Close()
-	}()
 
-	cuts := make([]uint64, 0, v3CDCSizeMult+len(ef.Sections)*v3CDCSizeMult)
+	cuts := make([]uint64, 0, v3CDCSizeMult+len(sections)*v3CDCSizeMult)
 	cuts = append(cuts, 0, total)
-	for _, s := range ef.Sections {
-		if s.Type == elf.SHT_NOBITS || s.Size == 0 || s.Offset >= total {
+	for _, s := range sections {
+		if s.shType == elf.SHT_NOBITS || s.size == 0 || s.offset >= total {
 			continue
 		}
-		end := min(s.Offset+s.Size, total)
-		cuts = append(cuts, s.Offset, end)
+		end := total
+		if s.size < total-s.offset {
+			end = s.offset + s.size
+		}
+		cuts = append(cuts, s.offset, end)
 	}
 	sort.Slice(cuts, func(i, j int) bool { return cuts[i] < cuts[j] })
 	var spans []format.V3ExecRange
@@ -938,10 +1007,6 @@ func trimBinaryV3(
 	if err != nil || stubSize > totalSize {
 		return nil, fmt.Errorf("%w: invalid stub offset in format v3 index", format.ErrInvalidV3Index)
 	}
-	if _, err := io.Copy(out, io.NewSectionReader(r, 0, stubSize)); err != nil {
-		return nil, fmt.Errorf("copying stub binary: %w", err)
-	}
-
 	keptBlocks, reindexedExtents, origIndices, err := format.CompactV3BlockPool(v3.Blocks, *selected)
 	if err != nil {
 		return nil, err
@@ -955,6 +1020,26 @@ func trimBinaryV3(
 				break
 			}
 		}
+	}
+
+	var dictBytes []byte
+	verifyV3 := v3
+	if keepDict {
+		dictBytes, err = format.ReadVerifiedV3Dictionary(r, v3)
+		if err != nil {
+			return nil, fmt.Errorf("verifying format v3 dictionary before trim: %w", err)
+		}
+	} else if v3.HasDict {
+		v3NoDict := *v3
+		v3NoDict.HasDict = false
+		verifyV3 = &v3NoDict
+	}
+	if err := format.ReconstructV3Variant(r, verifyV3, selected.Level, io.Discard, dictBytes, 0); err != nil {
+		return nil, fmt.Errorf("verifying selected variant %q before trim: %w", selected.Level, err)
+	}
+
+	if _, err := io.Copy(out, io.NewSectionReader(r, 0, stubSize)); err != nil {
+		return nil, fmt.Errorf("copying stub binary: %w", err)
 	}
 
 	currentOffset := stubSize
@@ -1021,25 +1106,158 @@ func verifyBinaryV3(r io.ReaderAt, idx *format.Index, v3 *format.V3Index) (*form
 	if err != nil {
 		return nil, nil, err
 	}
-	results := make([]VerificationResult, 0, len(v3.Variants))
-	for i, v := range v3.Variants {
-		entry := idx.Variants[i]
-		res := VerificationResult{
-			Level:            entry.Level,
-			CompressedSize:   entry.CompressedSize,
-			UncompressedSize: entry.UncompressedSize,
-			ExpectedSHA256:   entry.SHA256,
+
+	remRefs := make([]int, len(v3.Blocks))
+	for _, v := range v3.Variants {
+		for _, ext := range v.Extents {
+			if int(ext.BlockIdx) < len(remRefs) {
+				remRefs[ext.BlockIdx]++
+			}
 		}
-		hasher := sha256.New()
-		if recErr := format.ReconstructV3Variant(r, v3, v.Level, hasher, dictBytes, 0); recErr != nil {
-			res.Error = recErr
-			res.ErrorString = recErr.Error()
-			results = append(results, res)
+	}
+
+	blockDec := format.NewV3BlockDecoder(dictBytes, codec.DefaultDecoderMaxWindow)
+	defer blockDec.Close()
+
+	var scratchBuf bytes.Buffer
+	for i, blk := range v3.Blocks {
+		if remRefs[i] > 0 {
 			continue
 		}
-		res.ActualSHA256 = hex.EncodeToString(hasher.Sum(nil))
-		res.Valid = true
-		results = append(results, res)
+		if blkErr := blockDec.DecodeBlock(r, blk, &scratchBuf); blkErr != nil {
+			return nil, nil, fmt.Errorf("verifying unreferenced format v3 block %d: %w", i, blkErr)
+		}
+	}
+
+	cache := newV3VerifyBlockCache(remRefs)
+	results := make([]VerificationResult, 0, len(v3.Variants))
+	for i, v := range v3.Variants {
+		results = append(results, verifyV3VariantWithCache(r, v3, idx.Variants[i], v, blockDec, cache, &scratchBuf))
 	}
 	return idx, results, nil
+}
+
+type v3VerifyBlockCache struct {
+	remRefs   []int
+	entries   map[uint32][]byte
+	errs      map[uint32]error
+	usedBytes int64
+	workBuf   []byte
+}
+
+func newV3VerifyBlockCache(remRefs []int) *v3VerifyBlockCache {
+	return &v3VerifyBlockCache{
+		remRefs: remRefs,
+		entries: make(map[uint32][]byte),
+		errs:    make(map[uint32]error),
+	}
+}
+
+func (c *v3VerifyBlockCache) decodeOrHit(
+	r io.ReaderAt,
+	blkIdx uint32,
+	blk format.V3BlockMeta,
+	blockDec *format.V3BlockDecoder,
+	scratchBuf *bytes.Buffer,
+) ([]byte, error) {
+	if cachedErr, failed := c.errs[blkIdx]; failed {
+		c.remRefs[blkIdx]--
+		if c.remRefs[blkIdx] <= 0 {
+			delete(c.errs, blkIdx)
+		}
+		return nil, cachedErr
+	}
+	if cached, ok := c.entries[blkIdx]; ok {
+		c.remRefs[blkIdx]--
+		if c.remRefs[blkIdx] <= 0 {
+			delete(c.entries, blkIdx)
+			c.usedBytes -= int64(len(cached))
+		}
+		return cached, nil
+	}
+	if err := blockDec.DecodeBlock(r, blk, scratchBuf); err != nil {
+		c.remRefs[blkIdx]--
+		if c.remRefs[blkIdx] > 0 {
+			c.errs[blkIdx] = err
+		}
+		return nil, err
+	}
+	raw := scratchBuf.Bytes()
+	c.remRefs[blkIdx]--
+	if c.remRefs[blkIdx] > 0 && c.usedBytes+int64(len(raw)) <= v3VerifyBlockCacheMaxByte {
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		c.entries[blkIdx] = cp
+		c.usedBytes += int64(len(cp))
+		return cp, nil
+	}
+	return raw, nil
+}
+
+func verifyV3VariantWithCache(
+	r io.ReaderAt,
+	v3 *format.V3Index,
+	entry format.VariantEntry,
+	v format.V3VariantMeta,
+	blockDec *format.V3BlockDecoder,
+	cache *v3VerifyBlockCache,
+	scratchBuf *bytes.Buffer,
+) VerificationResult {
+	res := VerificationResult{
+		Level:            entry.Level,
+		CompressedSize:   entry.CompressedSize,
+		UncompressedSize: entry.UncompressedSize,
+		ExpectedSHA256:   entry.SHA256,
+	}
+	origHasher := sha256.New()
+	var emitted uint64
+	for ei, ext := range v.Extents {
+		if int(ext.BlockIdx) >= len(v3.Blocks) {
+			res.Error = format.ErrInvalidV3Extent
+			res.ErrorString = res.Error.Error()
+			return res
+		}
+		blk := v3.Blocks[ext.BlockIdx]
+		raw, dErr := cache.decodeOrHit(r, ext.BlockIdx, blk, blockDec, scratchBuf)
+		if dErr != nil {
+			res.Error = fmt.Errorf("decompressing block %d (extent %d): %w", ext.BlockIdx, ei, dErr)
+			res.ErrorString = res.Error.Error()
+			return res
+		}
+		toHash := raw
+		if ext.Filtered {
+			if cap(cache.workBuf) < len(raw) {
+				cache.workBuf = make([]byte, len(raw))
+			}
+			work := cache.workBuf[:len(raw)]
+			copy(work, raw)
+			if fErr := format.ApplyExtentFilterInPlace(work, v3.Machine, ext.FilterBasePos, false); fErr != nil {
+				res.Error = fmt.Errorf("unfiltering extent %d: %w", ei, fErr)
+				res.ErrorString = res.Error.Error()
+				return res
+			}
+			toHash = work
+		}
+		_, _ = origHasher.Write(toHash)
+		emitted += uint64(len(toHash))
+	}
+	if emitted != v.UncompressedSize {
+		res.Error = fmt.Errorf("%w: emitted %d bytes, expected %d", format.ErrV3CoverageMismatch, emitted, v.UncompressedSize)
+		res.ErrorString = res.Error.Error()
+		return res
+	}
+	var sum [format.HashLen]byte
+	origSum := origHasher.Sum(sum[:0])
+	res.ActualSHA256 = hex.EncodeToString(origSum)
+	if !bytes.Equal(origSum, v.OrigSHA256[:]) {
+		res.Error = fmt.Errorf("%w: variant %s expected %s, got %s",
+			format.ErrPayloadCorrupted,
+			v.Level,
+			hex.EncodeToString(v.OrigSHA256[:]),
+			res.ActualSHA256)
+		res.ErrorString = res.Error.Error()
+		return res
+	}
+	res.Valid = true
+	return res
 }

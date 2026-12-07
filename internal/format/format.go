@@ -537,8 +537,8 @@ func (idx *Index) validateVariantBounds(indexOffset int64, lastEnd int64) error 
 			return fmt.Errorf("%w: variant at index %d has empty level", ErrInvalidVariant, i)
 		}
 		normLevel := NormalizeVariant(v.Level)
-		if microarch.Rank(idx.TargetArch, normLevel) <= 0 {
-			return fmt.Errorf("%w: variant %q is not a valid tier for target arch %q", ErrInvalidVariant, v.Level, idx.TargetArch)
+		if v.Level != normLevel || microarch.Rank(idx.TargetArch, normLevel) <= 0 {
+			return fmt.Errorf("%w: variant %q is not a canonical tier for target arch %q", ErrInvalidVariant, v.Level, idx.TargetArch)
 		}
 		if _, exists := seenLevels[normLevel]; exists {
 			return fmt.Errorf("%w: duplicate normalized variant level %q", ErrDuplicateVariant, normLevel)

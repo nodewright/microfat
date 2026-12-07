@@ -593,7 +593,9 @@ fn write_verified_chunk(
         .checked_add(data.len() as u64)
         .filter(|&w| w <= expected_size)
         .ok_or("decompressed payload exceeds declared UncompressedSize")?;
-    write_all_fd(target_fd, data).map_err(target_write_err_msg)?;
+    if target_fd >= 0 {
+        write_all_fd(target_fd, data).map_err(target_write_err_msg)?;
+    }
     sha_hasher.update(data);
     *written = next;
     Ok(())
@@ -676,6 +678,24 @@ fn decompress_zstd_streaming_fd(
             }
         }
     }
+}
+
+pub fn verify_variant_integrity(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    variant: &SelectedVariant<'_>,
+    dict_bytes: Option<&[u8]>,
+    zstd_max_window: u64,
+) -> Result<(), &'static str> {
+    extract_variant_to_fd_with_mmap(
+        src_fd,
+        mapped,
+        variant,
+        dict_bytes,
+        zstd_max_window,
+        -1,
+        false,
+    )
 }
 
 pub fn extract_variant_to_fd(
@@ -816,15 +836,17 @@ pub fn extract_variant_to_fd_with_mmap(
                     decompress_lz4_slice(&raw, &mut full_dst, &mut sha_hasher)?
                 }
             };
-            write_all_fd(target_fd, &full_dst[..n]).map_err(|errno| match errno {
-                libc::ENOSPC => {
-                    "failed writing decompressed lz4 payload: no space left on device (ENOSPC)"
-                }
-                libc::EROFS => {
-                    "failed writing decompressed lz4 payload: read-only file system (EROFS)"
-                }
-                _ => "failed writing decompressed lz4 payload",
-            })?;
+            if target_fd >= 0 {
+                write_all_fd(target_fd, &full_dst[..n]).map_err(|errno| match errno {
+                    libc::ENOSPC => {
+                        "failed writing decompressed lz4 payload: no space left on device (ENOSPC)"
+                    }
+                    libc::EROFS => {
+                        "failed writing decompressed lz4 payload: read-only file system (EROFS)"
+                    }
+                    _ => "failed writing decompressed lz4 payload",
+                })?;
+            }
             n as u64
         }
     };

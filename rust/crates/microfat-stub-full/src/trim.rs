@@ -5,8 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use microfat_stub_core::format::{
-    DictMeta, SelectedVariant, V2Header, ValidatedIndex, FORMAT_VERSION_2, INDEX_MAGIC_V2,
-    TRAILER_MAGIC, TRAILER_SIZE,
+    Compression, DictMeta, SelectedVariant, V2Header, ValidatedIndex, FORMAT_VERSION_2,
+    INDEX_MAGIC_V2, TRAILER_MAGIC, TRAILER_SIZE,
 };
 use microfat_stub_core::format_v3::{
     V3BlockCodec, V3BlockMeta, V3ParsedIndex, V3SelectedVariant, FORMAT_VERSION_3, INDEX_MAGIC_V3,
@@ -22,7 +22,7 @@ use microfat_stub_runtime::launcher::{
     as_extraction_source, try_prepare_extraction, SelectedIndex,
 };
 use microfat_stub_runtime::sha256_hw::FastSha256;
-use microfat_stub_runtime::v3_extract::extract_source_to_fd;
+use microfat_stub_runtime::v3_extract::{extract_source_to_fd, verify_source_integrity};
 
 pub(crate) fn resolve_trim_created_unix_from(
     raw_env: Option<&[u8]>,
@@ -146,17 +146,34 @@ pub fn trim_v2_to_fd(
         return Err(String::from("invalid stub offset in binary index"));
     }
 
+    let keep_dict =
+        selected.compression == Compression::Zstd && header.dict.is_some_and(|d| d.size > 0);
+    let kept_dict = if keep_dict { header.dict } else { None };
+    let verify_sel = SelectedIndex::V2(ValidatedIndex {
+        dict: kept_dict,
+        selected: *selected,
+        variant_count: header.variant_count,
+    });
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
+    let (budget, dict_cow) =
+        try_prepare_extraction(&verify_sel, cgroup_limits, src_fd, mapped, false)
+            .map_err(String::from)?;
+    let source = as_extraction_source(
+        &verify_sel,
+        &budget,
+        dict_cow.as_ref().map(ByteCow::as_slice),
+    );
+    verify_source_integrity(src_fd, mapped, source).map_err(String::from)?;
+
     copy_range_to_fd(src_fd, mapped, 0, stub_size, out_fd).map_err(String::from)?;
     let mut current_off = stub_size;
     let mut new_dict_off = 0u64;
-    if let Some(d) = header.dict {
-        if d.size > 0 {
-            copy_range_to_fd(src_fd, mapped, d.offset, d.size, out_fd).map_err(String::from)?;
-            new_dict_off = current_off;
-            current_off = current_off
-                .checked_add(d.size)
-                .ok_or_else(|| String::from("trimmed dictionary offset overflow"))?;
-        }
+    if let Some(d) = kept_dict {
+        copy_range_to_fd(src_fd, mapped, d.offset, d.size, out_fd).map_err(String::from)?;
+        new_dict_off = current_off;
+        current_off = current_off
+            .checked_add(d.size)
+            .ok_or_else(|| String::from("trimmed dictionary offset overflow"))?;
     }
 
     copy_range_to_fd(
@@ -176,7 +193,7 @@ pub fn trim_v2_to_fd(
         header,
         created_unix,
         new_dict_off,
-        header.dict,
+        kept_dict,
         selected,
         new_var_off,
     )?;
@@ -324,13 +341,30 @@ pub fn trim_v3_to_fd(
         return Err(String::from("invalid stub offset in format v3 index"));
     }
 
-    copy_range_to_fd(src_fd, mapped, 0, min_off, out_fd).map_err(String::from)?;
     let compacted = compact_v3_block_pool(parsed, selected)?;
     let mut kept_blocks = compacted.kept_blocks;
     let reindexed_extents = compacted.reindexed_extents;
     let keep_dict = parsed.header.has_dict
         && parsed.dict.is_some_and(|d| d.size > 0)
         && kept_blocks.iter().any(|b| b.codec == V3BlockCodec::Zstd);
+
+    let mut validated_v3 = parsed.into_validated(*selected);
+    if !keep_dict {
+        validated_v3.dict = None;
+    }
+    let verify_sel = SelectedIndex::V3(validated_v3);
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
+    let (budget, dict_cow) =
+        try_prepare_extraction(&verify_sel, cgroup_limits, src_fd, mapped, false)
+            .map_err(String::from)?;
+    let source = as_extraction_source(
+        &verify_sel,
+        &budget,
+        dict_cow.as_ref().map(ByteCow::as_slice),
+    );
+    verify_source_integrity(src_fd, mapped, source).map_err(String::from)?;
+
+    copy_range_to_fd(src_fd, mapped, 0, min_off, out_fd).map_err(String::from)?;
 
     let mut current_off = min_off;
     let mut new_dict_off = 0u64;
@@ -865,6 +899,264 @@ mod tests {
                 panic!("expected Format v3 extraction plan");
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_v2_prunes_unused_dict_and_refuses_corrupt_payload() {
+        use microfat_stub_core::format::parse_v2_index_all;
+        use microfat_stub_core::sha256::Sha256;
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let digest = |b: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(b);
+            h.finalize()
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-trim-v2-dict-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = b"FAKE-STUB-PREFIX";
+        let dict = b"UNUSED-ZSTD-DICT";
+        let good_payload = b"GOOD-UNCOMPRESSED-V1-PAYLOAD-BYTES";
+        let bad_payload = b"CORRUPTED-UNCOMPRESSED-V3-PAYLOAD!";
+
+        let dict_off = stub.len() as u64;
+        let good_off = dict_off + dict.len() as u64;
+        let bad_off = good_off + good_payload.len() as u64;
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(stub);
+        bundle.extend_from_slice(dict);
+        bundle.extend_from_slice(good_payload);
+        bundle.extend_from_slice(bad_payload);
+
+        let src_path = dir.join("src.fat");
+        std::fs::write(&src_path, &bundle).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        let header = V2Header {
+            version: 2,
+            app_name: b"app",
+            target_os: b"linux",
+            target_arch: b"amd64",
+            created_unix: 100,
+            dict: Some(microfat_stub_core::format::DictMeta {
+                offset: dict_off,
+                size: dict.len() as u64,
+                id: 1,
+                sha256: digest(dict),
+            }),
+            variant_count: 2,
+        };
+        let good_var = SelectedVariant {
+            level: b"v1",
+            offset: good_off,
+            compressed_size: good_payload.len() as u64,
+            uncompressed_size: good_payload.len() as u64,
+            sha256: digest(good_payload),
+            compression: Compression::None,
+            rank: 1,
+        };
+        let mut wrong_sha = digest(bad_payload);
+        wrong_sha[0] ^= 0xff;
+        let bad_var = SelectedVariant {
+            level: b"v3",
+            offset: bad_off,
+            compressed_size: bad_payload.len() as u64,
+            uncompressed_size: bad_payload.len() as u64,
+            sha256: wrong_sha,
+            compression: Compression::None,
+            rank: 3,
+        };
+        let all_vars = [good_var, bad_var];
+
+        // 1. Trimming to non-Zstd valid variant must prune the unused Zstd dictionary.
+        let out_good_path = dir.join("trimmed-good.fat");
+        let out_good = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_good_path)
+            .unwrap();
+        trim_v2_to_fd(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &header,
+            &all_vars,
+            &good_var,
+            out_good.as_raw_fd(),
+        )
+        .expect("trimming valid non-zstd variant should succeed");
+
+        let trimmed_bytes = std::fs::read(&out_good_path).unwrap();
+        let trailer_arr: [u8; 56] = trimmed_bytes[trimmed_bytes.len() - 56..]
+            .try_into()
+            .unwrap();
+        let trailer =
+            microfat_stub_core::format::parse_trailer(trimmed_bytes.len() as u64, &trailer_arr)
+                .expect("valid trailer");
+        let idx_off = trailer.index_offset as usize;
+        let idx_len = trailer.index_size as usize;
+        let mut vars = Vec::new();
+        let parsed = parse_v2_index_all(
+            &trimmed_bytes[idx_off..idx_off + idx_len],
+            trimmed_bytes.len() as u64,
+            |v| vars.push(v),
+        )
+        .expect("valid trimmed v2 index");
+        assert!(
+            parsed.dict.is_none(),
+            "unused Zstd dictionary must be pruned when trimming to Compression::None"
+        );
+        assert_eq!(vars.len(), 1);
+        assert_eq!(vars[0].level, b"v1");
+
+        // 2. Trimming to a corrupted variant must fail BEFORE writing anything to out_fd.
+        let out_bad_path = dir.join("trimmed-bad.fat");
+        let out_bad = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_bad_path)
+            .unwrap();
+        let err = trim_v2_to_fd(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &header,
+            &all_vars,
+            &bad_var,
+            out_bad.as_raw_fd(),
+        )
+        .expect_err("corrupted variant must refuse trim");
+        assert!(
+            err.contains("checksum") || err.contains("mismatch") || err.contains("corrupt"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::metadata(&out_bad_path).unwrap().len(),
+            0,
+            "corrupted trim must fail before writing to output fd"
+        );
+
+        // 3. Corrupted Zstd dictionary must refuse trim_v2_to_fd for a Zstd variant before writing output.
+        let mut wrong_dict_sha = digest(dict);
+        wrong_dict_sha[0] ^= 0xff;
+        let bad_dict_header = V2Header {
+            dict: Some(DictMeta {
+                offset: dict_off,
+                size: dict.len() as u64,
+                id: 1,
+                sha256: wrong_dict_sha,
+            }),
+            ..header
+        };
+        let zstd_var = SelectedVariant {
+            level: b"v2",
+            offset: good_off,
+            compressed_size: good_payload.len() as u64,
+            uncompressed_size: good_payload.len() as u64,
+            sha256: digest(good_payload),
+            compression: Compression::Zstd,
+            rank: 2,
+        };
+        let out_bad_dict_path = dir.join("trimmed-bad-dict.fat");
+        let out_bad_dict = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_bad_dict_path)
+            .unwrap();
+        let dict_err = trim_v2_to_fd(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &bad_dict_header,
+            &[zstd_var],
+            &zstd_var,
+            out_bad_dict.as_raw_fd(),
+        )
+        .expect_err("corrupted zstd dict must refuse trim_v2_to_fd");
+        assert!(dict_err.contains("dictionary") || dict_err.contains("checksum"));
+        assert_eq!(std::fs::metadata(&out_bad_dict_path).unwrap().len(), 0);
+
+        // 4. Corrupted Format v3 block payload must refuse trim_v3_to_fd before writing anything to out_fd.
+        let mut raw_v3 = Vec::new();
+        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
+        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
+        raw_v3.extend_from_slice(&3u16.to_le_bytes());
+        raw_v3.extend_from_slice(b"app");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"linux");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"amd64");
+        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        raw_v3.push(0); // no dict
+        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 block
+        raw_v3.extend_from_slice(&bad_off.to_le_bytes());
+        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+        raw_v3.push(V3BlockCodec::None as u8);
+        raw_v3.extend_from_slice(&wrong_sha);
+        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
+        raw_v3.push(2);
+        raw_v3.extend_from_slice(b"v3");
+        raw_v3.push(0);
+        raw_v3.extend_from_slice(&(bad_payload.len() as u64).to_le_bytes());
+        raw_v3.extend_from_slice(&wrong_sha);
+        raw_v3.extend_from_slice(&0u32.to_le_bytes());
+        raw_v3.extend_from_slice(&1u32.to_le_bytes());
+        raw_v3.extend_from_slice(&0u32.to_le_bytes());
+        raw_v3.extend_from_slice(&0u64.to_le_bytes());
+        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
+        raw_v3.push(0);
+        let mut v3_vars = Vec::new();
+        let v3_parsed =
+            parse_v3_index_all(&raw_v3, bundle.len() as u64, |v| v3_vars.push(v)).unwrap();
+        let out_bad_v3_path = dir.join("trimmed-bad-v3.fat");
+        let out_bad_v3 = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_bad_v3_path)
+            .unwrap();
+        let v3_err = trim_v3_to_fd(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &v3_parsed,
+            &v3_vars[0],
+            out_bad_v3.as_raw_fd(),
+        )
+        .expect_err("corrupted v3 payload must refuse trim_v3_to_fd");
+        assert!(
+            v3_err.contains("checksum")
+                || v3_err.contains("mismatch")
+                || v3_err.contains("corrupt")
+                || v3_err.contains("hash"),
+            "unexpected v3 trim error: {v3_err}"
+        );
+        assert_eq!(std::fs::metadata(&out_bad_v3_path).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

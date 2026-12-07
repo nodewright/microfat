@@ -74,7 +74,7 @@ func DetectStubProfile(stubPath string) string {
 	f, err := inputfile.Open(stubPath)
 	if err == nil {
 		defer func() { _ = f.Close() }()
-		if bi, err := readBuildInfoFunc(f); err == nil && bi != nil {
+		if bi, err := readBuildInfoFunc(f); err == nil && bi != nil && strings.HasSuffix(bi.Path, "cmd/microfat-stub") {
 			for _, s := range bi.Settings {
 				if s.Key == "-tags" {
 					for tag := range strings.SplitSeq(s.Value, ",") {
@@ -84,9 +84,7 @@ func DetectStubProfile(stubPath string) string {
 					}
 				}
 			}
-			if strings.HasSuffix(bi.Path, "cmd/microfat-stub") {
-				return StubProfileFull
-			}
+			return StubProfileFull
 		}
 	}
 	return ""

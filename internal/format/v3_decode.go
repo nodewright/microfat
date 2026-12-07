@@ -117,6 +117,97 @@ func resolveV3ReconstructionWindow(r io.ReaderAt, v3 *V3Index, level string, max
 	return inspectedWin, nil
 }
 
+// V3BlockDecoder reuses single-threaded Zstd and LZ4 decoders across Format v3 blocks,
+// eliminating per-extent decoder goroutine churn and repeated dictionary parsing.
+type V3BlockDecoder struct {
+	dict      []byte
+	maxWindow uint64
+	zstdDec   *codec.ZstdBlockDecoder
+	lz4Dec    *codec.LZ4BlockDecoder
+}
+
+// NewV3BlockDecoder initializes a reusable Format v3 block decoder. Callers must call Close.
+func NewV3BlockDecoder(dict []byte, maxWindow uint64) *V3BlockDecoder {
+	return &V3BlockDecoder{
+		dict:      dict,
+		maxWindow: maxWindow,
+	}
+}
+
+// Close releases all decoder resources held by d.
+func (d *V3BlockDecoder) Close() {
+	if d == nil {
+		return
+	}
+	if d.zstdDec != nil {
+		d.zstdDec.Close()
+		d.zstdDec = nil
+	}
+}
+
+// DecodeBlock streams, decompresses, and SHA-256 verifies a single Format v3 block into dst.
+func (d *V3BlockDecoder) DecodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.Buffer) error {
+	if r == nil || dst == nil {
+		return ErrInvalidV3Index
+	}
+	if blk.Offset > math.MaxInt64 || int64(blk.RawSize) > V3MaxBlockRawSize {
+		return ErrInvalidV3Block
+	}
+	dst.Reset()
+	// #nosec G115 -- blk.Offset checked <= math.MaxInt64 and compressedSize is uint32
+	sec := io.NewSectionReader(r, int64(blk.Offset), int64(blk.CompressedSize))
+	switch blk.Codec {
+	case V3CodecNone:
+		if blk.CompressedSize != blk.RawSize {
+			return fmt.Errorf("%w: uncompressed block size mismatch (%d != %d)", codec.ErrSizeMismatch, blk.CompressedSize, blk.RawSize)
+		}
+		if _, err := io.CopyN(dst, sec, int64(blk.RawSize)); err != nil {
+			return fmt.Errorf("%w: %w", codec.ErrDecompressionFailed, err)
+		}
+	case V3CodecZstd:
+		// #nosec G115 -- blk.Offset checked <= math.MaxInt64 and compressedSize is uint32
+		win, winErr := codec.InspectZstdFrameWindow(r, int64(blk.Offset), int64(blk.CompressedSize))
+		if winErr != nil {
+			return winErr
+		}
+		if d.maxWindow > 0 && win > d.maxWindow {
+			return fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, win, d.maxWindow)
+		}
+		if d.zstdDec == nil {
+			dec, err := codec.NewZstdBlockDecoder(d.dict, d.maxWindow)
+			if err != nil {
+				return err
+			}
+			d.zstdDec = dec
+		}
+		if err := d.zstdDec.Decode(dst, sec, int64(blk.RawSize)); err != nil {
+			return err
+		}
+	case V3CodecLZ4:
+		if d.lz4Dec == nil {
+			d.lz4Dec = codec.NewLZ4BlockDecoder()
+		}
+		if err := d.lz4Dec.Decode(dst, sec, int64(blk.RawSize)); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("%w: unknown block codec %d", ErrInvalidV3Codec, blk.Codec)
+	}
+
+	raw := dst.Bytes()
+	if uint32(len(raw)) != blk.RawSize { // #nosec G115 -- bounded by V3MaxBlockRawSize
+		return fmt.Errorf("%w: block raw length %d != %d", codec.ErrSizeMismatch, len(raw), blk.RawSize)
+	}
+	blkSum := sha256.Sum256(raw)
+	if !bytes.Equal(blkSum[:], blk.SHA256[:]) {
+		return fmt.Errorf("%w: block expected %s, got %s",
+			ErrPayloadCorrupted,
+			hex.EncodeToString(blk.SHA256[:]),
+			hex.EncodeToString(blkSum[:]))
+	}
+	return nil
+}
+
 // ReconstructV3Variant streams, verifies per-block SHA-256 hashes, unfilters, and verifies the
 // full reconstructed variant payload against OrigSHA256.
 func ReconstructV3Variant(
@@ -160,6 +251,9 @@ func ReconstructV3Variant(
 		return ErrInvalidV3Block
 	}
 
+	blockDec := NewV3BlockDecoder(dict, maxWindow)
+	defer blockDec.Close()
+
 	var blockBuf bytes.Buffer
 	blockBuf.Grow(int(maxRaw))
 	origHasher := sha256.New()
@@ -168,36 +262,10 @@ func ReconstructV3Variant(
 	var emitted uint64
 	for ei, ext := range variant.Extents {
 		blk := v3.Blocks[ext.BlockIdx]
-		if blk.Offset > math.MaxInt64 {
-			return ErrInvalidV3Block
-		}
-		codecName, cErr := V3CodecName(blk.Codec)
-		if cErr != nil {
-			return cErr
-		}
-		c, lookupErr := codec.Get(codecName)
-		if lookupErr != nil {
-			return fmt.Errorf("lookup codec %q for block %d: %w", codecName, ext.BlockIdx, lookupErr)
-		}
-
-		blockBuf.Reset()
-		// #nosec G115 -- blk.Offset checked <= math.MaxInt64 and compressedSize is uint32
-		sec := io.NewSectionReader(r, int64(blk.Offset), int64(blk.CompressedSize))
-		if dErr := codec.DecompressWithOptionalDictAndWindow(c, &blockBuf, sec, int64(blk.RawSize), dict, maxWindow); dErr != nil {
+		if dErr := blockDec.DecodeBlock(r, blk, &blockBuf); dErr != nil {
 			return fmt.Errorf("decompressing block %d (extent %d): %w", ext.BlockIdx, ei, dErr)
 		}
 		raw := blockBuf.Bytes()
-		if uint32(len(raw)) != blk.RawSize { // #nosec G115 -- bounded by V3MaxBlockRawSize
-			return fmt.Errorf("%w: block %d raw length %d != %d", codec.ErrSizeMismatch, ext.BlockIdx, len(raw), blk.RawSize)
-		}
-		blkSum := sha256.Sum256(raw)
-		if !bytes.Equal(blkSum[:], blk.SHA256[:]) {
-			return fmt.Errorf("%w: block %d expected %s, got %s",
-				ErrPayloadCorrupted,
-				ext.BlockIdx,
-				hex.EncodeToString(blk.SHA256[:]),
-				hex.EncodeToString(blkSum[:]))
-		}
 		if ext.Filtered {
 			if fErr := ApplyExtentFilterInPlace(raw, v3.Machine, ext.FilterBasePos, false); fErr != nil {
 				return fmt.Errorf("unfiltering extent %d: %w", ei, fErr)

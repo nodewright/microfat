@@ -807,3 +807,101 @@ func TestV3WireExhaustiveTruncationAndReaderErrors(t *testing.T) {
 		require.Error(t, uErr, "expected filtered-first truncation error at cut=%d", cut)
 	}
 }
+
+func TestV3ValidateBoundsRejectsNonCanonicalLevels(t *testing.T) {
+	t.Parallel()
+
+	for _, badLevel := range []string{"V1", "amd64_v1", "AMD64_V3", "V3"} {
+		t.Run(badLevel, func(t *testing.T) {
+			t.Parallel()
+			_, v3, _, _ := buildTestV3Index(t)
+			v3.Variants[0].Level = badLevel
+			err := v3.ValidateBounds(1 << 20)
+			require.ErrorIs(t, err, ErrInvalidVariant)
+		})
+	}
+}
+
+func TestV3BlockDecoderReuseAndErrors(t *testing.T) {
+	t.Parallel()
+
+	var nilDec *V3BlockDecoder
+	nilDec.Close()
+
+	buf, v3, _, _ := buildTestV3Index(t)
+	r := bytes.NewReader(buf.Bytes())
+	dictBytes, err := ReadVerifiedV3Dictionary(r, v3)
+	require.NoError(t, err)
+
+	dec := NewV3BlockDecoder(dictBytes, codec.DefaultDecoderMaxWindow)
+	defer dec.Close()
+
+	var out bytes.Buffer
+	require.ErrorIs(t, dec.DecodeBlock(nil, v3.Blocks[0], &out), ErrInvalidV3Index)
+	require.ErrorIs(t, dec.DecodeBlock(r, v3.Blocks[0], nil), ErrInvalidV3Index)
+
+	// Decode every block type via the same decoder.
+	for _, blk := range v3.Blocks {
+		require.NoError(t, dec.DecodeBlock(r, blk, &out))
+		assert.Equal(t, int(blk.RawSize), out.Len())
+	}
+
+	// Oversized raw size and unknown codec fail closed.
+	badBlk := v3.Blocks[0]
+	badBlk.RawSize = uint32(V3MaxBlockRawSize) + 1
+	require.ErrorIs(t, dec.DecodeBlock(r, badBlk, &out), ErrInvalidV3Block)
+
+	badCodecBlk := v3.Blocks[0]
+	badCodecBlk.Codec = 99
+	require.ErrorIs(t, dec.DecodeBlock(r, badCodecBlk, &out), ErrInvalidV3Codec)
+
+	// Corrupted block SHA-256 fails closed.
+	badHashBlk := v3.Blocks[0]
+	badHashBlk.SHA256[0] ^= 0xff
+	require.ErrorIs(t, dec.DecodeBlock(r, badHashBlk, &out), ErrPayloadCorrupted)
+
+	// V3CodecNone size mismatch and truncated backing reader fail closed.
+	noneMismatch := V3BlockMeta{Codec: V3CodecNone, CompressedSize: 10, RawSize: 12}
+	require.ErrorIs(t, dec.DecodeBlock(r, noneMismatch, &out), codec.ErrSizeMismatch)
+	noneTrunc := V3BlockMeta{Codec: V3CodecNone, Offset: uint64(buf.Len()), CompressedSize: 12, RawSize: 12}
+	require.ErrorIs(t, dec.DecodeBlock(r, noneTrunc, &out), codec.ErrDecompressionFailed)
+
+	// V3CodecZstd window inspection error (>8 skippable frames), window cap exceeded, bad dict init, and corrupt payload.
+	var skip9 bytes.Buffer
+	var skipHdr [8]byte
+	binary.LittleEndian.PutUint32(skipHdr[0:4], 0x184D2A50)
+	for range 9 {
+		skip9.Write(skipHdr[:])
+	}
+	skipBlk := V3BlockMeta{Codec: V3CodecZstd, Offset: 0, CompressedSize: uint32(skip9.Len()), RawSize: 16}
+	require.ErrorIs(t, dec.DecodeBlock(bytes.NewReader(skip9.Bytes()), skipBlk, &out), codec.ErrDecompressionFailed)
+
+	var zstdBlk V3BlockMeta
+	var lz4Blk V3BlockMeta
+	for _, blk := range v3.Blocks {
+		if blk.Codec == V3CodecZstd {
+			zstdBlk = blk
+		}
+		if blk.Codec == V3CodecLZ4 {
+			lz4Blk = blk
+		}
+	}
+	require.Equal(t, V3CodecZstd, zstdBlk.Codec)
+	tinyWinDec := NewV3BlockDecoder(dictBytes, 1)
+	defer tinyWinDec.Close()
+	require.ErrorIs(t, tinyWinDec.DecodeBlock(r, zstdBlk, &out), codec.ErrWindowSizeExceeded)
+
+	badDictDec := NewV3BlockDecoder([]byte("not-a-valid-zstd-dict"), codec.DefaultDecoderMaxWindow)
+	defer badDictDec.Close()
+	require.ErrorIs(t, badDictDec.DecodeBlock(r, zstdBlk, &out), codec.ErrDecompressionFailed)
+
+	corruptZstd := V3BlockMeta{Codec: V3CodecZstd, Offset: 0, CompressedSize: 16, RawSize: 16}
+	require.ErrorIs(t, dec.DecodeBlock(bytes.NewReader(bytes.Repeat([]byte{0xAA}, 16)), corruptZstd, &out), codec.ErrDecompressionFailed)
+
+	// V3CodecLZ4 corrupt payload fails closed.
+	corruptLZ4 := V3BlockMeta{Codec: V3CodecLZ4, Offset: 0, CompressedSize: 16, RawSize: 16}
+	if lz4Blk.Codec == V3CodecLZ4 {
+		corruptLZ4.RawSize = lz4Blk.RawSize
+	}
+	require.ErrorIs(t, dec.DecodeBlock(bytes.NewReader(bytes.Repeat([]byte{0xBB}, 16)), corruptLZ4, &out), codec.ErrDecompressionFailed)
+}
