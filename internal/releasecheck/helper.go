@@ -7,7 +7,6 @@ import (
 	"debug/elf"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -64,18 +63,14 @@ func ValidateArtifact(filename string) (*ArchiveFacts, error) {
 }
 
 func validateHelper(filename string, identity ArtifactIdentity) (*ArchiveFacts, error) {
-	info, err := os.Lstat(filename)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxSingleFileBytes {
-		return nil, fmt.Errorf("invalid native installer file type or size")
-	}
-	file, err := inputfile.Open(filename)
+	file, info, err := inputfile.OpenRegularNoFollow(filename)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
+	if info.Size() <= 0 || info.Size() > maxSingleFileBytes {
+		return nil, fmt.Errorf("invalid native installer file type or size")
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxSingleFileBytes+1))
 	if err != nil {
 		return nil, err

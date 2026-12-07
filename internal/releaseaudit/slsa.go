@@ -259,18 +259,14 @@ func ValidateSLSABundle(bundlePath string, expected map[string]string, version, 
 }
 
 func readRegularBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
-		return nil, fmt.Errorf("invalid regular file size or mode: %s", filepath.Base(path))
-	}
-	file, err := os.Open(path) // #nosec G304 -- caller provides verified release artifact bundle path.
+	file, info, err := inputfile.OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
+	if info.Size() <= 0 || info.Size() > maxBytes {
+		return nil, fmt.Errorf("invalid regular file size or mode: %s", filepath.Base(path))
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxBytes+1))
 	if err != nil {
 		return nil, err

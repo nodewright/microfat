@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nodewright/microfat/benchmarks/process"
+	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/installrelease"
 	"github.com/nodewright/microfat/internal/releaseaudit"
 	"github.com/nodewright/microfat/internal/releasecheck"
@@ -273,16 +275,20 @@ func Check(ctx context.Context, filename string) error {
 }
 
 func check(ctx context.Context, filename string, prepare func(context.Context, string, string) (Evidence, error)) error {
-	info, err := os.Lstat(filename)
+	file, info, err := inputfile.OpenRegularNoFollow(filename)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() > metadataLimit {
+	defer func() { _ = file.Close() }()
+	if info.Size() > metadataLimit {
 		return errors.New("cask must be a bounded regular file")
 	}
-	data, err := os.ReadFile(filename) // #nosec G304 -- bounded regular cask selected for read-only verification.
+	data, err := io.ReadAll(io.LimitReader(file, metadataLimit+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(data)) > metadataLimit {
+		return errors.New("cask must be a bounded regular file")
 	}
 	version, err := CaskVersion(data)
 	if err != nil {

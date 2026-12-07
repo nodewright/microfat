@@ -146,10 +146,24 @@ func publishCreateOnly(stagedPath, destPath string) error {
 }
 
 func acquireAdvisoryLock(path string) (func(), error) {
-	// #nosec G304 -- path is validated deployment/target path
-	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return nil, fmt.Errorf("%w: refusing symlink %s for advisory lock", ErrSourceModified, path)
+		}
 		return nil, fmt.Errorf("opening %s for advisory lock: %w", path, err)
+	}
+	// #nosec G115 -- unix.Open returns a non-negative file descriptor on success.
+	f := os.NewFile(uintptr(fd), path)
+
+	fdStat, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stating lock descriptor for %s: %w", path, err)
+	}
+	if !fdStat.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s is not a regular file", ErrSourceModified, path)
 	}
 
 	err = flockFunc(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
@@ -159,6 +173,13 @@ func acquireAdvisoryLock(path string) (func(), error) {
 			return nil, fmt.Errorf("%w: target %s is currently locked", ErrConcurrentTransformation, path)
 		}
 		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+
+	lstatAfter, err := os.Lstat(path)
+	if err != nil || !lstatAfter.Mode().IsRegular() || !os.SameFile(lstatAfter, fdStat) {
+		_ = flockFunc(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s changed while acquiring advisory lock", ErrSourceModified, path)
 	}
 
 	unlock := func() {

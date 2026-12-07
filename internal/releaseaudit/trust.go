@@ -40,6 +40,7 @@ const minimalStub = "microfat-stub-minimal"
 const executeBits = 0o111
 const maxArchiveBytes = 500 * 1024 * 1024
 const maxFileBytes = 250 * 1024 * 1024
+const maxArchiveEntries = 1024
 
 var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$`)
 var sourcePattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -185,6 +186,10 @@ func requiredProducts(directory string) error {
 }
 
 func preflight(filename string) error {
+	return preflightWithLimit(filename, maxArchiveBytes)
+}
+
+func preflightWithLimit(filename string, maxDecompressedBytes int64) error {
 	file, err := os.Open(filename) // #nosec G304 -- authenticated archive selected for this native audit.
 	if err != nil {
 		return err
@@ -195,26 +200,34 @@ func preflight(filename string) error {
 		return err
 	}
 	defer func() { _ = compressed.Close() }()
-	reader := tar.NewReader(compressed)
+	bounded := &io.LimitedReader{R: compressed, N: maxDecompressedBytes + 1}
+	reader := tar.NewReader(bounded)
 	seen := make(map[string]bool)
 	var total int64
+	entries := 0
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if bounded.N == 0 {
+				return errors.New("release archive exceeds extraction limits")
+			}
 			return err
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return errors.New("release archive exceeds entry limit")
 		}
 		if err := validatePreflightHeader(header, seen, &total); err != nil {
 			return err
 		}
 	}
-	drained, err := io.Copy(io.Discard, io.LimitReader(compressed, maxArchiveBytes+1))
-	if err != nil {
+	if _, err := io.Copy(io.Discard, bounded); err != nil {
 		return err
 	}
-	if drained > maxArchiveBytes {
+	if bounded.N == 0 {
 		return errors.New("release archive trailer exceeds limit")
 	}
 	return nil

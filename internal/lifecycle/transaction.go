@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nodewright/microfat/internal/inputfile"
 )
 
 const (
@@ -76,6 +78,12 @@ func Execute(tx Transaction) error {
 			return lockErr
 		}
 		defer unlock()
+
+		lockedSnap, snapErr := captureAndVerifyLockedSnapshot(&tx, destPath, snap)
+		if snapErr != nil {
+			return snapErr
+		}
+		snap = lockedSnap
 	}
 
 	destDir := filepath.Dir(destPath)
@@ -182,16 +190,23 @@ func resolveTargetAndSnapshot(tx *Transaction) (*SourceSnapshot, string, bool, e
 		destPath = realSrc
 		if tx.DestPath != "" {
 			cleanDest := filepath.Clean(tx.DestPath)
-			if cleanDest != cleanSrc && cleanDest != realSrc {
-				destFi, statErr := os.Stat(cleanDest)
+			realDest := cleanDest
+			if evalDest, evalErr := filepath.EvalSymlinks(cleanDest); evalErr == nil && evalDest != "" {
+				realDest = evalDest
+			}
+			if realDest != realSrc {
+				destFi, statErr := os.Lstat(realDest)
 				if statErr != nil {
 					return nil, "", false, fmt.Errorf("destination path %s does not match source for replace-source intent: %w", cleanDest, statErr)
+				}
+				if !destFi.Mode().IsRegular() {
+					return nil, "", false, fmt.Errorf("destination path %s is not a regular file for replace-source intent", cleanDest)
 				}
 				dev, ino, _, _, _, ok := fileStatMetadataFunc(destFi)
 				if !ok || dev != snap.Dev || ino != snap.Ino {
 					return nil, "", false, fmt.Errorf("destination path %s does not match source inode for replace-source intent", cleanDest)
 				}
-				destPath = cleanDest
+				destPath = realDest
 			}
 		}
 		if snap.Nlink > 1 && !tx.Opts.BreakHardlinks {
@@ -313,11 +328,55 @@ func verifyReadback(
 	return nil
 }
 
+func captureAndVerifyLockedSnapshot(tx *Transaction, destPath string, initial *SourceSnapshot) (*SourceSnapshot, error) {
+	var destFi os.FileInfo
+	snapFile := tx.SrcFile
+	if snapFile == nil {
+		opened, openedFi, openErr := inputfile.OpenRegularNoFollow(destPath)
+		if openErr != nil {
+			return nil, fmt.Errorf("%w: opening locked destination %s: %w", ErrSourceModified, destPath, openErr)
+		}
+		defer func() { _ = opened.Close() }()
+		snapFile = opened
+		destFi = openedFi
+	} else {
+		lstatFi, err := os.Lstat(destPath)
+		if err != nil {
+			return nil, fmt.Errorf("%w: stating locked destination %s: %w", ErrSourceModified, destPath, err)
+		}
+		if !lstatFi.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: locked destination %s is not a regular file", ErrSourceModified, destPath)
+		}
+		destFi = lstatFi
+	}
+	if initial != nil {
+		dev, ino, _, _, _, ok := fileStatMetadataFunc(destFi)
+		if (ok || tx.SrcFile != nil) && (!ok || dev != initial.Dev || ino != initial.Ino) {
+			return nil, fmt.Errorf("%w: locked destination %s no longer matches source descriptor", ErrSourceModified, destPath)
+		}
+	}
+	lockedSnap, err := TakeSourceSnapshot(snapFile, destPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSnapshotWithFlagPrefix(lockedSnap, tx.Opts.Policy, tx.Opts.flagPrefix()); err != nil {
+		return nil, err
+	}
+	if lockedSnap.Nlink > 1 && !tx.Opts.BreakHardlinks {
+		return nil, fmt.Errorf("%w: %s has %d links; pass %sbreak-hardlinks to break link",
+			ErrHardLinkDetected, destPath, lockedSnap.Nlink, tx.Opts.flagPrefix())
+	}
+	return lockedSnap, nil
+}
+
 func publishTransaction(inPlace bool, stagedPath, destPath string, snap *SourceSnapshot, opts Options) error {
 	if inPlace {
-		currentFi, err := os.Stat(destPath)
+		currentFi, err := os.Lstat(destPath)
 		if err != nil {
 			return fmt.Errorf("%w: verifying target before replacement: %w", ErrSourceModified, err)
+		}
+		if !currentFi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is no longer a regular file", ErrSourceModified, destPath)
 		}
 		dev, ino, nlink, _, _, ok := fileStatMetadataFunc(currentFi)
 		if !ok || dev != snap.Dev || ino != snap.Ino || currentFi.Size() != snap.Size || !currentFi.ModTime().Equal(snap.ModTime) {

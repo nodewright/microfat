@@ -85,4 +85,10 @@ func TestLocalAssetBounds(t *testing.T) {
 	assert.Equal(t, "bounded", output.String())
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 	require.Error(t, copyLocal(t.Context(), path, maxMetadataBytes, io.Discard))
+
+	realAsset := filepath.Join(t.TempDir(), "real-asset")
+	require.NoError(t, os.WriteFile(realAsset, []byte("bounded"), 0o600))
+	linkAsset := filepath.Join(t.TempDir(), "link-asset")
+	require.NoError(t, os.Symlink(realAsset, linkAsset))
+	require.Error(t, copyLocal(t.Context(), linkAsset, maxMetadataBytes, io.Discard))
 }

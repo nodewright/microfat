@@ -195,14 +195,33 @@ func TestRejectUnpinnedConvertersAndInvalidInputs(t *testing.T) {
 	t.Parallel()
 	file := filepath.Join(t.TempDir(), "untrusted")
 	require.NoError(t, os.WriteFile(file, []byte("untrusted"), 0o700))
+	symlinkConverter := filepath.Join(t.TempDir(), "link-converter")
+	require.NoError(t, os.Symlink(file, symlinkConverter))
+	nonExecConverter := filepath.Join(t.TempDir(), "non-exec")
+	require.NoError(t, os.WriteFile(nonExecConverter, []byte("untrusted"), 0o600))
 	for _, test := range []struct{ system, arch, path string }{
 		{"darwin", releasecheck.ArchAMD64, file}, {fixtureOSLinux, "riscv64", file},
 		{fixtureOSLinux, releasecheck.ArchAMD64, file}, {fixtureOSLinux, "arm64", file},
 		{fixtureOSLinux, releasecheck.ArchAMD64, file + "-missing"},
+		{fixtureOSLinux, releasecheck.ArchAMD64, symlinkConverter},
+		{fixtureOSLinux, releasecheck.ArchAMD64, nonExecConverter},
+		{fixtureOSLinux, releasecheck.ArchAMD64, "relative/cdx-convert"},
 	} {
 		require.Error(t, verifyConverter(test.path, test.system, test.arch))
 	}
-	_, err := Generate(t.Context(), "missing", "unsupported", Metadata{}, nil)
+	resolved, err := resolveConverterPath(symlinkConverter)
+	require.NoError(t, err)
+	assert.Equal(t, file, resolved)
+	_, err = resolveConverterPath(filepath.Join(t.TempDir(), "missing-converter"))
+	require.Error(t, err)
+	unsafeDir := filepath.Join(t.TempDir(), "unsafe")
+	require.NoError(t, os.Mkdir(unsafeDir, 0o700))
+	require.NoError(t, os.Chmod(unsafeDir, 0o775))
+	unsafeLink := filepath.Join(unsafeDir, "cdx-convert")
+	require.NoError(t, os.Symlink(file, unsafeLink))
+	_, err = resolveConverterPath(unsafeLink)
+	require.Error(t, err)
+	_, err = Generate(t.Context(), "missing", "unsupported", Metadata{}, nil)
 	require.ErrorContains(t, err, "unsupported")
 	_, err = Generate(t.Context(), "bad-name", FormatSPDX, Metadata{}, nil)
 	require.Error(t, err)
@@ -338,4 +357,16 @@ func parseLockedCargoCrates(t *testing.T, lockPath string) map[string]string {
 	}
 	flush()
 	return crates
+}
+
+func TestConvertRejectsUnsafePathConverter(t *testing.T) {
+	unsafeDir := filepath.Join(t.TempDir(), "unsafe-bin")
+	require.NoError(t, os.Mkdir(unsafeDir, 0o700))
+	require.NoError(t, os.Chmod(unsafeDir, 0o775))
+	fakeBin := filepath.Join(unsafeDir, "cdx-convert")
+	require.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755))
+	t.Setenv("PATH", unsafeDir)
+
+	_, err := Convert(t.Context(), []byte("{}"))
+	require.Error(t, err)
 }
