@@ -1,4 +1,5 @@
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![forbid(unsafe_code)]
 
 //! Dependency-free verified core for the `microfat` Rust launcher stubs.

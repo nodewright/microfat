@@ -1,7 +1,7 @@
 ; SMT-LIB2 64-bit signed bitvector proof for Zstd frame window caps and LZ4/bounded-writer streaming limits.
 ; Matches internal/codec/zstd.go, internal/codec/lz4.go, and rust/crates/microfat-stub-runtime/src/.
 ;
-; Expected output: sat, unsat, unsat, sat, unsat
+; Expected output: sat, unsat, unsat, sat, unsat, sat, unsat, unsat
 
 (set-logic QF_BV)
 
@@ -10,7 +10,10 @@
 (define-fun MAX_ZSTD_WIN () (_ BitVec 64) #x0000000008000000)     ; 128 MiB
 (define-fun ZSTD_OVERHEAD () (_ BitVec 64) #x0000000000400000)    ; 4 MiB
 (define-fun MAX_DECODER_MEM () (_ BitVec 64) #x0000000020000000)  ; 512 MiB
-(define-fun MAX_LZ4_BLK () (_ BitVec 64) #x0000000000400000)      ; 4 MiB
+(define-fun MAX_LZ4_BLK () (_ BitVec 64) #x0000000000400000)      ; 4 MiB (LZ4 standard frame)
+(define-fun MAX_LZ4_LEGACY_BLK () (_ BitVec 64) #x0000000000800000) ; 8 MiB (LZ4 legacy frame 0x184C2102)
+(define-fun LZ4_ALLOWANCE () (_ BitVec 64) #x0000000000c08000)    ; 12 MiB + 32 KiB
+(define-fun MIN_HEADROOM () (_ BitVec 64) #x0000000004000000)     ; 64 MiB
 (define-fun MAX_PAYLOAD () (_ BitVec 64) #x0000000040000000)      ; 1 GiB
 (define-fun INT64_MAX () (_ BitVec 64) #x7fffffffffffffff)
 
@@ -82,5 +85,52 @@
   (bvsle ZERO64 (bvadd written chunk))
   (bvsle (bvadd written chunk) expectedSize)
   (bvsle (bvadd written chunk) MAX_PAYLOAD))))
+(check-sat)
+(pop 1)
+
+; --- LZ4 legacy 8 MiB block bound & non-mmap simultaneous compressed+uncompressed accounting ---
+(declare-const legacyChunk (_ BitVec 64))
+(declare-const lz4Comp (_ BitVec 64))
+(declare-const lz4Uncomp (_ BitVec 64))
+(declare-const lz4MappedMem (_ BitVec 64))
+(declare-const lz4UnmappedMem (_ BitVec 64))
+
+(assert (bvsge legacyChunk ZERO64))
+(assert (bvsle legacyChunk MAX_LZ4_LEGACY_BLK))
+(assert (bvsle legacyChunk (bvsub expectedSize written)))
+
+(assert (bvsge lz4Comp ZERO64))
+(assert (bvsle lz4Comp MAX_PAYLOAD))
+(assert (bvsgt lz4Uncomp ZERO64))
+(assert (bvsle lz4Uncomp MAX_PAYLOAD))
+(assert (= lz4MappedMem (bvadd (bvadd lz4Uncomp LZ4_ALLOWANCE) MIN_HEADROOM)))
+(assert (= lz4UnmappedMem (bvadd lz4MappedMem lz4Comp)))
+
+; 6. Satisfiability check: full 8 MiB legacy LZ4 block + max non-mmap payload accounting are feasible.
+(push 1)
+(assert (= legacyChunk MAX_LZ4_LEGACY_BLK))
+(assert (= lz4Comp MAX_PAYLOAD))
+(assert (= lz4Uncomp MAX_PAYLOAD))
+(check-sat)
+(pop 1)
+
+; 7. Negated Property D: legacy 8 MiB LZ4 output stays within expectedSize/MAX_PAYLOAD and LZ4_ALLOWANCE covers 8 MiB.
+(push 1)
+(assert (not (and
+  (bvsle MAX_LZ4_LEGACY_BLK LZ4_ALLOWANCE)
+  (bvsle ZERO64 (bvadd written legacyChunk))
+  (bvsle (bvadd written legacyChunk) expectedSize)
+  (bvsle (bvadd written legacyChunk) MAX_PAYLOAD))))
+(check-sat)
+(pop 1)
+
+; 8. Negated Property E: non-mmap LZ4 extraction accounting (uncompressed + compressed + allowance + headroom)
+; cannot overflow signed int64 and dominates mapped accounting (non-strictly for compressed >= 0).
+(push 1)
+(assert (not (and
+  (bvsgt lz4MappedMem ZERO64)
+  (bvsle lz4MappedMem INT64_MAX)
+  (bvsge lz4UnmappedMem lz4MappedMem)
+  (bvsle lz4UnmappedMem INT64_MAX))))
 (check-sat)
 (pop 1)

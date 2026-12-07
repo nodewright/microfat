@@ -20,6 +20,7 @@ axiom cleanliness across every headline theorem.
 #print axioms Microfat.Microarch.amd64_feature_monotonicity
 #print axioms Microfat.Microarch.arm64_prereqs_acyclic
 #print axioms Microfat.Microarch.arm64_feature_monotonicity
+#print axioms Microfat.Microarch.hostSupports_le_hostMaxRank
 #print axioms Microfat.Microarch.select_sigill_free
 #print axioms Microfat.Microarch.select_optimal_unforced
 

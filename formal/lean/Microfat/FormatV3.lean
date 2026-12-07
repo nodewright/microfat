@@ -17,6 +17,7 @@ namespace Microfat.FormatV3
 
 abbrev indexMagicV3 : List UInt8 := [0x00, 0xFA, 0x4D, 0x33]
 abbrev formatVersion3 : UInt16 := 3
+abbrev v3MaxDictionarySize : Nat := 1024 * 1024
 abbrev v3MaxBlockRawSize : Nat := 4 * 1024 * 1024
 abbrev v3MaxBlocks : Nat := 65536
 abbrev v3MaxVariants : Nat := 32
@@ -187,9 +188,10 @@ def V3Extent.Canonical (machine : UInt16) (e : V3Extent) : Prop :=
 
 def V3VariantMeta.Canonical (machine : UInt16) (v : V3VariantMeta) : Prop :=
   0 < v.level.length ∧ v.level.length < 256 ∧
+  0 < v.uncompressedSize.toNat ∧ v.uncompressedSize.toNat ≤ v3MaxPayloadSize ∧
   v.origSHA256.length = 32 ∧
   v.execRanges.length < UInt32.size ∧
-  !v.extents.isEmpty ∧ v.extents.length < UInt32.size ∧
+  !v.extents.isEmpty ∧ v.extents.length ≤ v3MaxExtentsPerVariant ∧
   ∀ e ∈ v.extents, V3Extent.Canonical machine e
 
 def V3Index.Canonical (idx : V3Index) : Prop :=
@@ -198,10 +200,10 @@ def V3Index.Canonical (idx : V3Index) : Prop :=
   0 < idx.targetOS.length ∧ idx.targetOS.length < 256 ∧
   0 < idx.targetArch.length ∧ idx.targetArch.length < 256 ∧
   (idx.machine = machineNone ∨ idx.machine = machineX86_64 ∨ idx.machine = machineAArch64) ∧
-  (if idx.hasDict then idx.dictSHA256.length = 32
+  (if idx.hasDict then 0 < idx.dictSize.toNat ∧ idx.dictSize.toNat ≤ v3MaxDictionarySize ∧ idx.dictSHA256.length = 32
    else idx.dictOffset = 0 ∧ idx.dictSize = 0 ∧ idx.dictID = 0 ∧ idx.dictSHA256 = []) ∧
-  !idx.blocks.isEmpty ∧ idx.blocks.length < UInt32.size ∧
-  !idx.variants.isEmpty ∧ idx.variants.length < UInt32.size ∧
+  !idx.blocks.isEmpty ∧ idx.blocks.length ≤ v3MaxBlocks ∧
+  !idx.variants.isEmpty ∧ idx.variants.length ≤ v3MaxVariants ∧
   (∀ b ∈ idx.blocks, b.Canonical) ∧
   (∀ v ∈ idx.variants, v.Canonical idx.machine)
 
@@ -467,7 +469,7 @@ theorem decodeV3VariantHeader_encodeV3VariantHeader (v : V3VariantMeta) (bs rest
   rw [decodeFixed32_encodeFixed32 v.origSHA256 _ shaBytes hshaEnc]; simp only [Option.bind_some, hfEq]
 
 def encodeV3Variant (v : V3VariantMeta) : Option (List UInt8) :=
-  if v.execRanges.length < UInt32.size && !v.extents.isEmpty && v.extents.length < UInt32.size then
+  if v.execRanges.length < UInt32.size && !v.extents.isEmpty && v.extents.length ≤ v3MaxExtentsPerVariant then
     Option.bind (encodeV3VariantHeader v) fun hdrBytes =>
     some (
       hdrBytes ++
@@ -483,7 +485,7 @@ def decodeV3Variant (machine : UInt16) (input : List UInt8) : Option (V3VariantM
   Option.bind (decodeU32 r4) fun (rc, r5) =>
   Option.bind (decodeV3ExecRanges rc.toNat r5) fun (ranges, r6) =>
   Option.bind (decodeU32 r6) fun (ec, r7) =>
-  if ec == 0 then none else
+  if ec == 0 || ec.toNat > v3MaxExtentsPerVariant then none else
   Option.bind (decodeV3Extents machine ec.toNat r7) fun (exts, r8) =>
   some ({
     level := lvl,
@@ -505,9 +507,12 @@ private theorem if_false_eq_true_step {α : Type} {b : Bool} {t e y : α}
 theorem decodeV3Variant_encodeV3Variant (machine : UInt16) (v : V3VariantMeta) (bs rest : List UInt8)
     (hc : v.Canonical machine) (henc : encodeV3Variant v = some bs) :
     decodeV3Variant machine (bs ++ rest) = some (v, rest) := by
-  rcases hc with ⟨hlvlPos, hlvlMax, _, hrngMax, hextNE, hextMax, hexts⟩
+  rcases hc with ⟨hlvlPos, hlvlMax, _, _, _, hrngMax, hextNE, hextMax, hexts⟩
   have hextNotEmpty : (!v.extents.isEmpty) = true := by simpa using hextNE
-  have hcond : (v.execRanges.length < UInt32.size && !v.extents.isEmpty && v.extents.length < UInt32.size) = true := by
+  have hextLtU32 : v.extents.length < UInt32.size := by
+    have hcap : v3MaxExtentsPerVariant < UInt32.size := by decide
+    omega
+  have hcond : (v.execRanges.length < UInt32.size && !v.extents.isEmpty && v.extents.length ≤ v3MaxExtentsPerVariant) = true := by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨⟨hrngMax, hextNotEmpty⟩, hextMax⟩
   simp only [encodeV3Variant, hcond, ↓reduceIte, Option.bind_eq_some_iff, Option.some.injEq] at henc
@@ -529,8 +534,12 @@ theorem decodeV3Variant_encodeV3Variant (machine : UInt16) (v : V3VariantMeta) (
   dsimp only
   refine bind_some_step (decodeU32_encodeU32 _ _) ?_
   dsimp only
-  refine if_false_eq_true_step (u32_ofNat_ne_zero (list_pos_of_not_isEmpty hextNotEmpty) hextMax) ?_
-  rw [u32_ofNat_toNat hextMax]
+  have hextBad : (UInt32.ofNat v.extents.length == 0 || (UInt32.ofNat v.extents.length).toNat > v3MaxExtentsPerVariant) = false := by
+    rw [u32_ofNat_ne_zero (list_pos_of_not_isEmpty hextNotEmpty) hextLtU32, u32_ofNat_toNat hextLtU32]
+    simp only [Bool.false_or, decide_eq_false_iff_not]
+    omega
+  refine if_false_eq_true_step hextBad ?_
+  rw [u32_ofNat_toNat hextLtU32]
   refine bind_some_step (decodeV3Extents_encodeV3Extents machine v.extents rest hexts) ?_
   rfl
 
@@ -723,8 +732,8 @@ def idxMetaHeader (idx : V3Index) : V3MetaHeader :=
     targetArch := idx.targetArch, createdUnix := idx.createdUnix, machine := idx.machine, hasDict := idx.hasDict }
 
 def marshalV3Index (idx : V3Index) : Option (List UInt8) :=
-  if !idx.blocks.isEmpty && idx.blocks.length < UInt32.size &&
-      !idx.variants.isEmpty && idx.variants.length < UInt32.size then
+  if !idx.blocks.isEmpty && idx.blocks.length ≤ v3MaxBlocks &&
+      !idx.variants.isEmpty && idx.variants.length ≤ v3MaxVariants then
     Option.bind (encodeV3MetaHeader (idxMetaHeader idx)) fun hdrBytes =>
     Option.bind (encodeV3DictHeader idx) fun dictBytes =>
     Option.bind (encodeV3Blocks idx.blocks) fun blkBytes =>
@@ -743,10 +752,10 @@ def unmarshalV3IndexPrefix (data : List UInt8) : Option (V3Index × List UInt8) 
   Option.bind (decodeV3MetaHeader data) fun (hdr, r1) =>
   Option.bind (decodeV3DictHeader hdr.hasDict r1) fun ((doff, dsz, did, dsha), r2) =>
   Option.bind (decodeU32 r2) fun (bc, r3) =>
-  if bc == 0 then none else
+  if bc == 0 || bc.toNat > v3MaxBlocks then none else
   Option.bind (decodeV3Blocks bc.toNat r3) fun (blks, r4) =>
   Option.bind (decodeU32 r4) fun (vc, r5) =>
-  if vc == 0 then none else
+  if vc == 0 || vc.toNat > v3MaxVariants then none else
   Option.bind (decodeV3Variants hdr.machine vc.toNat r5) fun (vars, trailing) =>
   some ({
     version := hdr.version,
@@ -776,8 +785,14 @@ private theorem unmarshalV3IndexPrefix_marshalV3Index (idx : V3Index) (data rest
   have hvarNE := hc.2.2.2.2.2.2.2.2.2.2.1
   have hvarMax := hc.2.2.2.2.2.2.2.2.2.2.2.1
   have hvars := hc.2.2.2.2.2.2.2.2.2.2.2.2.2
-  have hcond : (!idx.blocks.isEmpty && idx.blocks.length < UInt32.size &&
-      !idx.variants.isEmpty && idx.variants.length < UInt32.size) = true := by
+  have hblkLtU32 : idx.blocks.length < UInt32.size := by
+    have hcap : v3MaxBlocks < UInt32.size := by decide
+    omega
+  have hvarLtU32 : idx.variants.length < UInt32.size := by
+    have hcap : v3MaxVariants < UInt32.size := by decide
+    omega
+  have hcond : (!idx.blocks.isEmpty && idx.blocks.length ≤ v3MaxBlocks &&
+      !idx.variants.isEmpty && idx.variants.length ≤ v3MaxVariants) = true := by
     simp only [Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨⟨⟨hblkNE, hblkMax⟩, hvarNE⟩, hvarMax⟩
   simp only [marshalV3Index, hcond, ↓reduceIte, Option.bind_eq_some_iff, Option.some.injEq] at hm
@@ -796,14 +811,22 @@ private theorem unmarshalV3IndexPrefix_marshalV3Index (idx : V3Index) (data rest
   dsimp only
   refine bind_some_step (decodeU32_encodeU32 _ _) ?_
   dsimp only
-  refine if_false_eq_true_step (u32_ofNat_ne_zero (list_pos_of_not_isEmpty hblkNE) hblkMax) ?_
-  rw [u32_ofNat_toNat hblkMax]
+  have hblkBad : (UInt32.ofNat idx.blocks.length == 0 || (UInt32.ofNat idx.blocks.length).toNat > v3MaxBlocks) = false := by
+    rw [u32_ofNat_ne_zero (list_pos_of_not_isEmpty hblkNE) hblkLtU32, u32_ofNat_toNat hblkLtU32]
+    simp only [Bool.false_or, decide_eq_false_iff_not]
+    omega
+  refine if_false_eq_true_step hblkBad ?_
+  rw [u32_ofNat_toNat hblkLtU32]
   refine bind_some_step (decodeV3Blocks_encodeV3Blocks idx.blocks blkBytes _ hblkEnc) ?_
   dsimp only
   refine bind_some_step (decodeU32_encodeU32 _ _) ?_
   dsimp only
-  refine if_false_eq_true_step (u32_ofNat_ne_zero (list_pos_of_not_isEmpty hvarNE) hvarMax) ?_
-  rw [u32_ofNat_toNat hvarMax]
+  have hvarBad : (UInt32.ofNat idx.variants.length == 0 || (UInt32.ofNat idx.variants.length).toNat > v3MaxVariants) = false := by
+    rw [u32_ofNat_ne_zero (list_pos_of_not_isEmpty hvarNE) hvarLtU32, u32_ofNat_toNat hvarLtU32]
+    simp only [Bool.false_or, decide_eq_false_iff_not]
+    omega
+  refine if_false_eq_true_step hvarBad ?_
+  rw [u32_ofNat_toNat hvarLtU32]
   refine bind_some_step (decodeV3Variants_encodeV3Variants idx.machine idx.variants varBytes rest hvars hvarEnc) ?_
   rfl
 

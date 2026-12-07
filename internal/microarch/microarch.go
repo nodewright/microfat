@@ -389,12 +389,16 @@ func collectARM64Requirements(level string, features map[string]bool) bool {
 }
 
 func hostSupports(host Info, level string) bool {
-	rank := Rank(host.Arch, level)
+	arch := canonicalArch(host.Arch)
+	rank := Rank(arch, level)
 	if rank < 0 {
 		return false
 	}
-	if canonicalArch(host.Arch) != ArchARM64 {
-		return rank <= Rank(host.Arch, host.Level)
+	if arch == ArchAMD64 {
+		return amd64RankSatisfied(rank, Rank(arch, host.Level))
+	}
+	if arch != ArchARM64 {
+		return rank <= Rank(arch, host.Level)
 	}
 	required := make(map[string]bool)
 	if !collectARM64Requirements(Normalize(level), required) {
@@ -421,7 +425,7 @@ func TierSatisfies(arch, requiredTier, targetTier string) bool {
 		return false
 	}
 	if arch == ArchAMD64 {
-		return reqRank <= tgtRank
+		return amd64RankSatisfied(reqRank, tgtRank)
 	}
 	reqFeatures := make(map[string]bool)
 	tgtFeatures := make(map[string]bool)

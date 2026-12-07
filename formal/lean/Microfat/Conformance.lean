@@ -513,7 +513,10 @@ def mkV3Block (off csz rsz : Nat) (codec : V3BlockCodec) (ch : Char) : V3BlockMe
 def validateV3VariantsBool (blocks : List V3BlockMeta) : List V3VariantMeta → Bool
   | [] => true
   | v :: rest =>
+      0 < v.uncompressedSize.toNat &&
+      v.uncompressedSize.toNat ≤ v3MaxPayloadSize &&
       !v.extents.isEmpty &&
+      v.extents.length ≤ v3MaxExtentsPerVariant &&
       validateV3ExtentSeq blocks v.uncompressedSize.toNat v.extents 0 &&
       validateV3VariantsBool blocks rest
 
@@ -521,11 +524,13 @@ def validateV3BoundsBool (idx : V3Index) (indexOffset : Nat) : Bool :=
   let dictOK :=
     if idx.hasDict then
       0 < idx.dictSize.toNat &&
-      idx.dictSize.toNat ≤ v3MaxBlockRawSize &&
+      idx.dictSize.toNat ≤ v3MaxDictionarySize &&
       idx.dictOffset.toNat + idx.dictSize.toNat ≤ indexOffset
     else idx.dictSize == 0
   let minBlkOff := if idx.hasDict then idx.dictOffset.toNat + idx.dictSize.toNat else 0
   dictOK &&
+  !idx.blocks.isEmpty && idx.blocks.length ≤ v3MaxBlocks &&
+  !idx.variants.isEmpty && idx.variants.length ≤ v3MaxVariants &&
   validateV3BlockSeq indexOffset idx.blocks minBlkOff &&
   validateV3VariantsBool idx.blocks idx.variants
 
@@ -597,6 +602,17 @@ def formatV3Cases : List FormatV3Case :=
     { amdV3Idx with blocks := [mkV3Block 1000 100 100 .none 'a', mkV3Block 1050 80 200 .zstd 'b', b2] }
   let covMismatchIdx : V3Index :=
     { amdV3Idx with variants := [{ vAmd1 with uncompressedSize := 299 }] }
+  let oversizedDictSize : Nat := v3MaxDictionarySize + 1
+  let oversizedDictOff : Nat := 512
+  let oversizedDictEnd : Nat := oversizedDictOff + oversizedDictSize
+  let oversizedDictIdx : V3Index :=
+    { dictArmV3Idx with
+      dictOffset := UInt64.ofNat oversizedDictOff
+      dictSize := UInt32.ofNat oversizedDictSize
+      blocks :=
+        [ mkV3Block oversizedDictEnd 100 100 .none 'a'
+        , mkV3Block (oversizedDictEnd + 100) 80 200 .zstd 'b'
+        ] }
 
   let amdBytes := (marshalV3Index amdV3Idx).getD []
   let armDictBytes := (marshalV3Index dictArmV3Idx).getD []
@@ -605,6 +621,7 @@ def formatV3Cases : List FormatV3Case :=
   let noneMismatchBytes := (marshalV3Index noneMismatchIdx).getD []
   let overlapBytes := (marshalV3Index overlapBlkIdx).getD []
   let covMismatchBytes := (marshalV3Index covMismatchIdx).getD []
+  let oversizedDictBytes := (marshalV3Index oversizedDictIdx).getD []
 
   let eval (name : String) (off : Nat) (wire : List UInt8) : FormatV3Case :=
     let parsed := unmarshalV3Index wire
@@ -632,6 +649,7 @@ def formatV3Cases : List FormatV3Case :=
   , eval "v3_reject_none_size_mismatch" 2000 noneMismatchBytes
   , eval "v3_reject_overlapping_blocks" 2000 overlapBytes
   , eval "v3_reject_coverage_mismatch" 2000 covMismatchBytes
+  , eval "v3_reject_oversized_dict" (oversizedDictEnd + 1024) oversizedDictBytes
   ]
 
 def renderFormatV3Case (c : FormatV3Case) : String :=

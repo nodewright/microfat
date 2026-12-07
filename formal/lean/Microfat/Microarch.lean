@@ -416,6 +416,66 @@ structure Policy where
   avx512DownclockProtection : Bool
   deriving DecidableEq, Repr
 
+def arm64AllLevelsDesc : List ARM64Level :=
+  [.v9_5, .v9_4, .v9_3, .v9_2, .v9_1, .v9_0,
+   .v8_9, .v8_8, .v8_7, .v8_6, .v8_5, .v8_4, .v8_3, .v8_2, .v8_1, .v8_0]
+
+def hostMaxRank (targetArch : Arch) (host : HostInfo) : Nat :=
+  match targetArch, host.arch with
+  | .amd64, .amd64 => amd64Rank (evaluateAMD64 host.x86)
+  | .arm64, .arm64 =>
+      match arm64AllLevelsDesc.find? (fun l => arm64Satisfied l host.arm64) with
+      | some l => arm64Rank l
+      | none => 0
+  | _, _ => 0
+
+private theorem arm64_find?_rank_ge (f : ARM64Features) (xs : List ARM64Level)
+    (hsorted : xs.Pairwise (fun a b => arm64Rank b ≤ arm64Rank a))
+    {l : ARM64Level} (hmem : l ∈ xs) (hsat : arm64Satisfied l f = true) :
+    ∃ m, xs.find? (fun x => arm64Satisfied x f) = some m ∧ arm64Rank l ≤ arm64Rank m := by
+  induction xs with
+  | nil => simp at hmem
+  | cons x tl ih =>
+      rw [List.pairwise_cons] at hsorted
+      simp only [List.find?]
+      cases hx : arm64Satisfied x f with
+      | true =>
+          refine ⟨x, rfl, ?_⟩
+          simp only [List.mem_cons] at hmem
+          rcases hmem with rfl | htl
+          · exact Nat.le_refl _
+          · exact hsorted.1 l htl
+      | false =>
+          simp only [List.mem_cons] at hmem
+          rcases hmem with rfl | htl
+          · simp [hsat] at hx
+          · exact ih hsorted.2 htl
+
+theorem hostSupports_le_hostMaxRank (host : HostInfo) (lvl : Level)
+    (h : hostSupports host lvl = true) :
+    lvl.rank ≤ hostMaxRank host.arch host := by
+  cases ha : host.arch with
+  | amd64 =>
+      cases lvl with
+      | amd64 l =>
+          simp only [hostSupports, ha] at h
+          simp only [hostMaxRank, ha, Level.rank]
+          exact (amd64_eval_rank_iff l host.x86).mp h
+      | arm64 l =>
+          simp [hostSupports, ha] at h
+  | arm64 =>
+      cases lvl with
+      | amd64 l =>
+          simp [hostSupports, ha] at h
+      | arm64 l =>
+          simp only [hostSupports, ha] at h
+          have hsorted : arm64AllLevelsDesc.Pairwise (fun a b => arm64Rank b ≤ arm64Rank a) := by
+            decide
+          have hmem : l ∈ arm64AllLevelsDesc := by cases l <;> decide
+          obtain ⟨m, hfind, hle⟩ := arm64_find?_rank_ge host.arm64 arm64AllLevelsDesc hsorted hmem h
+          simp only [hostMaxRank, ha, hfind, Level.rank]
+          exact hle
+
 def computeEffectiveMaxRank (targetArch : Arch) (hostMaxRank : Nat) (host : HostInfo) (p : Policy) : Nat :=
   let afterMax :=
     match p.maxLevel with
@@ -426,7 +486,7 @@ def computeEffectiveMaxRank (targetArch : Arch) (hostMaxRank : Nat) (host : Host
   else afterMax
 
 def eligibleCandidates (targetArch : Arch) (host : HostInfo) (available : List Level) (p : Policy) : List Level :=
-  let maxRank := computeEffectiveMaxRank targetArch 100 host p
+  let maxRank := computeEffectiveMaxRank targetArch (hostMaxRank targetArch host) host p
   available.filter fun lvl =>
     (lvl.arch == targetArch) &&
     hostSupports host lvl &&

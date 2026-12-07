@@ -271,6 +271,31 @@ fn lean_conformance_format_v2() {
 }
 
 #[test]
+fn lean_conformance_format_v3() {
+    let root = load_vectors();
+    let cases = root["format_v3"].as_arr();
+    assert!(!cases.is_empty());
+    for entry in cases {
+        let obj = entry.as_obj();
+        let name = obj["name"].as_str();
+        let index_offset = obj["index_offset"].as_u64();
+        let wire = decode_hex(obj["wire_hex"].as_str());
+        let valid_index = obj["valid_index"].as_bool();
+        let bounds_valid = obj["bounds_valid"].as_bool();
+
+        let res = crate::format_v3::parse_v3_index_all(&wire, index_offset, |_| {});
+        if valid_index && bounds_valid {
+            assert!(
+                res.is_ok(),
+                "{name}: expected valid v3 index+bounds, got {res:?}"
+            );
+        } else {
+            assert!(res.is_err(), "{name}: expected v3 rejection, got Ok");
+        }
+    }
+}
+
+#[test]
 fn lean_conformance_microarch() {
     let root = load_vectors();
 

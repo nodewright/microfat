@@ -35,7 +35,7 @@ tar -xzf "${tmp_dir}/kani.tar.gz" --strip-components=1 -C "${dest_abs}/kani-dist
 
 kani_toolchain="$(tr -d '\r\n' < "${dest_abs}/kani-dist/rust-toolchain-version")"
 rustup toolchain install "${kani_toolchain}" --profile minimal
-toolchain_root="${HOME}/.rustup/toolchains/${kani_toolchain}"
+toolchain_root="$(rustup run "${kani_toolchain}" rustc --print sysroot)"
 
 cat > "${dest_abs}/kani-driver" <<EOF
 #!/usr/bin/env bash
