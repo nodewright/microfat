@@ -348,18 +348,18 @@ func readCgroupV2CPU(dir string) (float64, bool, error) {
 		return 0, false, fmt.Errorf("%w: invalid cpu.max format %q in %s", ErrCgroupLimitCorrupted, cpuContent, cpuPath)
 	}
 	if parts[0] == "max" {
-		period, pErr := strconv.ParseFloat(parts[1], 64)
+		period, pErr := strconv.ParseInt(parts[1], decimalBase, 64)
 		if pErr != nil || period <= 0 {
 			return 0, false, fmt.Errorf("%w: invalid cpu.max period %q in %s", ErrCgroupLimitCorrupted, parts[1], cpuPath)
 		}
 		return 0, false, nil
 	}
-	quota, qErr := strconv.ParseFloat(parts[0], 64)
-	period, pErr := strconv.ParseFloat(parts[1], 64)
+	quota, qErr := strconv.ParseInt(parts[0], decimalBase, 64)
+	period, pErr := strconv.ParseInt(parts[1], decimalBase, 64)
 	if qErr != nil || pErr != nil || period <= 0 || quota <= 0 {
 		return 0, false, fmt.Errorf("%w: invalid cpu.max values %q in %s", ErrCgroupLimitCorrupted, cpuContent, cpuPath)
 	}
-	return quota / period, true, nil
+	return float64(quota) / float64(period), true, nil
 }
 
 func traverseCgroupV2Memory(targetDir, root string) (maxLimit int64, hasMax bool, highLimit int64, hasHigh bool, err error) {
@@ -526,25 +526,28 @@ func readCgroupV1CPU(dir string) (float64, bool, error) {
 		return 0, false, fmt.Errorf("%w: reading %s: %w", ErrCgroupLimitCorrupted, quotaPath, qErr)
 	}
 	periodStr, pErr := readTrimmedFile(periodPath)
-	if pErr != nil {
-		if errors.Is(pErr, os.ErrNotExist) {
-			return 0, false, nil
-		}
-		return 0, false, fmt.Errorf("%w: reading %s: %w", ErrCgroupLimitCorrupted, periodPath, pErr)
-	}
 	if quotaStr == "-1" {
-		period, pParseErr := strconv.ParseFloat(periodStr, 64)
+		if pErr != nil {
+			if errors.Is(pErr, os.ErrNotExist) {
+				return 0, false, nil
+			}
+			return 0, false, fmt.Errorf("%w: reading %s: %w", ErrCgroupLimitCorrupted, periodPath, pErr)
+		}
+		period, pParseErr := strconv.ParseInt(periodStr, decimalBase, 64)
 		if pParseErr != nil || period <= 0 {
 			return 0, false, fmt.Errorf("%w: invalid cpu.cfs_period_us value %q in %s", ErrCgroupLimitCorrupted, periodStr, dir)
 		}
 		return 0, false, nil
 	}
-	quota, qParseErr := strconv.ParseFloat(quotaStr, 64)
-	period, pParseErr := strconv.ParseFloat(periodStr, 64)
+	if pErr != nil {
+		return 0, false, fmt.Errorf("%w: reading %s: %w", ErrCgroupLimitCorrupted, periodPath, pErr)
+	}
+	quota, qParseErr := strconv.ParseInt(quotaStr, decimalBase, 64)
+	period, pParseErr := strconv.ParseInt(periodStr, decimalBase, 64)
 	if qParseErr != nil || pParseErr != nil || quota <= 0 || period <= 0 {
 		return 0, false, fmt.Errorf("%w: invalid cpu quota/period %q/%q in %s", ErrCgroupLimitCorrupted, quotaStr, periodStr, dir)
 	}
-	return quota / period, true, nil
+	return float64(quota) / float64(period), true, nil
 }
 
 func traverseCgroupV1Memory(memBaseDir, targetMemDir string) (int64, bool, error) {
@@ -1041,19 +1044,19 @@ func ResolveTuningPlanWithProfile(
 	}
 
 	effectiveLimit, finite := limits.EffectiveMemoryLimit()
-	if finite && effectiveLimit == 0 {
-		// A kernel-valid zero boundary requires aggressive memory pacing. Do not
-		// silently promote it to an unlimited Go heap budget.
-		plan.GOMEMLIMITStr = "0B"
-		plan.ConstrainingLimit = limits.ConstrainingMemoryLimit()
-	}
-
-	effectiveLimit = RetainedMemoryLimit(effectiveLimit, limits.RetainedExecutableBytes)
-
-	if effectiveLimit > 0 {
+	if finite {
+		effectiveLimit = RetainedMemoryLimit(effectiveLimit, limits.RetainedExecutableBytes)
 		if memLimit, ok := CalculateGOMEMLIMIT(effectiveLimit, ratio, minHeadroomBytes); ok {
 			plan.GOMEMLIMITBytes = memLimit
 			plan.GOMEMLIMITStr = fmt.Sprintf("%dB", memLimit)
+		} else if effectiveLimit < UnlimitedCgroupV1MemoryThreshold {
+			// A kernel-valid zero boundary, retained-bytes exhaustion, or tiny positive ceiling
+			// whose budget floors to zero requires aggressive memory pacing rather than
+			// silently promoting to an unlimited Go heap budget.
+			plan.GOMEMLIMITBytes = 0
+			plan.GOMEMLIMITStr = "0B"
+		}
+		if plan.GOMEMLIMITStr != "" {
 			plan.ConstrainingLimit = limits.ConstrainingMemoryLimit()
 			if plan.ConstrainingLimit == LimitConstraintNone {
 				plan.ConstrainingLimit = LimitConstraintMax

@@ -12,10 +12,11 @@ use microfat_stub_runtime::cache::{
     resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path,
     validate_cache_entry_at_fd, CacheVerifyStatus,
 };
+use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use microfat_stub_runtime::extract::DispatchVariant;
 use microfat_stub_runtime::io::{getenv_bytes, write_stdout, ByteCow, MappedFile};
 use microfat_stub_runtime::launcher::{
-    as_extraction_source, try_prepare_extraction, SelectedIndex,
+    as_extraction_source, try_prepare_extraction, PreparedBudget, SelectedIndex,
 };
 use microfat_stub_runtime::telemetry::{
     errno_description, monotonic_ns, push_json_escaped, realtime_ns,
@@ -40,6 +41,15 @@ pub struct PrewarmResultItem<'a> {
 
 pub fn has_verify_flag(args: &[&[u8]]) -> bool {
     args.iter().any(|&a| a == b"--verify" || a == b"-verify")
+}
+
+fn prepare_prewarm_extraction<'a>(
+    selected_idx: &'a SelectedIndex<'a>,
+    cgroup_limits: Option<CgroupLimits>,
+    src_fd: libc::c_int,
+    mapped: Option<&'a MappedFile>,
+) -> Result<(PreparedBudget, Option<ByteCow<'a>>), &'static str> {
+    try_prepare_extraction(selected_idx, cgroup_limits, src_fd, mapped, false)
 }
 
 fn find_variant_index_by_token(index: &ParsedFullIndex<'_>, token: &[u8]) -> Option<usize> {
@@ -335,6 +345,7 @@ pub fn run_prewarm(
     let (dir_fd, cache_dir) = resolve_or_create_cache_dir_with_path(euid)
         .map_err(|err| crate::join_strs(&["resolving cache directory: ", err.msg()]))?;
 
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
     let mut results = Vec::with_capacity(targets.len());
     for &idx in &targets {
         let s = index.variant_summary(idx);
@@ -384,10 +395,10 @@ pub fn run_prewarm(
             }
             VariantRef::V3(parsed, v) => SelectedIndex::V3(parsed.into_validated(*v)),
         };
-        let (budget, dict_cow) = try_prepare_extraction(&selected_idx, None, src_fd, mapped, false)
-            .map_err(|msg| {
-                crate::join_strs(&["prewarming variant ", &crate::lossy(s.level), ": ", msg])
-            })?;
+        let (budget, dict_cow) =
+            prepare_prewarm_extraction(&selected_idx, cgroup_limits, src_fd, mapped).map_err(
+                |msg| crate::join_strs(&["prewarming variant ", &crate::lossy(s.level), ": ", msg]),
+            )?;
         let source = as_extraction_source(
             &selected_idx,
             &budget,
@@ -536,5 +547,115 @@ mod tests {
             parse_prewarm_args(b"--microfat:prewarm", &[], &index, None, false, false)
                 .expect_err("no compatible selected variant");
         assert!(no_default_err.contains("requires all or an explicit variant level"));
+    }
+
+    #[test]
+    fn prewarm_extraction_enforces_cgroup_memory_and_v3_cpu_quota() {
+        use microfat_stub_core::format::{Compression, SelectedVariant};
+        use microfat_stub_core::format_v3::{
+            parse_v3_index_all, V3BlockCodec, FORMAT_VERSION_3, INDEX_MAGIC_V3, V3_MACHINE_X86_64,
+        };
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-prewarm-cgroup-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("fixture.bin");
+        std::fs::write(&src_path, vec![0u8; 4096]).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        // Tight memory cgroup must refuse V2 Zstd prewarm extraction.
+        let v2_sel = SelectedIndex::V2(ValidatedIndex {
+            dict: None,
+            selected: SelectedVariant {
+                level: b"v3",
+                offset: 0,
+                compressed_size: 16,
+                uncompressed_size: 128 * 1024 * 1024,
+                sha256: [0x11; 32],
+                compression: Compression::Zstd,
+                rank: 3,
+            },
+            variant_count: 1,
+        });
+        let tight_limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some(16 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(16 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 100_000,
+            period_us: 100_000,
+        };
+        let err = prepare_prewarm_extraction(&v2_sel, Some(tight_limits), src_fd.as_raw_fd(), None)
+            .err()
+            .expect("tight memory cgroup must reject prewarm extraction");
+        assert!(err.contains("exceeds") || err.contains("window"));
+
+        // Format v3 extraction under a 1-CPU quota must cap decode workers to 1.
+        let mut raw_v3 = Vec::new();
+        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
+        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
+        raw_v3.extend_from_slice(&3u16.to_le_bytes());
+        raw_v3.extend_from_slice(b"app");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"linux");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"amd64");
+        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        raw_v3.push(0); // no dict
+        raw_v3.extend_from_slice(&4u32.to_le_bytes()); // 4 blocks
+        for i in 0..4u64 {
+            raw_v3.extend_from_slice(&(i * 256).to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.push(V3BlockCodec::None as u8);
+            raw_v3.extend_from_slice(&[0x22; 32]);
+        }
+        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
+        raw_v3.push(2);
+        raw_v3.extend_from_slice(b"v1");
+        raw_v3.push(0);
+        raw_v3.extend_from_slice(&1024u64.to_le_bytes());
+        raw_v3.extend_from_slice(&[0x33; 32]);
+        raw_v3.extend_from_slice(&0u32.to_le_bytes());
+        raw_v3.extend_from_slice(&4u32.to_le_bytes());
+        for i in 0..4u32 {
+            raw_v3.extend_from_slice(&i.to_le_bytes());
+            raw_v3.extend_from_slice(&((i as u64) * 256).to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.push(0);
+        }
+        let mut vars_v3 = Vec::new();
+        let parsed_v3 = parse_v3_index_all(&raw_v3, 2048, |v| vars_v3.push(v)).unwrap();
+        let v3_sel = SelectedIndex::V3(parsed_v3.into_validated(vars_v3[0]));
+        let one_cpu_limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some(1024 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(1024 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 50_000,
+            period_us: 100_000,
+        };
+        let (budget, _) =
+            prepare_prewarm_extraction(&v3_sel, Some(one_cpu_limits), src_fd.as_raw_fd(), None)
+                .expect("1-CPU roomy cgroup must allow v3 extraction");
+        match budget {
+            PreparedBudget::V3(plan) => assert_eq!(plan.workers, 1),
+            PreparedBudget::V2(_) => panic!("expected V3 budget"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

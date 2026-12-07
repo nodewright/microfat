@@ -200,7 +200,8 @@ func TestDoctorTuningPreviewMemoryBoundaries(t *testing.T) {
 			wantMemory: "0B", wantConstraint: cgroup.LimitConstraintMax},
 		{name: "finite zero high boundary", limits: cgroup.Limits{MemoryLimitBytes: doctorTuningGiB, MemoryHighFinite: true},
 			wantMemory: "0B", wantConstraint: cgroup.LimitConstraintHigh},
-		{name: "exhausted tiny budget", limits: cgroup.Limits{MemoryLimitBytes: 1}},
+		{name: "exhausted tiny budget", limits: cgroup.Limits{MemoryLimitBytes: 1},
+			wantMemory: "0B", wantConstraint: cgroup.LimitConstraintMax},
 		{name: "unlimited", limits: cgroup.Limits{CgroupVersion: cgroup.VersionV2}},
 		{name: "unavailable ignores stale limits", limits: cgroup.Limits{MemoryLimitBytes: doctorTuningGiB, CPUs: 4}, unavailable: true},
 	}

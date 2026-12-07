@@ -48,9 +48,9 @@ impl CgroupLimits {
     #[inline]
     pub const fn constraining_limit(&self) -> &'static str {
         let has_high =
-            matches!(self.memory_high, Some(h) if h > 0 && h < UNLIMITED_CGROUP_V1_THRESHOLD);
+            matches!(self.memory_high, Some(h) if h >= 0 && h < UNLIMITED_CGROUP_V1_THRESHOLD);
         let has_max =
-            matches!(self.memory_limit, Some(m) if m > 0 && m < UNLIMITED_CGROUP_V1_THRESHOLD);
+            matches!(self.memory_limit, Some(m) if m >= 0 && m < UNLIMITED_CGROUP_V1_THRESHOLD);
         match (self.memory_high, self.memory_limit) {
             (Some(h), Some(m)) if has_high && (!has_max || h < m) => "high",
             (Some(_), None) if has_high => "high",
@@ -441,6 +441,23 @@ mod tests {
         assert!(!lim.live_memfd_tightened());
         assert_eq!(lim.extraction_ceiling(true), Some(400 * MB));
         assert_eq!(lim.extraction_ceiling(false), Some(400 * MB));
+
+        // Zero memory.high must be recognized as finite and constraining ("high").
+        let high_zero_only = CgroupLimits {
+            version: 2,
+            memory_limit: None,
+            memory_high: Some(0),
+            effective_memory_limit: Some(0),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        assert_eq!(high_zero_only.constraining_limit(), "high");
+        let high_zero_with_max = CgroupLimits {
+            memory_limit: Some(512 * MB),
+            ..high_zero_only
+        };
+        assert_eq!(high_zero_with_max.constraining_limit(), "high");
 
         // High non-reclaimable pressure at ancestor (`anon + shmem = 200 MiB`) tightens
         // cold memfd ceiling: 400 - (200 + 8 - 64) = 256 MiB.

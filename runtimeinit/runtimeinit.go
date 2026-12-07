@@ -351,7 +351,7 @@ func logResult(cfg *config, res Result) {
 
 	if strings.EqualFold(logOpt, envValLogJSON) {
 		var memLimitStr, maxProcsStr string
-		if res.GOMEMLIMIT > 0 {
+		if res.GOMEMLIMIT > 0 || res.MemLimitApplied {
 			memLimitStr = fmt.Sprintf("%dB", res.GOMEMLIMIT)
 		}
 		if res.GOMAXPROCS > 0 {

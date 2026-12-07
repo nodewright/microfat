@@ -14,6 +14,7 @@ use microfat_stub_core::format_v3::{
 };
 use microfat_stub_core::lifecycle::parse_source_date_epoch;
 use microfat_stub_core::policy::encode_hex_sha256;
+use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use microfat_stub_runtime::io::{
     copy_range_to_fd, getenv_bytes, last_errno, write_all_fd, ByteCow, MappedFile,
 };
@@ -384,6 +385,27 @@ fn ensure_output_size(out_fd: libc::c_int, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+pub fn extract_v2_to_fd_with_limits(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    header: &V2Header<'_>,
+    variant: &SelectedVariant<'_>,
+    out_fd: libc::c_int,
+    cgroup_limits: Option<CgroupLimits>,
+) -> Result<(), String> {
+    let selected = SelectedIndex::V2(ValidatedIndex {
+        dict: header.dict,
+        selected: *variant,
+        variant_count: header.variant_count,
+    });
+    let (budget, dict_cow) =
+        try_prepare_extraction(&selected, cgroup_limits, src_fd, mapped, false)
+            .map_err(String::from)?;
+    ensure_output_size(out_fd, variant.uncompressed_size)?;
+    let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
+    extract_source_to_fd(src_fd, mapped, source, out_fd).map_err(String::from)
+}
+
 pub fn extract_v2_to_fd(
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
@@ -391,14 +413,23 @@ pub fn extract_v2_to_fd(
     variant: &SelectedVariant<'_>,
     out_fd: libc::c_int,
 ) -> Result<(), String> {
-    ensure_output_size(out_fd, variant.uncompressed_size)?;
-    let selected = SelectedIndex::V2(ValidatedIndex {
-        dict: header.dict,
-        selected: *variant,
-        variant_count: header.variant_count,
-    });
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
+    extract_v2_to_fd_with_limits(src_fd, mapped, header, variant, out_fd, cgroup_limits)
+}
+
+pub fn extract_v3_to_fd_with_limits(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    parsed: &V3ParsedIndex<'_>,
+    variant: &V3SelectedVariant<'_>,
+    out_fd: libc::c_int,
+    cgroup_limits: Option<CgroupLimits>,
+) -> Result<(), String> {
+    let selected = SelectedIndex::V3(parsed.into_validated(*variant));
     let (budget, dict_cow) =
-        try_prepare_extraction(&selected, None, src_fd, mapped, false).map_err(String::from)?;
+        try_prepare_extraction(&selected, cgroup_limits, src_fd, mapped, false)
+            .map_err(String::from)?;
+    ensure_output_size(out_fd, variant.uncompressed_size)?;
     let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
     extract_source_to_fd(src_fd, mapped, source, out_fd).map_err(String::from)
 }
@@ -410,12 +441,8 @@ pub fn extract_v3_to_fd(
     variant: &V3SelectedVariant<'_>,
     out_fd: libc::c_int,
 ) -> Result<(), String> {
-    ensure_output_size(out_fd, variant.uncompressed_size)?;
-    let selected = SelectedIndex::V3(parsed.into_validated(*variant));
-    let (budget, dict_cow) =
-        try_prepare_extraction(&selected, None, src_fd, mapped, false).map_err(String::from)?;
-    let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
-    extract_source_to_fd(src_fd, mapped, source, out_fd).map_err(String::from)
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
+    extract_v3_to_fd_with_limits(src_fd, mapped, parsed, variant, out_fd, cgroup_limits)
 }
 
 #[cfg(test)]
@@ -695,5 +722,150 @@ mod tests {
         let bad_err = resolve_trim_created_unix_from(Some(b"bad"), 42)
             .expect_err("invalid SOURCE_DATE_EPOCH must fail");
         assert_eq!(bad_err, "invalid SOURCE_DATE_EPOCH=bad");
+    }
+
+    #[test]
+    fn extract_to_fd_with_limits_rejects_tight_cgroup_memory() {
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-trim-cgroup-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.bin");
+        let out_path = dir.join("out.bin");
+        std::fs::write(&src_path, vec![0u8; 4096]).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+
+        let v2_header = V2Header {
+            version: 2,
+            app_name: b"app",
+            target_os: b"linux",
+            target_arch: b"amd64",
+            created_unix: 0,
+            dict: None,
+            variant_count: 1,
+        };
+        let v2_var = SelectedVariant {
+            level: b"v1",
+            offset: 0,
+            compressed_size: 16,
+            uncompressed_size: 1024,
+            sha256: [0x11; 32],
+            compression: Compression::Zstd,
+            rank: 1,
+        };
+        let tight = CgroupLimits {
+            version: 2,
+            memory_limit: Some(1024),
+            memory_high: None,
+            effective_memory_limit: Some(1024),
+            live_memfd_ceiling: None,
+            quota_us: 100_000,
+            period_us: 100_000,
+        };
+        let err = extract_v2_to_fd_with_limits(
+            src_fd.as_raw_fd(),
+            None,
+            &v2_header,
+            &v2_var,
+            out_file.as_raw_fd(),
+            Some(tight),
+        )
+        .expect_err("tight cgroup memory must refuse optimize extraction");
+        assert!(err.contains("exceeds") || err.contains("window"));
+
+        // Format v3 optimize path must also reject tight memory and cap decode workers to CPU quota.
+        use microfat_stub_runtime::launcher::PreparedBudget;
+        let mut raw_v3 = Vec::new();
+        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
+        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
+        raw_v3.extend_from_slice(&3u16.to_le_bytes());
+        raw_v3.extend_from_slice(b"app");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"linux");
+        raw_v3.push(5);
+        raw_v3.extend_from_slice(b"amd64");
+        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        raw_v3.push(0); // no dict
+        raw_v3.extend_from_slice(&4u32.to_le_bytes()); // 4 blocks
+        for i in 0..4u64 {
+            raw_v3.extend_from_slice(&(i * 256).to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.push(V3BlockCodec::None as u8);
+            raw_v3.extend_from_slice(&[0x22; 32]);
+        }
+        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
+        raw_v3.push(2);
+        raw_v3.extend_from_slice(b"v1");
+        raw_v3.push(0);
+        raw_v3.extend_from_slice(&1024u64.to_le_bytes());
+        raw_v3.extend_from_slice(&[0x33; 32]);
+        raw_v3.extend_from_slice(&0u32.to_le_bytes());
+        raw_v3.extend_from_slice(&4u32.to_le_bytes());
+        for i in 0..4u32 {
+            raw_v3.extend_from_slice(&i.to_le_bytes());
+            raw_v3.extend_from_slice(&((i as u64) * 256).to_le_bytes());
+            raw_v3.extend_from_slice(&256u32.to_le_bytes());
+            raw_v3.push(0);
+        }
+        let mut vars_v3 = Vec::new();
+        let v3_parsed = parse_v3_index_all(&raw_v3, 2048, |v| vars_v3.push(v)).unwrap();
+        let v3_var = vars_v3[0];
+        let v3_err = extract_v3_to_fd_with_limits(
+            src_fd.as_raw_fd(),
+            None,
+            &v3_parsed,
+            &v3_var,
+            out_file.as_raw_fd(),
+            Some(tight),
+        )
+        .expect_err("tight cgroup memory must refuse v3 optimize extraction");
+        assert!(v3_err.contains("exceeds"));
+
+        let one_cpu = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(512 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 100_000,
+            period_us: 100_000,
+        };
+        let selected_v3 = SelectedIndex::V3(v3_parsed.into_validated(v3_var));
+        let (budget, _) =
+            try_prepare_extraction(&selected_v3, Some(one_cpu), src_fd.as_raw_fd(), None, false)
+                .expect("512 MiB with 1 CPU quota must admit v3 optimize plan");
+        match budget {
+            PreparedBudget::V3(plan) => {
+                assert_eq!(
+                    plan.workers, 1,
+                    "1-CPU quota must cap v3 optimize workers to 1"
+                );
+            }
+            PreparedBudget::V2(_) => {
+                panic!("expected Format v3 extraction plan");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
