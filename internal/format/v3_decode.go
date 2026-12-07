@@ -147,7 +147,7 @@ func (d *V3BlockDecoder) Close() {
 
 // DecodeBlock streams, decompresses, and SHA-256 verifies a single Format v3 block into dst.
 func (d *V3BlockDecoder) DecodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.Buffer) error {
-	if r == nil || dst == nil {
+	if d == nil || r == nil || dst == nil {
 		return ErrInvalidV3Index
 	}
 	if blk.Offset > math.MaxInt64 || int64(blk.RawSize) > V3MaxBlockRawSize {
@@ -174,13 +174,13 @@ func (d *V3BlockDecoder) DecodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.
 			return fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, win, d.maxWindow)
 		}
 		if d.zstdDec == nil {
-			dec, err := codec.NewZstdBlockDecoder(d.dict, d.maxWindow)
+			dec, err := codec.NewZstdBlockDecoder(d.dict, win)
 			if err != nil {
 				return err
 			}
 			d.zstdDec = dec
 		}
-		if err := d.zstdDec.Decode(dst, sec, int64(blk.RawSize)); err != nil {
+		if err := d.zstdDec.DecodeWithWindow(dst, sec, int64(blk.RawSize), win); err != nil {
 			return err
 		}
 	case V3CodecLZ4:

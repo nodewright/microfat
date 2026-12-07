@@ -157,6 +157,52 @@ func TestExecute_ReverifiesSrcFileInodeUnderLock(t *testing.T) {
 	require.ErrorIs(t, err, ErrSourceModified)
 }
 
+func TestExecute_RejectsPreLockSameInodeModification(t *testing.T) {
+	dir := t.TempDir()
+	targetPath := filepath.Join(dir, "app")
+	require.NoError(t, os.WriteFile(targetPath, []byte("original-payload"), 0o755))
+
+	srcFile, openErr := os.Open(targetPath)
+	require.NoError(t, openErr)
+	t.Cleanup(func() { _ = srcFile.Close() })
+
+	origLock := acquireLockFunc
+	t.Cleanup(func() { acquireLockFunc = origLock })
+	acquireLockFunc = func(path string) (func(), error) {
+		// Modify target in-place on the SAME inode (size/mtime change) before flock completes.
+		f, wErr := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if wErr != nil {
+			return nil, wErr
+		}
+		_, writeErr := f.WriteString("-concurrent-edit")
+		closeErr := f.Close()
+		if writeErr != nil {
+			return nil, writeErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		return origLock(path)
+	}
+
+	err := Execute(Transaction{
+		SrcPath: targetPath,
+		SrcFile: srcFile,
+		Intent:  IntentReplaceSource,
+		Opts:    Options{Policy: PolicyStrip},
+		Transform: func(staged *os.File) error {
+			_, writeErr := staged.WriteString("updated-payload")
+			return writeErr
+		},
+	})
+	require.ErrorIs(t, err, ErrSourceModified)
+
+	// Verify concurrent edit was NOT overwritten.
+	got, readErr := os.ReadFile(targetPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, "original-payload-concurrent-edit", string(got))
+}
+
 func TestExecute_LockedSnapshotHardeningBranches(t *testing.T) {
 	t.Run("NilSrcFileRejectsPreLockInodeSwap", func(t *testing.T) {
 		dir := t.TempDir()

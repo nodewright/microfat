@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -139,27 +138,7 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 }
 
 func stubEndOffset(idx *format.Index, totalSize int64) (int64, error) {
-	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
-		stubEnd, err := idx.V3.StubEndOffset()
-		if err != nil || stubEnd <= 0 || stubEnd > totalSize {
-			return 0, fmt.Errorf("%w: invalid stub offset in format v3 index", format.ErrInvalidV3Index)
-		}
-		return stubEnd, nil
-	}
-
-	stubEnd := totalSize
-	if idx.DictionarySize > 0 && idx.DictionaryOffset < stubEnd {
-		stubEnd = idx.DictionaryOffset
-	}
-	for _, v := range idx.Variants {
-		if v.Offset < stubEnd {
-			stubEnd = v.Offset
-		}
-	}
-	if stubEnd <= 0 || stubEnd > totalSize {
-		return 0, errors.New("invalid stub offset in binary index")
-	}
-	return stubEnd, nil
+	return idx.StubEndOffset(totalSize)
 }
 
 func hashBinaryAndStub(r io.ReaderAt, stubEnd, totalSize int64) (string, string, error) {
@@ -216,7 +195,7 @@ func extractStubBuildInfo(r io.ReaderAt, stubSHA256 string) StubBuildInfo {
 		return info
 	}
 
-	if bi, err := buildinfo.Read(r); err == nil && bi != nil {
+	if bi, err := format.ReadBuildInfoBounded(r); err == nil && bi != nil {
 		engine := format.DetectStubEngineFromReader(r)
 		settings := settingsFromBuildInfo(bi)
 		return StubBuildInfo{
@@ -258,7 +237,7 @@ func inspectVariantPayloadBuildInfo(entry format.VariantEntry, payload []byte) V
 		UncompressedSize: entry.UncompressedSize,
 	}
 
-	bi, err := buildinfo.Read(bytes.NewReader(payload))
+	bi, err := format.ReadBuildInfoBounded(bytes.NewReader(payload))
 	if err != nil {
 		v.BuildInfoError = err.Error()
 		return v

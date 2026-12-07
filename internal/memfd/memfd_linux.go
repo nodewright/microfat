@@ -70,6 +70,10 @@ func (a *SyscallAdapter) CloseFD(fd int) error {
 	return unix.Close(fd)
 }
 
+func (a *SyscallAdapter) shouldCloseOnError() bool {
+	return a == nil || a.Close != nil || a.MemfdCreate == nil
+}
+
 func (a *SyscallAdapter) closeFD(fd int) error {
 	return a.CloseFD(fd)
 }
@@ -95,8 +99,9 @@ func CreateExecutable(name string, adapter *SyscallAdapter) (CreateResult, error
 		return res, nil
 	}
 
-	// Clean up if a descriptor was unexpectedly returned alongside an error
-	if fd >= 0 {
+	// Clean up if a descriptor was unexpectedly returned alongside an error.
+	// Skip when MemfdCreate is mocked without a mock Close so zero-value mock FDs never close real process FDs.
+	if fd >= 0 && adapter.shouldCloseOnError() {
 		_ = adapter.closeFD(fd)
 	}
 
@@ -107,7 +112,7 @@ func CreateExecutable(name string, adapter *SyscallAdapter) (CreateResult, error
 
 		retryFD, retryErr := adapter.memfdCreate(name, LegacyFlags)
 		if retryErr != nil {
-			if retryFD >= 0 {
+			if retryFD >= 0 && adapter.shouldCloseOnError() {
 				_ = adapter.closeFD(retryFD)
 			}
 			return res, retryErr

@@ -175,11 +175,20 @@ func TestObserveVariantDiscovery(t *testing.T) {
 	entry, payload := observationFixture()
 	t.Run("environment missing", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "missing")
-		t.Setenv(format.EnvCacheDir, dir)
+		t.Setenv(format.EnvCacheDir, "  "+dir+"  ")
 		res := ObserveVariant(entry, "")
 		require.Equal(t, ObservationMissing, res.Status)
 		require.Equal(t, filepath.Join(dir, entry.SHA256), res.CachedPath)
 		require.NoDirExists(t, dir)
+	})
+	t.Run("environment whitespace falls back to automatic discovery", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv(format.EnvCacheDir, "   \t  ")
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "xdg"))
+		t.Setenv("TMPDIR", filepath.Join(root, "tmp"))
+		res := ObserveVariant(entry, "")
+		require.Equal(t, ObservationUnavailable, res.Status)
+		require.Empty(t, res.CachedPath)
 	})
 	t.Run("automatic unavailable", func(t *testing.T) {
 		root := t.TempDir()

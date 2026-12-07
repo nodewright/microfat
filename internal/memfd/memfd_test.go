@@ -389,3 +389,33 @@ func TestCloseFD_WithAdapterClose(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, closed)
 }
+
+func TestCreateExecutable_MockErrorWithoutCloseDoesNotCloseRealFD(t *testing.T) {
+	t.Parallel()
+
+	var fds [2]int
+	require.NoError(t, unix.Pipe(fds[:]))
+	t.Cleanup(func() {
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+	})
+
+	// Mock MemfdCreate returns a real live FD alongside EINVAL (and again on retry) with Close == nil.
+	// CreateExecutable must NOT invoke real unix.Close on the mock's FD.
+	adapter := &SyscallAdapter{
+		MemfdCreate: func(_ string, _ int) (int, error) {
+			return fds[0], unix.EINVAL
+		},
+	}
+	_, err := CreateExecutable("mock", adapter)
+	require.ErrorIs(t, err, unix.EINVAL)
+
+	// Confirm the live pipe read end is still open by writing and reading a byte.
+	_, wErr := unix.Write(fds[1], []byte{'x'})
+	require.NoError(t, wErr)
+	buf := make([]byte, 1)
+	n, rErr := unix.Read(fds[0], buf)
+	require.NoError(t, rErr)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, byte('x'), buf[0])
+}

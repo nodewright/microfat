@@ -141,7 +141,7 @@ func AutoTune(opts ...Option) Result {
 			DryRun:        cfg.dryRun,
 			SkippedReason: "auto-tuning disabled by " + format.EnvAutotune,
 		}
-		logResult(cfg, res)
+		logResult(cfg, res, "")
 		return res
 	}
 
@@ -165,7 +165,7 @@ func AutoTune(opts ...Option) Result {
 			DryRun:        cfg.dryRun,
 			SkippedReason: reason,
 		}
-		logResult(cfg, res)
+		logResult(cfg, res, "")
 		return res
 	}
 
@@ -212,7 +212,7 @@ func AutoTune(opts ...Option) Result {
 	// 4. Apply configured limits and GC settings
 	applyTuningPlan(plan, activeProfile, activeLiveHeap, cfg.dryRun, &res)
 
-	logResult(cfg, res)
+	logResult(cfg, res, plan.GOMEMLIMITStr)
 	return res
 }
 
@@ -342,7 +342,7 @@ func applyTuningPlan(plan cgroup.TuningPlan, activeProfile Profile, activeLiveHe
 	}
 }
 
-func logResult(cfg *config, res Result) {
+func logResult(cfg *config, res Result, plannedMemLimitStr string) {
 	var gogcStr string
 	if res.GOGCApplied || (res.DryRun && (res.GOGC != 0 || cfg.explicitGOGC != nil)) {
 		if res.GOGC == cgroup.DefaultBatchETLGOGC {
@@ -368,7 +368,7 @@ func logResult(cfg *config, res Result) {
 
 	if strings.EqualFold(logOpt, envValLogJSON) {
 		var memLimitStr, maxProcsStr string
-		if res.GOMEMLIMIT > 0 || res.MemLimitApplied {
+		if res.GOMEMLIMIT > 0 || res.MemLimitApplied || (res.DryRun && plannedMemLimitStr != "") {
 			memLimitStr = fmt.Sprintf("%dB", res.GOMEMLIMIT)
 		}
 		if res.GOMAXPROCS > 0 {

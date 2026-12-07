@@ -206,3 +206,94 @@ func TestRecoveryOfUnclaimedStoreAndUninstallLimits(t *testing.T) {
 	_, err = Uninstall(t.Context(), snapshot)
 	require.ErrorIs(t, err, ErrChanged)
 }
+
+func TestResolveTrustedLookupPath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	realDir := filepath.Join(root, "usr", "bin")
+	require.NoError(t, os.MkdirAll(realDir, 0o700))
+	realBin := filepath.Join(realDir, "tool")
+	require.NoError(t, os.WriteFile(realBin, []byte("bin"), 0o700))
+
+	// Valid usrmerge directory symlink + relative .. hop + leaf executable symlink.
+	usrLink := filepath.Join(root, "bin")
+	require.NoError(t, os.Symlink(filepath.Join("usr", "bin"), usrLink))
+	require.NoError(t, ValidateExecutableLookupDir(usrLink))
+	require.NoError(t, ValidateExecutableLookupDir(realDir))
+
+	relHopDir := filepath.Join(root, "alt")
+	require.NoError(t, os.Mkdir(relHopDir, 0o700))
+	leafLink := filepath.Join(relHopDir, "tool-link")
+	require.NoError(t, os.Symlink(filepath.Join("..", "bin", "tool"), leafLink))
+	got, err := ResolveTrustedExecutablePath(leafLink)
+	require.NoError(t, err)
+	assert.Equal(t, realBin, got)
+
+	// Symlink chain traversing an unsafe 0o775 intermediate directory must fail closed,
+	// even when the entry directory and final resolved directory are both safe.
+	unsafeMid := filepath.Join(root, "unsafe-mid")
+	require.NoError(t, os.Mkdir(unsafeMid, 0o700))
+	require.NoError(t, os.Chmod(unsafeMid, 0o775))
+	hopInUnsafe := filepath.Join(unsafeMid, "hop")
+	require.NoError(t, os.Symlink(realDir, hopInUnsafe))
+	entryLink := filepath.Join(root, "safe-entry")
+	require.NoError(t, os.Symlink(hopInUnsafe, entryLink))
+
+	_, err = ResolveTrustedExecutablePath(filepath.Join(entryLink, "tool"))
+	require.ErrorContains(t, err, "unsafe directory")
+	require.ErrorContains(t, ValidateExecutableLookupDir(entryLink), "unsafe directory")
+
+	// Symlink to directory with unsafe 0o775 child must fail closed.
+	unsafeChild := filepath.Join(realDir, "sub")
+	require.NoError(t, os.Mkdir(unsafeChild, 0o700))
+	require.NoError(t, os.Chmod(unsafeChild, 0o775))
+	require.NoError(t, os.WriteFile(filepath.Join(unsafeChild, "tool"), []byte("bin"), 0o700))
+	_, err = ResolveTrustedExecutablePath(filepath.Join(usrLink, "sub", "tool"))
+	require.ErrorContains(t, err, "unsafe directory")
+
+	// Symlink loop exceeds maxLookupSymlinkHops.
+	loopA := filepath.Join(root, "loop-a")
+	loopB := filepath.Join(root, "loop-b")
+	require.NoError(t, os.Symlink(loopB, loopA))
+	require.NoError(t, os.Symlink(loopA, loopB))
+	_, err = ResolveTrustedExecutablePath(loopA)
+	require.ErrorContains(t, err, "too many symlink hops")
+
+	// Relative / uncleaned paths rejected.
+	_, err = ResolveTrustedExecutablePath("relative/tool")
+	require.ErrorContains(t, err, "clean absolute")
+	require.ErrorContains(t, ValidateExecutableLookupDir(root+"/usr/../usr"), "clean absolute")
+
+	// Non-executable leaf, writable leaf, directory leaf, root, and trailing-slash symlink to file fail closed.
+	nonExec := filepath.Join(realDir, "nonexec")
+	require.NoError(t, os.WriteFile(nonExec, []byte("txt"), 0o600))
+	_, err = ResolveTrustedExecutablePath(nonExec)
+	require.ErrorContains(t, err, "not executable")
+
+	worldExec := filepath.Join(realDir, "worldexec")
+	require.NoError(t, os.WriteFile(worldExec, []byte("bin"), 0o700))
+	require.NoError(t, os.Chmod(worldExec, 0o777))
+	_, err = ResolveTrustedExecutablePath(worldExec)
+	require.ErrorContains(t, err, "unsafe executable")
+
+	_, err = ResolveTrustedExecutablePath(realDir)
+	require.ErrorContains(t, err, "unsafe executable")
+	_, err = ResolveTrustedExecutablePath("/")
+	require.ErrorContains(t, err, "resolves to directory")
+
+	dirSymlink := filepath.Join(root, "link-to-dot")
+	require.NoError(t, os.Symlink(".", dirSymlink))
+	_, err = ResolveTrustedExecutablePath(dirSymlink)
+	require.ErrorContains(t, err, "resolves to directory")
+
+	trailingSlashFileLink := filepath.Join(root, "link-file-slash")
+	require.NoError(t, os.Symlink(realBin+string(filepath.Separator), trailingSlashFileLink))
+	_, err = ResolveTrustedExecutablePath(trailingSlashFileLink)
+	require.ErrorContains(t, err, "unsafe directory")
+
+	// ValidateExecutableLookupDir rejects symlink pointing to a regular file.
+	fileLink := filepath.Join(root, "link-to-file")
+	require.NoError(t, os.Symlink(realBin, fileLink))
+	require.ErrorContains(t, ValidateExecutableLookupDir(fileLink), "unsafe directory")
+}

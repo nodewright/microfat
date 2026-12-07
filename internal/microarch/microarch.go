@@ -572,9 +572,12 @@ func IsSupported(level string) bool {
 
 func splitArchPrefixAndLevel(level string) (prefixArch string, norm string) {
 	l := strings.ToLower(strings.TrimSpace(level))
-	l = strings.TrimPrefix(l, "linux_")
-	l = strings.TrimPrefix(l, "darwin_")
-	l = strings.TrimPrefix(l, "windows_")
+	for _, p := range []string{"linux_", "darwin_", "windows_"} {
+		if rest, ok := strings.CutPrefix(l, p); ok {
+			l = rest
+			break
+		}
+	}
 
 	for _, p := range []string{"amd64_", "amd64-", "x86_64_", "x86_64-", "x86-64_", "x86-64-"} {
 		if rest, ok := strings.CutPrefix(l, p); ok {

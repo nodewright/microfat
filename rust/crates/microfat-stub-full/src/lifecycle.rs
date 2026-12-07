@@ -195,6 +195,17 @@ fn stat_path(path: &[u8]) -> Result<libc::stat, i32> {
     Ok(st)
 }
 
+fn lstat_path(path: &[u8]) -> Result<libc::stat, i32> {
+    let cstr = bytes_to_cstr(path).map_err(|_| libc::EINVAL)?;
+    // SAFETY: `libc::stat` is POD.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    // SAFETY: `cstr` is NUL-terminated and `st` is valid writable stack storage.
+    if unsafe { libc::lstat(cstr.as_ptr().cast(), &mut st) } != 0 {
+        return Err(last_errno());
+    }
+    Ok(st)
+}
+
 pub fn validate_deployment_path(path: &[u8], image_fd: libc::c_int) -> Result<(), String> {
     const ERR_MSG: &str = "deployment pathname no longer identifies the running image; restart from the current deployment before transforming it";
     if image_fd < 0 || path.is_empty() {
@@ -228,6 +239,8 @@ struct SourceSnapshot {
     size: i64,
     mtime_sec: i64,
     mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
     xattrs: XattrList,
 }
 
@@ -328,6 +341,8 @@ fn take_source_snapshot(src_fd: libc::c_int, _src_path: &[u8]) -> Result<SourceS
         size: st.st_size as i64,
         mtime_sec: st.st_mtime as i64,
         mtime_nsec: st.st_mtime_nsec as i64,
+        ctime_sec: st.st_ctime as i64,
+        ctime_nsec: st.st_ctime_nsec as i64,
         xattrs,
     })
 }
@@ -399,8 +414,13 @@ impl Drop for FlockGuard {
 
 fn acquire_advisory_lock(dest_path: &[u8]) -> Result<FlockGuard, String> {
     let cstr = bytes_to_cstr(dest_path).map_err(|_| String::from("invalid lock target path"))?;
-    // SAFETY: `cstr` is NUL-terminated.
-    let raw = unsafe { libc::open(cstr.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    // SAFETY: `cstr` is NUL-terminated; O_NOFOLLOW rejects symlink traversal and O_NONBLOCK avoids FIFO stalls.
+    let raw = unsafe {
+        libc::open(
+            cstr.as_ptr().cast(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
     if raw < 0 {
         let e = last_errno();
         return Err(path_errno_msg(
@@ -411,7 +431,22 @@ fn acquire_advisory_lock(dest_path: &[u8]) -> Result<FlockGuard, String> {
         ));
     }
     let fd = OwnedFd::from_raw(raw);
-    // SAFETY: `fd` is open.
+    let Some(fd_stat) = fstat_fd(fd.as_raw_fd()) else {
+        return Err(path_errno_msg(
+            "stating ",
+            dest_path,
+            " for advisory lock failed",
+            last_errno(),
+        ));
+    };
+    #[allow(clippy::unnecessary_cast)]
+    if (fd_stat.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+        return Err(join_strs(&[
+            "refusing to lock non-regular file: ",
+            &lossy(dest_path),
+        ]));
+    }
+    // SAFETY: `fd` is an open regular file descriptor.
     if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = last_errno();
         if e == libc::EWOULDBLOCK || e == libc::EAGAIN {
@@ -423,7 +458,22 @@ fn acquire_advisory_lock(dest_path: &[u8]) -> Result<FlockGuard, String> {
         }
         return Err(path_errno_msg("locking ", dest_path, " failed", e));
     }
-    Ok(FlockGuard { fd })
+    let guard = FlockGuard { fd };
+    let path_stat = lstat_path(dest_path)
+        .map_err(|e| path_errno_msg("verifying locked target ", dest_path, " failed", e))?;
+    #[allow(clippy::unnecessary_cast)]
+    let still_regular = (path_stat.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32;
+    #[allow(clippy::unnecessary_cast)]
+    let same_inode = (path_stat.st_dev as u64) == (fd_stat.st_dev as u64)
+        && (path_stat.st_ino as u64) == (fd_stat.st_ino as u64);
+    if !still_regular || !same_inode {
+        return Err(join_strs(&[
+            "source modified: target ",
+            &lossy(dest_path),
+            " changed while acquiring advisory lock",
+        ]));
+    }
+    Ok(guard)
 }
 
 fn mkdir_all_0755(dir: &[u8]) -> Result<(), String> {
@@ -791,7 +841,7 @@ where
     }
 
     let clean_src = clean_posix_path(src_path);
-    let snap = take_source_snapshot(src_fd, &clean_src)?;
+    let mut snap = take_source_snapshot(src_fd, &clean_src)?;
     validate_snapshot(&snap, &clean_src, opts.policy)?;
 
     let src_stat = stat_path(&clean_src)
@@ -826,7 +876,36 @@ where
     }
 
     let _lock = if in_place {
-        Some(acquire_advisory_lock(&resolved_dest)?)
+        let guard = acquire_advisory_lock(&resolved_dest)?;
+        let locked_st = fstat_fd(guard.fd.as_raw_fd())
+            .ok_or_else(|| errno_msg("stating locked target failed", last_errno()))?;
+        #[allow(clippy::unnecessary_cast)]
+        if (locked_st.st_dev as u64) != snap.dev
+            || (locked_st.st_ino as u64) != snap.ino
+            || (locked_st.st_size as i64) != snap.size
+            || (locked_st.st_mtime as i64) != snap.mtime_sec
+            || (locked_st.st_mtime_nsec as i64) != snap.mtime_nsec
+        {
+            return Err(join_strs(&[
+                "source modified on disk before lock acquisition: ",
+                &lossy(&resolved_dest),
+            ]));
+        }
+        // Re-snapshot and re-validate under the exclusive advisory lock (parity with Go
+        // captureAndVerifyLockedSnapshot) so metadata changes between initial stat and flock
+        // (e.g. chmod u+s, setcap, security xattrs, hardlinks) are caught before transform.
+        snap = take_source_snapshot(guard.fd.as_raw_fd(), &resolved_dest)?;
+        validate_snapshot(&snap, &resolved_dest, opts.policy)?;
+        if snap.nlink > 1 && !opts.break_hardlinks {
+            return Err(join_strs(&[
+                "multi-link file detected (hard link): ",
+                &lossy(&resolved_dest),
+                " has ",
+                &dec_u64(snap.nlink),
+                " links; pass --microfat:break-hardlinks to break link",
+            ]));
+        }
+        Some(guard)
     } else {
         None
     };
@@ -872,14 +951,22 @@ where
     drop(staged_fd);
 
     if in_place {
-        let cur = stat_path(&resolved_dest)
+        let cur = lstat_path(&resolved_dest)
             .map_err(|e| errno_msg("source modified before replacement", e))?;
         #[allow(clippy::unnecessary_cast)]
-        if (cur.st_dev as u64) != snap.dev
+        let cur_is_reg = (cur.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFREG as u32;
+        #[allow(clippy::unnecessary_cast)]
+        if !cur_is_reg
+            || (cur.st_dev as u64) != snap.dev
             || (cur.st_ino as u64) != snap.ino
             || (cur.st_size as i64) != snap.size
             || (cur.st_mtime as i64) != snap.mtime_sec
             || (cur.st_mtime_nsec as i64) != snap.mtime_nsec
+            || (cur.st_mode as u32) != snap.mode
+            || cur.st_uid != snap.uid
+            || cur.st_gid != snap.gid
+            || (cur.st_ctime as i64) != snap.ctime_sec
+            || (cur.st_ctime_nsec as i64) != snap.ctime_nsec
         {
             return Err(join_strs(&[
                 "source modified on disk during transformation: ",
@@ -981,5 +1068,95 @@ mod tests {
             Some(b"--microfat:specialize-to"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn advisory_lock_rejects_symlinks_and_non_regular_files_and_lstat_blocks_symlink_swap() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::os::unix::io::AsRawFd;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-lifecycle-lock-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.bin");
+        std::fs::write(&target, b"original-payload").unwrap();
+        let link = dir.join("link.bin");
+        symlink(&target, &link).unwrap();
+
+        // 1. acquire_advisory_lock must reject symlink (O_NOFOLLOW -> ELOOP).
+        let link_err = acquire_advisory_lock(link.as_os_str().as_bytes())
+            .err()
+            .expect("symlink lock target must be rejected");
+        assert!(link_err.contains("advisory lock failed"));
+
+        // 2. acquire_advisory_lock must reject non-regular files (directories & FIFOs without blocking).
+        let dir_err = acquire_advisory_lock(dir.as_os_str().as_bytes())
+            .err()
+            .expect("directory lock target must be rejected");
+        assert!(dir_err.contains("non-regular file"));
+
+        let fifo = dir.join("pipe.fifo");
+        let fifo_cstr = bytes_to_cstr(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_cstr.as_ptr().cast(), 0o600) }, 0);
+        let fifo_err = acquire_advisory_lock(fifo.as_os_str().as_bytes())
+            .err()
+            .expect("FIFO lock target must fail non-blocking");
+        assert!(fifo_err.contains("non-regular file"));
+
+        // 3. In-place execute_transaction must reject a symlink swapped in at resolved_dest before rename.
+        let src_file = std::fs::File::open(&target).unwrap();
+        let target_bytes = target.as_os_str().as_bytes().to_vec();
+        let swap_err = execute_transaction(
+            &target_bytes,
+            src_file.as_raw_fd(),
+            &target_bytes,
+            PublicationIntent::ReplaceSource,
+            LifecycleOptions::default(),
+            |out_fd| {
+                microfat_stub_runtime::io::write_all_fd(out_fd, b"new-payload")
+                    .map_err(|e| errno_msg("write", e))?;
+                // Move original aside and replace target path with symlink pointing back to original inode.
+                let moved = dir.join("moved.bin");
+                std::fs::rename(&target, &moved).unwrap();
+                symlink(&moved, &target).unwrap();
+                Ok(())
+            },
+        )
+        .expect_err("symlink swap pointing back to original inode must be rejected by lstat");
+        assert!(swap_err.contains("source modified on disk"));
+
+        // 4. Concurrent metadata-only change (chmod changing mode/ctime while keeping dev/ino/size/mtime)
+        // during transform must fail closed before rename.
+        let meta_target = dir.join("meta_target.bin");
+        std::fs::write(&meta_target, b"original-meta-payload").unwrap();
+        let meta_file = std::fs::File::open(&meta_target).unwrap();
+        let meta_bytes = meta_target.as_os_str().as_bytes().to_vec();
+        let meta_err = execute_transaction(
+            &meta_bytes,
+            meta_file.as_raw_fd(),
+            &meta_bytes,
+            PublicationIntent::ReplaceSource,
+            LifecycleOptions::default(),
+            |out_fd| {
+                microfat_stub_runtime::io::write_all_fd(out_fd, b"new-payload")
+                    .map_err(|e| errno_msg("write", e))?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&meta_target, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .expect_err("concurrent mode/ctime modification during transform must fail closed");
+        assert!(meta_err.contains("source modified on disk"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

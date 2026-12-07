@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2187,4 +2188,136 @@ func TestManifestBuildOptions_CustomWarnFunc(t *testing.T) {
 	require.NotNil(t, opts.WarnFunc)
 	opts.WarnFunc("test")
 	assert.True(t, called)
+}
+
+func TestPostMergeCLIFlagAndStubEngineHardening(t *testing.T) {
+	t.Parallel()
+
+	// 1. Explicit empty -o "" on manifest pack and pgo-pack, and empty --manifest "" on pgo-pack, must fail.
+	packEmptyOut := newPackCmd()
+	packEmptyOut.SetOut(io.Discard)
+	packEmptyOut.SetErr(io.Discard)
+	packEmptyOut.SetArgs([]string{flagManifest, "microfat.yaml", "-o", ""})
+	require.ErrorContains(t, packEmptyOut.Execute(), "flag --output cannot be empty")
+
+	pgoEmptyOut := newPgoPackCmd()
+	pgoEmptyOut.SetOut(io.Discard)
+	pgoEmptyOut.SetErr(io.Discard)
+	pgoEmptyOut.SetArgs([]string{flagManifest, "microfat.yaml", "-o", ""})
+	require.ErrorContains(t, pgoEmptyOut.Execute(), "flag --output cannot be empty")
+
+	pgoEmptyManifest := newPgoPackCmd()
+	pgoEmptyManifest.SetOut(io.Discard)
+	pgoEmptyManifest.SetErr(io.Discard)
+	pgoEmptyManifest.SetArgs([]string{flagManifest, ""})
+	require.ErrorContains(t, pgoEmptyManifest.Execute(), "flag --manifest cannot be empty")
+
+	// 2. Direct pack rejects invalid per-variant compression upfront before stub resolution.
+	dummyVar := filepath.Join(t.TempDir(), "v1")
+	require.NoError(t, os.WriteFile(dummyVar, []byte("not-an-elf"), 0o700))
+	directBadVarComp := newPackCmd()
+	directBadVarComp.SetOut(io.Discard)
+	directBadVarComp.SetErr(io.Discard)
+	directBadVarComp.SetArgs([]string{
+		"-v", "v1=" + dummyVar,
+		precedenceCompression, "zstd:standard",
+		flagVariantCompression, "v1=lz4:standard",
+		"-o", filepath.Join(t.TempDir(), "out.fat"),
+	})
+	require.ErrorContains(t, directBadVarComp.Execute(), "invalid compression level")
+
+	// Cross-codec variant override (--compression zstd --compression-level standard --variant-compression v1=lz4)
+	// must clear the zstd-only root level instead of failing compression resolution.
+	dummyStub := filepath.Join(t.TempDir(), "stub")
+	require.NoError(t, os.WriteFile(dummyStub, []byte("stub"), 0o700))
+	directCrossCodec := newPackCmd()
+	directCrossCodec.SetOut(io.Discard)
+	directCrossCodec.SetErr(io.Discard)
+	directCrossCodec.SetArgs([]string{
+		flagStub, dummyStub,
+		flagSkipELF,
+		"-v", "v1=" + dummyVar,
+		precedenceCompression, "zstd",
+		"--compression-level=standard",
+		flagVariantCompression, precedenceLZ4,
+		"-o", filepath.Join(t.TempDir(), "cross.fat"),
+	})
+	require.NoError(t, directCrossCodec.Execute())
+
+	// 3. detectBoundedStubEngine ignores a decoy PT_NOTE placed at stubEnd inside a variant payload.
+	stub := make([]byte, 64)
+	copy(stub[0:4], "\x7fELF")
+	stub[4] = 2 // ELFCLASS64
+	stub[5] = 1 // ELFDATA2LSB
+	stub[6] = 1 // EV_CURRENT
+	stub[16] = 2
+	stub[18] = 62
+	// e_phoff = 64 (points past stubEnd), e_phentsize = 56, e_phnum = 1
+	stub[32] = 64
+	stub[54] = 56
+	stub[56] = 1
+
+	noteDesc := []byte("stub_impl=rust\nprofile=minimal\n")
+	var noteRec bytes.Buffer
+	noteRec.Write([]byte{9, 0, 0, 0}) // namesz = len("MICROFAT\0")
+	noteRec.Write([]byte{byte(len(noteDesc)), 0, 0, 0})
+	noteRec.Write([]byte{1, 0, 0, 0}) // MicrofatStubNoteType
+	noteRec.WriteString("MICROFAT\x00\x00\x00\x00")
+	noteRec.Write(noteDesc)
+	for noteRec.Len()%4 != 0 {
+		noteRec.WriteByte(0)
+	}
+	phdr := make([]byte, 56)
+	phdr[0] = 4   // PT_NOTE
+	phdr[8] = 120 // offset = 64 + 56
+	phdr[32] = byte(noteRec.Len())
+	decoyPayload := make([]byte, 0, len(phdr)+noteRec.Len())
+	decoyPayload = append(decoyPayload, phdr...)
+	decoyPayload = append(decoyPayload, noteRec.Bytes()...)
+
+	var fat bytes.Buffer
+	fat.Write(stub)
+	fat.Write(decoyPayload)
+	decoySum := sha256.Sum256(decoyPayload)
+	idx := &format.Index{
+		Version:    format.FormatVersion2,
+		AppName:    "decoy-cli",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{{
+			Level:            "v1",
+			Offset:           int64(len(stub)),
+			CompressedSize:   int64(len(decoyPayload)),
+			UncompressedSize: int64(len(decoyPayload)),
+			Compression:      "none",
+			SHA256:           hex.EncodeToString(decoySum[:]),
+		}},
+	}
+	_, err := format.WriteIndexAndTrailer(&fat, idx, int64(fat.Len()))
+	require.NoError(t, err)
+
+	fatPath := filepath.Join(t.TempDir(), "decoy.fat")
+	require.NoError(t, os.WriteFile(fatPath, fat.Bytes(), 0o700))
+
+	// Unbounded DetectStubEngineFromReader would be spoofed; inspect & verify --json must stay "unknown".
+	assert.Equal(t, format.StubEngineRustMinimal, format.DetectStubEngineFromReader(bytes.NewReader(fat.Bytes())))
+	assert.Equal(t, format.StubEngineUnknown, detectBoundedStubEngine(bytes.NewReader(fat.Bytes()), idx, int64(fat.Len())))
+	assert.Equal(t, format.StubEngineUnknown, detectBoundedStubEngine(bytes.NewReader(fat.Bytes()), nil, int64(fat.Len())))
+	assert.Equal(t, format.StubEngineUnknown, detectBoundedStubEngine(nil, idx, int64(fat.Len())))
+
+	var inspectOut bytes.Buffer
+	inspectCmd := newInspectCmd()
+	inspectCmd.SetOut(&inspectOut)
+	inspectCmd.SetErr(io.Discard)
+	inspectCmd.SetArgs([]string{flagJSON, fatPath})
+	require.NoError(t, inspectCmd.Execute())
+	assert.Contains(t, inspectOut.String(), `"stub_engine": "unknown"`)
+
+	var verifyOut bytes.Buffer
+	verifyCmd := newVerifyCmd()
+	verifyCmd.SetOut(&verifyOut)
+	verifyCmd.SetErr(io.Discard)
+	verifyCmd.SetArgs([]string{flagJSON, fatPath})
+	require.NoError(t, verifyCmd.Execute())
+	assert.Contains(t, verifyOut.String(), `"stub_engine": "unknown"`)
 }

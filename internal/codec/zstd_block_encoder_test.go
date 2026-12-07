@@ -91,10 +91,16 @@ func TestZstdBlockEncoderRoundTripAndDict(t *testing.T) {
 func TestZstdAndLZ4BlockDecoderReuse(t *testing.T) {
 	t.Parallel()
 
-	// ZstdBlockDecoder construction error paths & nil close safety.
+	// ZstdBlockDecoder construction error paths, nil/closed Decode guards & nil close safety.
 	var nilZstd *ZstdBlockDecoder
 	nilZstd.Close()
 	(&ZstdBlockDecoder{}).Close()
+	require.ErrorIs(t, nilZstd.Decode(&bytes.Buffer{}, bytes.NewReader(nil), 0), ErrDecompressionFailed)
+	require.ErrorIs(t, (&ZstdBlockDecoder{}).Decode(&bytes.Buffer{}, bytes.NewReader(nil), 0), ErrDecompressionFailed)
+
+	var nilLZ4 *LZ4BlockDecoder
+	require.ErrorIs(t, nilLZ4.Decode(&bytes.Buffer{}, bytes.NewReader(nil), 0), ErrDecompressionFailed)
+	require.ErrorIs(t, (&LZ4BlockDecoder{}).Decode(&bytes.Buffer{}, bytes.NewReader(nil), 0), ErrDecompressionFailed)
 
 	_, err := NewZstdBlockDecoder(nil, DefaultDecoderMaxWindow+1)
 	require.ErrorIs(t, err, ErrWindowSizeExceeded)
@@ -152,6 +158,23 @@ func TestZstdAndLZ4BlockDecoderReuse(t *testing.T) {
 	defer tightDec.Close()
 	errOut.Reset()
 	require.ErrorIs(t, tightDec.Decode(&errOut, bytes.NewReader(largeComp.Bytes()), int64(len(largeRaw))), ErrWindowSizeExceeded)
+
+	// DecodeWithWindow updates the per-block window cap in-place while preserving pre-parsed dictionaries.
+	require.ErrorIs(t, nilZstd.DecodeWithWindow(&errOut, bytes.NewReader(nil), 0, 1024), ErrDecompressionFailed)
+	require.ErrorIs(t, dec.DecodeWithWindow(&errOut, bytes.NewReader(comp0), int64(len(samples[0])), DefaultDecoderMaxWindow+1),
+		ErrWindowSizeExceeded)
+	var winOut bytes.Buffer
+	require.NoError(t, dec.DecodeWithWindow(&winOut, bytes.NewReader(comp0), int64(len(samples[0])), 4096))
+	assert.Equal(t, samples[0], winOut.Bytes())
+	winOut.Reset()
+	require.NoError(t, dec.DecodeWithWindow(&winOut, bytes.NewReader(comp0), int64(len(samples[0])), 0))
+	assert.Equal(t, samples[0], winOut.Bytes())
+	winOut.Reset()
+	require.ErrorIs(t, dec.DecodeWithWindow(&winOut, bytes.NewReader(largeComp.Bytes()), int64(len(largeRaw)), 1024),
+		ErrWindowSizeExceeded)
+	winOut.Reset()
+	require.NoError(t, dec.DecodeWithWindow(&winOut, bytes.NewReader(comp0), int64(len(samples[0])), 64*1024))
+	assert.Equal(t, samples[0], winOut.Bytes())
 
 	// LZ4BlockDecoder reuse across valid blocks and error recovery.
 	lz4Codec := NewLZ4Codec()

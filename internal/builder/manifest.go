@@ -210,17 +210,16 @@ func validateCompressionConfig(c, inherited *CompressionConfig, contextStr strin
 		return fmt.Errorf("%w: invalid compression.dict_size %d in %s (must be between 1 and %d)",
 			ErrInvalidManifest, c.DictSize, contextStr, codec.MaxDictSize)
 	}
-	effProfile := c.Profile
-	effAlgo := c.Algorithm
-	effLevel := c.Level
+	var baseProfile, baseAlgo, baseLevel string
 	if inherited != nil {
-		if effProfile == "" {
-			effProfile = inherited.Profile
-		}
-		if effAlgo == "" {
-			effAlgo = inherited.Algorithm
-		}
+		baseProfile = inherited.Profile
+		baseAlgo = inherited.Algorithm
+		baseLevel = inherited.Level
 	}
+	effProfile, effAlgo, effLevel := codec.MergeCompressionOverrides(
+		baseProfile, baseAlgo, baseLevel,
+		c.Profile, c.Algorithm, c.Level,
+	)
 	if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
 		return fmt.Errorf("%w: invalid compression configuration in %s: %w", ErrInvalidManifest, contextStr, err)
 	}

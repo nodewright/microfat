@@ -24,6 +24,10 @@ func TestTraceFaultBoundaries(t *testing.T) {
 			calls := traceCalls{
 				wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
 					waits++
+					if kills > 0 {
+						*status = unix.WaitStatus(unix.SIGKILL)
+						return pid, nil
+					}
 					*status = stopped
 					if name == "initial wait" && waits == 1 || name == "wait failure" && waits == 2 {
 						return 0, errors.New("injected wait error")
@@ -137,8 +141,10 @@ func TestTraceExecUntilStopsEarlyOnExpectedExecChain(t *testing.T) {
 func TestTerminateTracedChildHandlesEINTRAndPtraceStop(t *testing.T) {
 	t.Parallel()
 
+	const testStatusObserved = "observed"
 	stopped := unix.WaitStatus(int(unix.SIGTRAP)<<8 | 0x7f)
-	waits, resumes, kills := 0, 0, 0
+	waits, resumes := 0, 0
+	var killedPIDs []int
 	calls := traceCalls{
 		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
 			waits++
@@ -158,21 +164,46 @@ func TestTerminateTracedChildHandlesEINTRAndPtraceStop(t *testing.T) {
 			assert.Equal(t, int(unix.SIGKILL), sig)
 			return nil
 		},
-		kill: func(_ int, sig unix.Signal) error {
-			kills++
+		kill: func(target int, sig unix.Signal) error {
+			killedPIDs = append(killedPIDs, target)
 			assert.Equal(t, unix.SIGKILL, sig)
 			return nil
 		},
 	}
-	res := ExecDiagnostic{Status: "observed"}
+	res := ExecDiagnostic{Status: testStatusObserved}
 	terminateTracedChild(4242, &res, calls)
-	assert.Equal(t, 1, kills)
+	assert.Equal(t, []int{-4242, 4242}, killedPIDs, "SIGKILL must target both process group and direct pid for setsid/setpgid children")
 	assert.Equal(t, 1, resumes)
 	assert.Equal(t, 3, waits)
 	assert.Empty(t, res.Reason)
 
+	// Nil resume callback on stopped child fails cleanly without nil-pointer panic.
+	nilResumeRes := ExecDiagnostic{Status: testStatusObserved}
+	terminateTracedChild(4242, &nilResumeRes, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			*status = stopped
+			return pid, nil
+		},
+	})
+	assert.Contains(t, nilResumeRes.Reason, "no ptrace resume callback")
+
+	// observeTraceUntil retries unix.EINTR on initial wait4 cleanly.
+	eintrInitWaits := 0
+	eintrInitRes := observeTraceUntil(context.Background(), 4242, time.Now(), ExecDiagnostic{Status: controlUnavailable}, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			eintrInitWaits++
+			if eintrInitWaits == 1 {
+				return 0, unix.EINTR
+			}
+			*status = 0 // exited cleanly before attach
+			return pid, nil
+		},
+	}, 0)
+	assert.Equal(t, 2, eintrInitWaits)
+	assert.Contains(t, eintrInitRes.Reason, "did not stop")
+
 	// Non-ECHILD wait error is recorded cleanly without hanging.
-	errRes := ExecDiagnostic{Status: "observed"}
+	errRes := ExecDiagnostic{Status: testStatusObserved}
 	terminateTracedChild(4242, &errRes, traceCalls{
 		wait: func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return 0, unix.EINVAL },
 		kill: func(int, unix.Signal) error { return nil },
@@ -180,7 +211,7 @@ func TestTerminateTracedChildHandlesEINTRAndPtraceStop(t *testing.T) {
 	assert.Contains(t, errRes.Reason, unix.EINVAL.Error())
 
 	// Non-ESRCH resume error while unwinding a ptrace stop is recorded cleanly without looping.
-	resumeErrRes := ExecDiagnostic{Status: "observed"}
+	resumeErrRes := ExecDiagnostic{Status: testStatusObserved}
 	terminateTracedChild(4242, &resumeErrRes, traceCalls{
 		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
 			*status = stopped
@@ -190,4 +221,79 @@ func TestTerminateTracedChildHandlesEINTRAndPtraceStop(t *testing.T) {
 		kill:   func(int, unix.Signal) error { return nil },
 	})
 	assert.Contains(t, resumeErrRes.Reason, unix.EPERM.Error())
+
+	// Error-path cleanup reuses reapTracedChild (handling EINTR + ptrace stop) without clobbering original Reason.
+	cleanupWaits, cleanupResumes := 0, 0
+	optErrRes := observeTraceUntil(context.Background(), 4242, time.Now(), ExecDiagnostic{Status: controlUnavailable}, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			cleanupWaits++
+			switch cleanupWaits {
+			case 1:
+				*status = stopped
+				return pid, nil
+			case 2:
+				return 0, unix.EINTR
+			case 3:
+				*status = stopped
+				return pid, nil
+			default:
+				*status = unix.WaitStatus(unix.SIGKILL)
+				return pid, nil
+			}
+		},
+		options: func(int, int) error { return unix.EPERM },
+		resume: func(_ int, sig int) error {
+			cleanupResumes++
+			assert.Equal(t, int(unix.SIGKILL), sig)
+			return nil
+		},
+		kill: func(int, unix.Signal) error { return nil },
+	}, 0)
+	assert.Equal(t, unix.EPERM.Error(), optErrRes.Reason)
+	assert.Equal(t, 4, cleanupWaits)
+	assert.Equal(t, 1, cleanupResumes)
+
+	// Pathological child that stays stopped forever after SIGKILL hits the bounded stop retry cap.
+	stuckRes := ExecDiagnostic{Status: testStatusObserved}
+	terminateTracedChild(4242, &stuckRes, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			*status = stopped
+			return pid, nil
+		},
+		resume: func(int, int) error { return nil },
+		kill:   func(int, unix.Signal) error { return nil },
+	})
+	assert.Contains(t, stuckRes.Reason, "remained stopped")
+
+	// When PTRACE_CONT returns ESRCH because the child already died from SIGKILL, reapTracedChild
+	// must continue looping so the follow-up wait4 reaps the zombie instead of leaking it.
+	esrchWaits, esrchResumes := 0, 0
+	esrchRes := ExecDiagnostic{Status: testStatusObserved}
+	terminateTracedChild(4242, &esrchRes, traceCalls{
+		wait: func(pid int, status *unix.WaitStatus, _ int, _ *unix.Rusage) (int, error) {
+			esrchWaits++
+			if esrchWaits == 1 {
+				*status = stopped
+				return pid, nil
+			}
+			*status = unix.WaitStatus(unix.SIGKILL)
+			return pid, nil
+		},
+		resume: func(int, int) error {
+			esrchResumes++
+			return unix.ESRCH
+		},
+		kill: func(int, unix.Signal) error { return nil },
+	})
+	assert.Equal(t, 2, esrchWaits)
+	assert.Equal(t, 1, esrchResumes)
+	assert.Empty(t, esrchRes.Reason)
+
+	// ECHILD during reap indicates already reaped and succeeds cleanly.
+	echildRes := ExecDiagnostic{Status: testStatusObserved}
+	terminateTracedChild(4242, &echildRes, traceCalls{
+		wait: func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) { return 0, unix.ECHILD },
+		kill: func(int, unix.Signal) error { return nil },
+	})
+	assert.Empty(t, echildRes.Reason)
 }

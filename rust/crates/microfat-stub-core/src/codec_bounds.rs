@@ -96,12 +96,12 @@ pub fn compute_extraction_zstd_max_window(
             return Err("insufficient retained cgroup memory budget for zstd extraction");
         }
         let usable = (dec_budget - DEFAULT_ZSTD_OVERHEAD_BYTES) / 2;
-        if usable <= 0 {
+        if usable < MIN_ZSTD_WINDOW as i64 {
             return Err("insufficient cgroup budget for zstd window");
         }
         let max_win = core::cmp::min(usable as u64, MAX_ZSTD_WINDOW);
         let bounded = uncompressed_size.max(MIN_ZSTD_WINDOW as i64) as u64;
-        return Ok(core::cmp::min(max_win, bounded).max(MIN_ZSTD_WINDOW));
+        return Ok(core::cmp::min(max_win, bounded));
     }
 
     Ok(MAX_ZSTD_WINDOW)
@@ -152,6 +152,25 @@ mod tests {
             0
         )
         .is_err());
+        //usable in [1, MIN_ZSTD_WINDOW - 1] must fail rather than clamping up past dec_budget.
+        assert!(compute_extraction_zstd_max_window(
+            None,
+            Some(DEFAULT_ZSTD_OVERHEAD_BYTES + 2 * (MIN_ZSTD_WINDOW as i64) - 1),
+            65536,
+            0,
+            0
+        )
+        .is_err());
+        assert_eq!(
+            compute_extraction_zstd_max_window(
+                None,
+                Some(DEFAULT_ZSTD_OVERHEAD_BYTES + 2 * (MIN_ZSTD_WINDOW as i64)),
+                65536,
+                0,
+                0
+            ),
+            Ok(MIN_ZSTD_WINDOW)
+        );
         assert_eq!(
             compute_extraction_zstd_max_window(None, Some(32 * 1024 * 1024), 4 * 1024 * 1024, 0, 0),
             Ok(4 * 1024 * 1024)
@@ -227,6 +246,12 @@ mod kani_proofs {
                 assert!(w <= MAX_ZSTD_WINDOW);
             } else {
                 assert!(w >= MIN_ZSTD_WINDOW && w <= MAX_ZSTD_WINDOW);
+                if has_rem {
+                    let dec_budget = rem.saturating_sub(payload_mem).saturating_sub(dict_mem);
+                    assert!(dec_budget > DEFAULT_ZSTD_OVERHEAD_BYTES);
+                    let usable = (dec_budget - DEFAULT_ZSTD_OVERHEAD_BYTES) / 2;
+                    assert!(w <= usable as u64);
+                }
             }
         }
     }

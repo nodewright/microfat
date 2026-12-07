@@ -159,7 +159,7 @@ Extracting `microfat_<version>_linux_<arch>.tar.gz` provides:
 
 2. **`microfat-stub-minimal` (Default Minimal Launcher Stub)**:
    - The default `#![no_std]` static-musl Rust launcher stitched to packaged fat executables (`--stub-profile=minimal`).
-   - Removes interactive meta-command handlers (`--microfat:*`) for a minimal ELF footprint (~215–223 KiB) while retaining container resource auto-tuning, environment controls (`MICROFAT_FORCE_LEVEL`, `MICROFAT_EXEC_MODE`, `MICROFAT_GC_PROFILE`), and cache-first/sealed `memfd` dispatch.
+   - Removes interactive meta-command handlers (`--microfat:*`) for a minimal ELF footprint (~217–225 KiB) while retaining container resource auto-tuning, environment controls (`MICROFAT_FORCE_LEVEL`, `MICROFAT_EXEC_MODE`, `MICROFAT_GC_PROFILE`), and cache-first/sealed `memfd` dispatch.
    - See the [dispatch contract](architecture.md#7-cache-first-auto-dispatch--descriptor-bound-execution).
 
 3. **`microfat-stub` (Full Launcher Stub)**:

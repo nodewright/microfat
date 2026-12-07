@@ -316,16 +316,16 @@ pub const fn parse_level_rank(arch: TargetArch, level: &[u8]) -> u8 {
     }
 }
 
-fn strip_prefix_ci<'a>(s: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+fn strip_prefix_ci<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        &s[prefix.len()..]
+        Some(&s[prefix.len()..])
     } else {
-        s
+        None
     }
 }
 
 /// Normalizes a user-supplied level override (e.g. `"linux_amd64_v3"`, `"V2"`, `"3"`, `"arm64_v8.2"`)
-/// into canonical rank (`1..=4` for AMD64, `80..=95` for ARM64, `0` if invalid), matching `internal/microarch.Normalize`.
+/// into canonical rank (`1..=4` for AMD64, `80..=95` for ARM64, `0` if invalid), matching `internal/microarch.Rank`.
 pub fn parse_normalized_level_rank(arch: TargetArch, raw: &[u8]) -> u8 {
     let mut s = raw;
     while let [first, rest @ ..] = s {
@@ -342,28 +342,45 @@ pub fn parse_normalized_level_rank(arch: TargetArch, raw: &[u8]) -> u8 {
             break;
         }
     }
-    for prefix in [
-        b"linux_".as_slice(),
-        b"darwin_",
-        b"windows_",
-        b"amd64_",
+    for os_prefix in [b"linux_".as_slice(), b"darwin_", b"windows_"] {
+        if let Some(rest) = strip_prefix_ci(s, os_prefix) {
+            s = rest;
+            break;
+        }
+    }
+
+    let mut prefix_arch: Option<TargetArch> = None;
+    for amd_prefix in [
+        b"amd64_".as_slice(),
         b"amd64-",
-        b"arm64_",
-        b"arm64-",
         b"x86_64_",
         b"x86_64-",
         b"x86-64_",
         b"x86-64-",
-        b"aarch64_",
-        b"aarch64-",
     ] {
-        s = strip_prefix_ci(s, prefix);
+        if let Some(rest) = strip_prefix_ci(s, amd_prefix) {
+            prefix_arch = Some(TargetArch::Amd64);
+            s = rest;
+            break;
+        }
+    }
+    if prefix_arch.is_none() {
+        for arm_prefix in [b"arm64_".as_slice(), b"arm64-", b"aarch64_", b"aarch64-"] {
+            if let Some(rest) = strip_prefix_ci(s, arm_prefix) {
+                prefix_arch = Some(TargetArch::Arm64);
+                s = rest;
+                break;
+            }
+        }
+    }
+
+    if let Some(pa) = prefix_arch {
+        if pa != arch {
+            return 0;
+        }
     }
     if s.is_empty() {
-        return match arch {
-            TargetArch::Amd64 => 1,
-            TargetArch::Arm64 => 0,
-        };
+        return 0;
     }
     let mut buf = [0u8; 8];
     let len = if s[0].eq_ignore_ascii_case(&b'v') {
@@ -629,7 +646,22 @@ mod tests {
         assert_eq!(HostCaps::Amd64(2).target_arch(), TargetArch::Amd64);
         assert_eq!(HostCaps::Arm64(1).target_arch(), TargetArch::Arm64);
 
-        assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b"  "), 1);
+        assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b""), 0);
+        assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b"  "), 0);
+        assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b"amd64_"), 0);
+        assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b"linux_"), 0);
+        assert_eq!(
+            parse_normalized_level_rank(TargetArch::Amd64, b"arm64_v3"),
+            0
+        );
+        assert_eq!(
+            parse_normalized_level_rank(TargetArch::Arm64, b"amd64_v8.2"),
+            0
+        );
+        assert_eq!(
+            parse_normalized_level_rank(TargetArch::Amd64, b"linux_darwin_v3"),
+            0
+        );
         assert_eq!(parse_normalized_level_rank(TargetArch::Arm64, b" "), 0);
         assert_eq!(
             parse_normalized_level_rank(TargetArch::Amd64, b"very_long_level_name"),

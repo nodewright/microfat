@@ -246,6 +246,54 @@ func ParseCompressionSpec(spec string) (string, string) {
 	return algo, level
 }
 
+// EffectiveAlgorithm returns the codec algorithm implied by (profile, algorithm) without payload-size heuristics.
+func EffectiveAlgorithm(profile, algorithm string) string {
+	algo, _ := ParseCompressionSpec(algorithm)
+	if algo != "" {
+		return algo
+	}
+	if strings.EqualFold(strings.TrimSpace(profile), ProfileLatency) {
+		return AlgorithmLZ4
+	}
+	return AlgorithmZstd
+}
+
+// MergeCompressionOverrides overlays explicit override settings onto an inherited base layer.
+// When an override changes the resolved codec without supplying a new level, any inherited
+// level from the previous codec is cleared so codec-specific levels (e.g. zstd "standard")
+// never leak onto an incompatible codec (e.g. lz4 or none).
+func MergeCompressionOverrides(
+	baseProfile, baseAlgo, baseLevel string,
+	overrideProfile, overrideAlgo, overrideLevel string,
+) (profile, algo, level string) {
+	profile = baseProfile
+	algo = baseAlgo
+	level = baseLevel
+
+	prevEff := EffectiveAlgorithm(baseProfile, baseAlgo)
+	if overrideProfile != "" {
+		profile = overrideProfile
+	}
+	inlineLevel := ""
+	if overrideAlgo != "" {
+		algo = overrideAlgo
+		_, inlineLevel = ParseCompressionSpec(overrideAlgo)
+	}
+	newEff := EffectiveAlgorithm(profile, algo)
+
+	switch {
+	case overrideLevel != "":
+		level = overrideLevel
+	case inlineLevel != "":
+		level = inlineLevel
+	case (overrideProfile != "" || overrideAlgo != "") && newEff != prevEff && level != "":
+		if c, err := Get(newEff); err != nil || ValidateLevel(c, level) != nil {
+			level = ""
+		}
+	}
+	return profile, algo, level
+}
+
 // ResolveCompression resolves the target Codec, algorithm name, and level string based on profile,
 // explicit algorithm/level flags, and payload size.
 func ResolveCompression(profile, algorithm, level string, payloadSize int64) (Codec, string, error) {

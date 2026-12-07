@@ -271,17 +271,15 @@ func isFirstPartyMicrofatModule(mod string) bool {
 }
 
 func isFirstPartyMicrofatArtifact(artifact BinaryArtifact) bool {
-	hasFirstParty := false
+	if len(artifact.Variants) == 0 {
+		return false
+	}
 	for _, v := range artifact.Variants {
-		if v.MainModule == "" {
-			continue
-		}
 		if !isFirstPartyMicrofatModule(v.MainModule) {
 			return false
 		}
-		hasFirstParty = true
 	}
-	return hasFirstParty
+	return true
 }
 
 func buildExplicitSupplier(name, rawURL string) *cdx.OrganizationalEntity {
@@ -590,7 +588,11 @@ func binarySerialUUID(binarySHA256 string, meta GeneratorMetadata) string {
 	const versionIndex, variantIndex, versionMask, variantMask = 6, 8, 0x80, 0x80
 	const versionRetainMask, variantRetainMask = 0x0f, 0x3f
 	created := meta.Created.UTC().Format(time.RFC3339Nano)
-	digest := sha256.Sum256([]byte(binarySHA256 + "\n" + meta.ToolName + "\n" + meta.Version + "\n" + meta.Commit + "\n" + created))
+	payload := binarySHA256 + "\n" + meta.ToolName + "\n" + meta.Version + "\n" + meta.Commit + "\n" + created
+	if supName, supURL := strings.TrimSpace(meta.SupplierName), strings.TrimSpace(meta.SupplierURL); supName != "" || supURL != "" {
+		payload += fmt.Sprintf("\n%d:%s\n%d:%s", len(supName), supName, len(supURL), supURL)
+	}
+	digest := sha256.Sum256([]byte(payload))
 	digest[versionIndex] = digest[versionIndex]&versionRetainMask | versionMask
 	digest[variantIndex] = digest[variantIndex]&variantRetainMask | variantMask
 	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", digest[0:4], digest[4:6], digest[6:8], digest[8:10], digest[10:uuidBytesPrefix])

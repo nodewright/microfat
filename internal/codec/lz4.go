@@ -124,6 +124,9 @@ func NewLZ4BlockDecoder() *LZ4BlockDecoder {
 
 // Decode decompresses an LZ4 stream from r into w, enforcing exact uncompressedSize.
 func (d *LZ4BlockDecoder) Decode(w io.Writer, r io.Reader, uncompressedSize int64) error {
+	if d == nil || d.r == nil {
+		return fmt.Errorf("%w: lz4 block decoder is nil", ErrDecompressionFailed)
+	}
 	if uncompressedSize < 0 {
 		return fmt.Errorf("%w: invalid negative uncompressed size %d", ErrSizeMismatch, uncompressedSize)
 	}

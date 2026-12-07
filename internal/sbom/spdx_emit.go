@@ -40,10 +40,18 @@ func EmitSPDX(catalog *Catalog) ([]byte, error) {
 	refOrder := sortedMapKeys(catalog.Components)
 	spdxIDs := assignSPDXIDs(baseURI, refOrder)
 
+	const reservedSPDXIDCount = 2
+	usedIDs := make(map[string]struct{}, len(spdxIDs)+reservedSPDXIDCount)
+	usedIDs[docID] = struct{}{}
+	usedIDs[baseURI+"#SPDXRef-Creator"] = struct{}{}
+	for _, id := range spdxIDs {
+		usedIDs[id] = struct{}{}
+	}
 	emitter := &spdxEmitter{
 		creationID: creationID,
 		docID:      docID,
 		spdxIDs:    spdxIDs,
+		usedIDs:    usedIDs,
 		elements:   make([]string, 0, len(refOrder)),
 	}
 
@@ -74,11 +82,24 @@ func EmitSPDX(catalog *Catalog) ([]byte, error) {
 
 	toolIDs := emitter.emitTools(catalog.BOM.Metadata.Tools)
 
-	createdBy := baseURI + "#SPDXRef-Creator"
+	createdBy := ""
 	if sup := catalog.BOM.Metadata.Supplier; sup != nil && sup.URL != nil && len(*sup.URL) > 0 {
-		if u := strings.TrimSpace((*sup.URL)[0]); u != "" {
-			createdBy = u
+		createdBy = strings.TrimSpace((*sup.URL)[0])
+	}
+	if createdBy == "" {
+		createdBy = baseURI + "#SPDXRef-Creator"
+		creatorType := "Agent"
+		creatorName := "unspecified"
+		if sup := catalog.BOM.Metadata.Supplier; sup != nil && strings.TrimSpace(sup.Name) != "" {
+			creatorType = "Organization"
+			creatorName = strings.TrimSpace(sup.Name)
 		}
+		emitter.appendElement(Object{
+			spdxKeySPDXID:       createdBy,
+			spdxKeyType:         creatorType,
+			spdxKeyCreationInfo: creationID,
+			spdxKeyName:         creatorName,
+		})
 	}
 
 	creationNode := Object{
@@ -123,14 +144,21 @@ type spdxEmitter struct {
 	creationID string
 	docID      string
 	spdxIDs    map[string]string
+	usedIDs    map[string]struct{}
 	nodes      []Object
 	elements   []string
 	nextSeq    int
 }
 
 func (e *spdxEmitter) nextID(kind string) string {
-	e.nextSeq++
-	return fmt.Sprintf("%s-microfat-%s-%d", e.docID, kind, e.nextSeq)
+	for {
+		e.nextSeq++
+		candidate := fmt.Sprintf("%s-microfat-%s-%d", e.docID, kind, e.nextSeq)
+		if _, exists := e.usedIDs[candidate]; !exists {
+			e.usedIDs[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 func (e *spdxEmitter) appendElement(node Object) {
@@ -225,14 +253,17 @@ func spdxBaseURI(bom *cdx.BOM) string {
 
 func assignSPDXIDs(baseURI string, refs []string) map[string]string {
 	ids := make(map[string]string, len(refs))
-	used := make(map[string]int, len(refs))
+	assigned := map[string]struct{}{"DOCUMENT": {}, "Creator": {}}
 	for _, ref := range refs {
-		frag := sanitizeSPDXFragment(ref)
-		count := used[frag]
-		used[frag] = count + 1
-		if count > 0 {
-			frag = fmt.Sprintf("%s-%d", frag, count)
+		base := sanitizeSPDXFragment(ref)
+		frag := base
+		for suffix := 1; ; suffix++ {
+			if _, exists := assigned[frag]; !exists {
+				break
+			}
+			frag = fmt.Sprintf("%s-%d", base, suffix)
 		}
+		assigned[frag] = struct{}{}
 		ids[ref] = baseURI + "#SPDXRef-" + frag
 	}
 	return ids

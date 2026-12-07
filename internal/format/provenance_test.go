@@ -328,3 +328,228 @@ func TestDetectGoBuildInfoEngine(t *testing.T) {
 		})
 	}
 }
+
+func TestReadBuildInfoBoundedAndNoteBudgets(t *testing.T) {
+	t.Parallel()
+
+	// 1. Nil reader & truncated ELF header fail cleanly.
+	_, err := ReadBuildInfoBounded(nil)
+	require.Error(t, err)
+	_, err = ReadBuildInfoBounded(bytes.NewReader([]byte{0x7f, 'E', 'L', 'F', 2, 1}))
+	require.ErrorContains(t, err, "truncated ELF header")
+
+	// 2. Crafted ELF64 with SHF_COMPRESSED .shstrtab claiming 1 GiB decompressed size is rejected
+	// before stdlib debug/elf.NewFile can touch it.
+	buildELF64WithShstrtab := func(shFlags, shSize uint64, shnum, phnum uint16) []byte {
+		buf := make([]byte, elf64EhdrSize+2*elf64ShdrSize)
+		copy(buf[0:4], elf.ELFMAG)
+		buf[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		buf[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		buf[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		le := binary.LittleEndian
+		le.PutUint64(buf[elf64ShoffOffset:elf64ShoffOffset+8], elf64EhdrSize)
+		le.PutUint16(buf[elf64PhnumOffset:elf64PhnumOffset+2], phnum)
+		le.PutUint16(buf[elf64ShentsizeOffset:elf64ShentsizeOffset+2], elf64ShdrSize)
+		le.PutUint16(buf[elf64ShnumOffset:elf64ShnumOffset+2], shnum)
+		le.PutUint16(buf[elf64ShstrndxOffset:elf64ShstrndxOffset+2], 1)
+		sh1 := buf[elf64EhdrSize+elf64ShdrSize:]
+		le.PutUint64(sh1[elf64ShFlagsOffset:elf64ShFlagsOffset+8], shFlags)
+		le.PutUint64(sh1[elf64ShSizeOffset:elf64ShSizeOffset+8], shSize)
+		return buf
+	}
+
+	compELF64 := buildELF64WithShstrtab(uint64(elf.SHF_COMPRESSED), 1<<30, 2, 0)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(compELF64))
+	require.ErrorContains(t, err, "compressed ELF .shstrtab")
+	assert.Equal(t, StubEngineUnknown, DetectStubEngineFromReader(bytes.NewReader(compELF64)))
+
+	hugeShstr64 := buildELF64WithShstrtab(0, maxBuildInfoShstrtabBytes+1, 2, 0)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(hugeShstr64))
+	require.ErrorContains(t, err, ".shstrtab size")
+
+	manySh64 := buildELF64WithShstrtab(0, 16, maxBuildInfoShdrs+1, 0)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(manySh64))
+	require.ErrorContains(t, err, "section header count")
+
+	manyPh64 := buildELF64WithShstrtab(0, 16, 2, maxBuildInfoPhdrs+1)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(manyPh64))
+	require.ErrorContains(t, err, "program header count")
+
+	// Invalid e_phentsize with phnum > 0 must be rejected (closes phdata allocation vector in debug/elf.NewFile).
+	badPhent64 := buildELF64WithShstrtab(0, 16, 2, 1)
+	binary.LittleEndian.PutUint16(badPhent64[elf64PhentsizeOffset:elf64PhentsizeOffset+2], 0xffff)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(badPhent64))
+	require.ErrorContains(t, err, "program header entry size")
+
+	// shoff == 0 still checks phnum and e_phentsize bounds.
+	noShoffBadPhent := make([]byte, elf64EhdrSize)
+	copy(noShoffBadPhent[0:4], elf.ELFMAG)
+	noShoffBadPhent[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	noShoffBadPhent[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	noShoffBadPhent[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(noShoffBadPhent[elf64PhnumOffset:elf64PhnumOffset+2], 2)
+	binary.LittleEndian.PutUint16(noShoffBadPhent[elf64PhentsizeOffset:elf64PhentsizeOffset+2], 128)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(noShoffBadPhent))
+	require.ErrorContains(t, err, "program header entry size")
+
+	// shstrndx == 0 (SHN_UNDEF) skips .shstrtab preflight cleanly without rejecting section 0.
+	undefShstr := buildELF64WithShstrtab(0, 16, 2, 0)
+	binary.LittleEndian.PutUint16(undefShstr[elf64ShstrndxOffset:elf64ShstrndxOffset+2], 0)
+	binary.LittleEndian.PutUint64(undefShstr[elf64EhdrSize+elf64ShFlagsOffset:elf64EhdrSize+elf64ShFlagsOffset+8], uint64(elf.SHF_COMPRESSED))
+	require.NoError(t, preflightELFForBuildInfo(bytes.NewReader(undefShstr), undefShstr[:elf64EhdrSize]))
+
+	// Additional ELF preflight edge cases: unsupported byte order, unsupported class, truncated ELF64,
+	// big-endian ELF64, invalid shentsize, missing sh0, missing .shstrtab header, shoff == 0 valid.
+	badOrder := append([]byte(nil), noShoffBadPhent...)
+	badOrder[elf.EI_DATA] = 99
+	_, err = ReadBuildInfoBounded(bytes.NewReader(badOrder))
+	require.ErrorContains(t, err, "unsupported ELF byte order")
+
+	badClass := append([]byte(nil), noShoffBadPhent...)
+	badClass[elf.EI_CLASS] = 99
+	_, err = ReadBuildInfoBounded(bytes.NewReader(badClass))
+	require.ErrorContains(t, err, "unsupported ELF class")
+
+	trunc64 := append([]byte(nil), noShoffBadPhent[:elf32EhdrSize]...)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(trunc64))
+	require.ErrorContains(t, err, "truncated ELF64 header")
+
+	validNoShoffBE := make([]byte, elf64EhdrSize)
+	copy(validNoShoffBE[0:4], elf.ELFMAG)
+	validNoShoffBE[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	validNoShoffBE[elf.EI_DATA] = byte(elf.ELFDATA2MSB)
+	validNoShoffBE[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	require.NoError(t, preflightELFForBuildInfo(bytes.NewReader(validNoShoffBE), validNoShoffBE))
+
+	badShent := buildELF64WithShstrtab(0, 16, 2, 0)
+	binary.LittleEndian.PutUint16(badShent[elf64ShentsizeOffset:elf64ShentsizeOffset+2], 16)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(badShent))
+	require.ErrorContains(t, err, "invalid ELF section header table")
+
+	truncSh0 := buildELF64WithShstrtab(0, 16, 0, 0)[:elf64EhdrSize]
+	_, err = ReadBuildInfoBounded(bytes.NewReader(truncSh0))
+	require.ErrorContains(t, err, "reading ELF section header 0")
+
+	truncShstr := buildELF64WithShstrtab(0, 16, 2, 0)[:elf64EhdrSize+elf64ShdrSize]
+	_, err = ReadBuildInfoBounded(bytes.NewReader(truncShstr))
+	require.ErrorContains(t, err, "reading ELF .shstrtab header")
+
+	// Extended ELF64 section header numbering (shnum=0, shstrndx=0xffff, phnum=0xffff -> read sh0).
+	extELF64 := buildELF64WithShstrtab(uint64(elf.SHF_COMPRESSED), 64, 0, elfExtendedSentinel)
+	binary.LittleEndian.PutUint16(extELF64[elf64PhentsizeOffset:elf64PhentsizeOffset+2], elf64PhdrSize)
+	binary.LittleEndian.PutUint16(extELF64[elf64ShstrndxOffset:elf64ShstrndxOffset+2], elfExtendedSentinel)
+	sh0 := extELF64[elf64EhdrSize : elf64EhdrSize+elf64ShdrSize]
+	binary.LittleEndian.PutUint64(sh0[elf64ShSizeOffset:elf64ShSizeOffset+8], 2)
+	binary.LittleEndian.PutUint32(sh0[elf64ShLinkOffset:elf64ShLinkOffset+4], 1)
+	binary.LittleEndian.PutUint32(sh0[elf64ShInfoOffset:elf64ShInfoOffset+4], 1)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(extELF64))
+	require.ErrorContains(t, err, "compressed ELF .shstrtab")
+
+	// 3. ELF32 SHF_COMPRESSED .shstrtab, oversized .shstrtab, and invalid e_phentsize rejected.
+	buildELF32WithShstrtab := func(shFlags, shSize uint32, shnum, phnum uint16) []byte {
+		buf := make([]byte, elf32EhdrSize+2*elf32ShdrSize)
+		copy(buf[0:4], elf.ELFMAG)
+		buf[elf.EI_CLASS] = byte(elf.ELFCLASS32)
+		buf[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		buf[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		le := binary.LittleEndian
+		le.PutUint32(buf[elf32ShoffOffset:elf32ShoffOffset+4], elf32EhdrSize)
+		le.PutUint16(buf[elf32PhentsizeOffset:elf32PhentsizeOffset+2], elf32PhdrSize)
+		le.PutUint16(buf[elf32PhnumOffset:elf32PhnumOffset+2], phnum)
+		le.PutUint16(buf[elf32ShentsizeOffset:elf32ShentsizeOffset+2], elf32ShdrSize)
+		le.PutUint16(buf[elf32ShnumOffset:elf32ShnumOffset+2], shnum)
+		le.PutUint16(buf[elf32ShstrndxOffset:elf32ShstrndxOffset+2], 1)
+		sh1 := buf[elf32EhdrSize+elf32ShdrSize:]
+		le.PutUint32(sh1[elf32ShFlagsOffset:elf32ShFlagsOffset+4], shFlags)
+		le.PutUint32(sh1[elf32ShSizeOffset:elf32ShSizeOffset+4], shSize)
+		return buf
+	}
+	_, err = ReadBuildInfoBounded(bytes.NewReader(buildELF32WithShstrtab(uint32(elf.SHF_COMPRESSED), 64, 2, 0)))
+	require.ErrorContains(t, err, "compressed ELF .shstrtab")
+	_, err = ReadBuildInfoBounded(bytes.NewReader(buildELF32WithShstrtab(0, maxBuildInfoShstrtabBytes+1, 2, 0)))
+	require.ErrorContains(t, err, "ELF .shstrtab size")
+	badPhent32 := buildELF32WithShstrtab(0, 16, 2, 1)
+	binary.LittleEndian.PutUint16(badPhent32[elf32PhentsizeOffset:elf32PhentsizeOffset+2], 16)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(badPhent32))
+	require.ErrorContains(t, err, "program header entry size")
+
+	// 4. Cumulative PT_NOTE byte budget stops reading past maxTotalNoteBytes (2 MiB),
+	// including when crafted PT_NOTE entries claim pFilesz past EOF (truncated reads still charge budget).
+	bigPad := bytes.Repeat([]byte{'A'}, maxNoteSegmentBytes)
+	var realNote bytes.Buffer
+	appendELFNoteRecord(&realNote, MicrofatNoteOwner, MicrofatStubNoteType, []byte("stub_impl=rust\nprofile=full\n"))
+	overBudgetELF := buildSyntheticNoteELF(elf.EM_X86_64, bigPad, bigPad, realNote.Bytes())
+	prov, err := ReadStubProvenanceFromReader(bytes.NewReader(overBudgetELF))
+	require.NoError(t, err)
+	assert.Nil(t, prov, "PT_NOTE segment beyond cumulative 2 MiB budget must not be parsed")
+
+	// Build an ELF with 4 truncated PT_NOTE entries pointing at the same (512 KiB - 1) payload while
+	// claiming 512 KiB each, followed by a valid note. Charging short reads consumes 4*(512 KiB - 1)
+	// = 2 MiB - 4 bytes, leaving 4 bytes < len(realNote), so the trailing note cannot bypass the budget.
+	const truncClaim = 512 * 1024
+	truncChunk := bytes.Repeat([]byte{'B'}, truncClaim-1)
+	var truncBuf bytes.Buffer
+	phCount := 5
+	ehdr := make([]byte, elf64EhdrSize)
+	copy(ehdr[:4], elf.ELFMAG)
+	ehdr[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	ehdr[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	ehdr[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint64(ehdr[elf64PhoffOffset:elf64PhoffOffset+8], elf64EhdrSize)
+	binary.LittleEndian.PutUint16(ehdr[elf64PhentsizeOffset:elf64PhentsizeOffset+2], elf64PhdrSize)
+	binary.LittleEndian.PutUint16(ehdr[elf64PhnumOffset:elf64PhnumOffset+2], uint16(phCount))
+	truncBuf.Write(ehdr)
+	dataStart := uint64(elf64EhdrSize + phCount*elf64PhdrSize)
+	validNoteOff := dataStart
+	truncPayloadOff := dataStart + uint64(realNote.Len())
+	for range 4 {
+		var ph [elf64PhdrSize]byte
+		binary.LittleEndian.PutUint32(ph[:4], uint32(elf.PT_NOTE))
+		binary.LittleEndian.PutUint64(ph[elf64PhOffStart:elf64PhOffStart+8], truncPayloadOff)
+		binary.LittleEndian.PutUint64(ph[elf64PhFileszStart:elf64PhFileszStart+8], truncClaim)
+		truncBuf.Write(ph[:])
+	}
+	var validPh [elf64PhdrSize]byte
+	binary.LittleEndian.PutUint32(validPh[:4], uint32(elf.PT_NOTE))
+	binary.LittleEndian.PutUint64(validPh[elf64PhOffStart:elf64PhOffStart+8], validNoteOff)
+	binary.LittleEndian.PutUint64(validPh[elf64PhFileszStart:elf64PhFileszStart+8], uint64(realNote.Len()))
+	truncBuf.Write(validPh[:])
+	truncBuf.Write(realNote.Bytes())
+	truncBuf.Write(truncChunk)
+
+	prov, err = ReadStubProvenanceFromReader(bytes.NewReader(truncBuf.Bytes()))
+	require.NoError(t, err)
+	assert.Nil(t, prov, "truncated PT_NOTE reads must charge totalNoteBytes and stop before trailing notes")
+
+	// Skipping an intervening PT_NOTE larger than remaining budget (900 KiB when 448 KiB remains)
+	// must continue scanning so a valid small trailing MICROFAT note is still parsed.
+	note800K := bytes.Repeat([]byte{'X'}, 800*1024)
+	note900K := bytes.Repeat([]byte{'Y'}, 900*1024)
+	skipBigELF := buildSyntheticNoteELF(elf.EM_X86_64, note800K, note800K, note900K, realNote.Bytes())
+	prov, err = ReadStubProvenanceFromReader(bytes.NewReader(skipBigELF))
+	require.NoError(t, err)
+	require.NotNil(t, prov, "trailing small MICROFAT note must still be parsed when intervening note exceeds remaining budget")
+	assert.Equal(t, StubEngineRustFull, prov.Engine())
+
+	// NewELFFileBounded rejects nil, non-ELF, and SHF_COMPRESSED .shstrtab ELF images before debug/elf.NewFile.
+	_, err = NewELFFileBounded(nil)
+	require.ErrorContains(t, err, "nil ELF reader")
+	_, err = NewELFFileBounded(bytes.NewReader([]byte("not-elf")))
+	require.ErrorContains(t, err, "not an ELF binary")
+	_, err = NewELFFileBounded(bytes.NewReader(compELF64))
+	require.ErrorContains(t, err, "compressed ELF .shstrtab")
+
+	// 5. Index.StubEndOffset covers nil, V2 dict/variant min, and invalid sizes.
+	var nilIdx *Index
+	_, err = nilIdx.StubEndOffset(100)
+	require.Error(t, err)
+	v2Idx := &Index{
+		Version:          FormatVersion2,
+		DictionaryOffset: 120,
+		DictionarySize:   40,
+		Variants:         []VariantEntry{{Offset: 200}},
+	}
+	stubEnd, err := v2Idx.StubEndOffset(500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(120), stubEnd)
+}

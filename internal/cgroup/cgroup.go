@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,7 +100,7 @@ const (
 	// AdaptiveMaxGOGC is the upper clamping bound for adaptive GOGC calculation (100).
 	AdaptiveMaxGOGC = 100
 
-	adaptiveScaleMultiplier = 100.0
+	adaptiveScaleMultiplier = 100
 )
 
 const (
@@ -953,23 +954,33 @@ func ParseByteSize(s string) (int64, error) {
 }
 
 // CalculateAdaptiveGOGC computes the recommended GOGC percentage given available headroom and estimated live heap.
-// Sizing formula: GOGC = min(100, max(10, ((Available Headroom / Live Heap) - 1) * 100))
+// Sizing formula: GOGC = min(100, max(10, round(((Available Headroom / Live Heap) - 1) * 100)))
+// Uses exact integer half-away-from-zero rounding (matching Rust microfat-stub-core resolve_profile_gogc)
+// to avoid binary64 cancellation on exact .5 ties (e.g. 301MiB / 200MiB -> 51).
 func CalculateAdaptiveGOGC(availableHeadroomBytes int64, liveHeapBytes int64) (int, bool) {
 	if availableHeadroomBytes <= 0 || liveHeapBytes <= 0 {
 		return 0, false
 	}
-
-	ratio := float64(availableHeadroomBytes) / float64(liveHeapBytes)
-	gogcFloat := (ratio - 1.0) * adaptiveScaleMultiplier
-
-	if gogcFloat < float64(AdaptiveMinGOGC) {
-		gogcFloat = float64(AdaptiveMinGOGC)
+	if availableHeadroomBytes <= liveHeapBytes {
+		return AdaptiveMinGOGC, true
 	}
-	if gogcFloat > float64(AdaptiveMaxGOGC) {
-		gogcFloat = float64(AdaptiveMaxGOGC)
+	// #nosec G115 -- both values checked > 0 and availableHeadroomBytes > liveHeapBytes above
+	diff := uint64(availableHeadroomBytes - liveHeapBytes)
+	// #nosec G115 -- liveHeapBytes > 0 above
+	live := uint64(liveHeapBytes)
+	if diff >= live {
+		return AdaptiveMaxGOGC, true
 	}
-
-	return int(math.Round(gogcFloat)), true
+	hi, lo := bits.Mul64(diff, uint64(adaptiveScaleMultiplier))
+	q, rem := bits.Div64(hi, lo, live)
+	if rem >= live-rem {
+		q++
+	}
+	gogc := int(q) // #nosec G115 -- diff < live implies 0 <= q <= 100 == AdaptiveMaxGOGC
+	if gogc < AdaptiveMinGOGC {
+		gogc = AdaptiveMinGOGC
+	}
+	return gogc, true
 }
 
 // ResolveTuningPlan derives GOMEMLIMIT and GOMAXPROCS settings from container limits,

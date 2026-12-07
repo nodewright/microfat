@@ -218,6 +218,24 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 	for _, id := range array(g.Creation["createdUsing"]) {
 		used[text(id)] = true
 	}
+	docBase, _, _ := strings.Cut(text(g.Document["spdxId"]), "#")
+	localPrefix := ""
+	if docBase != "" {
+		localPrefix = docBase + "#"
+	}
+	createdBy := map[string]bool{}
+	for _, rawID := range array(g.Creation["createdBy"]) {
+		id := text(rawID)
+		if node, ok := g.Nodes[id]; ok {
+			kind := text(node["type"])
+			if kind != "Agent" && kind != "Organization" {
+				return fmt.Errorf("SPDX createdBy reference %s has non-agent type %s", id, kind)
+			}
+		} else if localPrefix != "" && strings.HasPrefix(id, localPrefix) {
+			return fmt.Errorf("SPDX createdBy references missing local node %s", id)
+		}
+		createdBy[id] = true
+	}
 	for from, ids := range g.Edges["hasDeclaredLicense"] {
 		kind := text(g.Nodes[from]["type"])
 		if kind != spdxFile && kind != spdxPackage {
@@ -230,6 +248,10 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 	for id, node := range g.Nodes {
 		switch text(node["type"]) {
 		case "CreationInfo", "SpdxDocument", "Relationship", spdxFile, spdxPackage:
+		case "Agent", "Organization":
+			if !createdBy[id] {
+				return fmt.Errorf("unattributed SPDX creator agent %s", id)
+			}
 		case "Tool", "simplelicensing_LicenseExpression", "simplelicensing_SimpleLicensingText":
 			if !used[id] {
 				return fmt.Errorf("unattributed SPDX tool or license %s", id)

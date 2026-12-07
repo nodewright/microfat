@@ -711,6 +711,70 @@ func TestVerifyV3BlockCacheAndVariantErrorPaths(t *testing.T) {
 		r, &v3Good, v1Entry, badOrigVar, blockDec, newV3VerifyBlockCache([]int{1}), &scratch,
 	)
 	require.ErrorIs(t, resOrig.Error, format.ErrPayloadCorrupted)
+
+	// Early return in verifyV3VariantWithCache must release unvisited tail extent refs & evict cached blocks.
+	tailPayload := []byte("cached-tail-block-bytes")
+	tailSum := sha256.Sum256(tailPayload)
+	var twoBuf bytes.Buffer
+	twoBuf.Write(payload)
+	tailOff := uint64(twoBuf.Len())
+	twoBuf.Write(tailPayload)
+	v3Two := format.V3Index{
+		Machine: uint16(elf.EM_X86_64),
+		Blocks: []format.V3BlockMeta{
+			{Offset: 0, CompressedSize: uint32(len(payload)), RawSize: uint32(len(payload)), Codec: format.V3CodecNone, SHA256: wrongBlockSum},
+			{
+				Offset: tailOff, CompressedSize: uint32(len(tailPayload)), RawSize: uint32(len(tailPayload)),
+				Codec: format.V3CodecNone, SHA256: tailSum,
+			},
+		},
+	}
+	evictCache := newV3VerifyBlockCache([]int{1, 2})
+	// Pre-populate block 1 into cache (simulating an earlier variant consuming ref 1 of 2).
+	_, popErr := evictCache.decodeOrHit(bytes.NewReader(twoBuf.Bytes()), 1, v3Two.Blocks[1], blockDec, &scratch)
+	require.NoError(t, popErr)
+	require.Equal(t, 1, evictCache.remRefs[1])
+	require.Contains(t, evictCache.entries, uint32(1))
+	require.Greater(t, evictCache.usedBytes, int64(0))
+	earlyFailVar := format.V3VariantMeta{
+		Level:            "v2",
+		UncompressedSize: uint64(len(payload) + len(tailPayload)),
+		Extents: []format.V3Extent{
+			{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(payload))},
+			{BlockIdx: 1, VariantOffset: uint64(len(payload)), Length: uint32(len(tailPayload))},
+		},
+	}
+	resEarly := verifyV3VariantWithCache(bytes.NewReader(twoBuf.Bytes()), &v3Two, v1Entry, earlyFailVar, blockDec, evictCache, &scratch)
+	require.Error(t, resEarly.Error)
+	assert.Zero(t, evictCache.remRefs[1], "unvisited tail extent ref must be decremented on early error")
+	assert.NotContains(t, evictCache.entries, uint32(1), "dead tail block must be evicted from verify cache")
+	assert.Zero(t, evictCache.usedBytes)
+
+	// Nil V3BlockDecoder must return ErrInvalidV3Index instead of panicking.
+	var nilV3Dec *format.V3BlockDecoder
+	require.ErrorIs(t, nilV3Dec.DecodeBlock(r, v3Good.Blocks[0], &scratch), format.ErrInvalidV3Index)
+
+	// Per-block inspected Zstd window cap: a multi-frame Zstd block where frame 1 has 1 KiB window
+	// and frame 2 requires > 64 KiB window must be rejected by V3BlockDecoder even when d.maxWindow is 128 MiB.
+	smallRaw := bytes.Repeat([]byte("a"), 1024)
+	largeRaw := bytes.Repeat([]byte("multi-frame-zstd-window-escalation-payload-0123456789abcdef"), 4000)
+	var frame1, frame2 bytes.Buffer
+	zstdC := codec.NewZstdCodec()
+	require.NoError(t, zstdC.Compress(&frame1, smallRaw, "default"))
+	require.NoError(t, zstdC.Compress(&frame2, largeRaw, "default"))
+	concatFrames := append(append([]byte(nil), frame1.Bytes()...), frame2.Bytes()...)
+	combinedRaw := append(append([]byte(nil), smallRaw...), largeRaw...)
+	combinedSum := sha256.Sum256(combinedRaw)
+	multiFrameBlk := format.V3BlockMeta{
+		Offset:         0,
+		CompressedSize: uint32(len(concatFrames)),
+		RawSize:        uint32(len(combinedRaw)),
+		Codec:          format.V3CodecZstd,
+		SHA256:         combinedSum,
+	}
+	wideDec := format.NewV3BlockDecoder(nil, codec.DefaultDecoderMaxWindow)
+	defer wideDec.Close()
+	require.ErrorIs(t, wideDec.DecodeBlock(bytes.NewReader(concatFrames), multiFrameBlk, &scratch), codec.ErrWindowSizeExceeded)
 }
 
 func makeStructuredTestPayload(tag string, size int) []byte {
@@ -737,4 +801,53 @@ func makeStructuredTestPayload(tag string, size int) []byte {
 		out = append(out, line[:n+1]...)
 	}
 	return out[:size]
+}
+
+func TestResolveVariantCompressionClearInheritedLevel(t *testing.T) {
+	t.Parallel()
+
+	opts := &Options{
+		Profile:          "balanced",
+		Compression:      codec.AlgorithmZstd,
+		CompressionLevel: compressionBest,
+		VariantCompression: map[string]VariantCompressionOptions{
+			"v1": {Compression: codec.AlgorithmLZ4, ClearInheritedLevel: true},
+			"v3": {Compression: codec.AlgorithmLZ4, ClearInheritedLevel: false},
+		},
+	}
+
+	c1, lvl1, err := resolveVariantCompression(opts, "v1", 1024*1024)
+	require.NoError(t, err)
+	assert.Equal(t, codec.AlgorithmLZ4, c1.Name())
+	assert.Empty(t, lvl1, "ClearInheritedLevel must prevent resurrecting root level onto switched codec")
+
+	c3, lvl3, err := resolveVariantCompression(opts, "v3", 1024*1024)
+	require.NoError(t, err)
+	assert.Equal(t, codec.AlgorithmLZ4, c3.Name())
+	assert.Equal(t, compressionBest, lvl3, "unset variant level continues inheriting portable root level")
+
+	// ClearInheritedLevel also strips an inline :level embedded in root Compression.
+	inlineOpts := &Options{
+		Profile:     "size",
+		Compression: "zstd:fastest",
+		VariantCompression: map[string]VariantCompressionOptions{
+			"v1": {ClearInheritedLevel: true},
+		},
+	}
+	cInline, lvlInline, err := resolveVariantCompression(inlineOpts, "v1", 1024*1024)
+	require.NoError(t, err)
+	assert.Equal(t, codec.AlgorithmZstd, cInline.Name())
+	assert.Equal(t, compressionBest, lvlInline, "ClearInheritedLevel must strip inline root :level so profile default applies")
+
+	// Algorithm-omitted inline root spec (":standard") is also stripped cleanly on ClearInheritedLevel.
+	colonOnlyOpts := &Options{
+		Compression: ":standard",
+		VariantCompression: map[string]VariantCompressionOptions{
+			"v1": {Profile: "latency", ClearInheritedLevel: true},
+		},
+	}
+	cColon, lvlColon, err := resolveVariantCompression(colonOnlyOpts, "v1", 1024*1024)
+	require.NoError(t, err)
+	assert.Equal(t, codec.AlgorithmLZ4, cColon.Name())
+	assert.Empty(t, lvlColon)
 }

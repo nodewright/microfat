@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -180,13 +181,17 @@ func Generate(opts GenerateOptions) (*Document, error) {
 	}
 
 	statements := make([]Statement, 0, len(baseStatements)+len(opts.Findings))
+	usedStmtIDs := make(map[string]struct{}, len(baseStatements)+len(opts.Findings))
 	for _, stmt := range baseStatements {
 		copied := cloneStatement(stmt)
 		copied.Products = mergeComponents(copied.Products, extraProducts)
 		statements = append(statements, copied)
+		if copied.ID != "" {
+			usedStmtIDs[copied.ID] = struct{}{}
+		}
 	}
 
-	mergedFindings := mergeFindings(opts.Findings)
+	mergedFindings := mergeFindingsForBaseline(opts.Findings, baseStatements)
 	idCounts := make(map[string]int, len(mergedFindings))
 	filteredFindings := make([]Finding, 0, len(mergedFindings))
 	for _, finding := range mergedFindings {
@@ -197,7 +202,9 @@ func Generate(opts GenerateOptions) (*Document, error) {
 		filteredFindings = append(filteredFindings, finding)
 	}
 	for _, finding := range filteredFindings {
-		statements = append(statements, statementFromFinding(docID, ts, finding, extraProducts, idCounts[finding.ID] > 1))
+		stmt := statementFromFinding(docID, ts, finding, extraProducts, idCounts[finding.ID] > 1, usedStmtIDs)
+		usedStmtIDs[stmt.ID] = struct{}{}
+		statements = append(statements, stmt)
 	}
 
 	if len(statements) == 0 {
@@ -372,6 +379,9 @@ func mergeScanTargets(existing, added string) string {
 }
 
 func mergeFindingFields(base *Finding, extra Finding, prependTarget bool) {
+	if base.Source == "" {
+		base.Source = extra.Source
+	}
 	if base.Description == "" {
 		base.Description = extra.Description
 	}
@@ -394,9 +404,14 @@ func mergeFindingFields(base *Finding, extra Finding, prependTarget bool) {
 }
 
 func mergeFindings(findings []Finding) []Finding {
+	return mergeFindingsForBaseline(findings, nil)
+}
+
+func mergeFindingsForBaseline(findings []Finding, baseStatements []Statement) []Finding {
 	byKey := make(map[findingKey]Finding, len(findings))
+	firstSeen := make(map[findingKey]int, len(findings))
 	purlsByID := make(map[string][]string, len(findings))
-	for _, f := range findings {
+	for idx, f := range findings {
 		id := strings.TrimSpace(f.ID)
 		if id == "" {
 			continue
@@ -411,6 +426,7 @@ func mergeFindings(findings []Finding) []Finding {
 			prev.ScanTarget = mergeScanTargets("", f.ScanTarget)
 			prev.Aliases = uniqueSortedStrings(f.Aliases)
 			byKey[key] = prev
+			firstSeen[key] = idx
 			if purl != "" {
 				purlsByID[id] = append(purlsByID[id], purl)
 			}
@@ -420,7 +436,9 @@ func mergeFindings(findings []Finding) []Finding {
 		byKey[key] = prev
 	}
 	// Coalesce an untyped (empty-PURL) finding into a concrete PURL finding for the same
-	// advisory only when exactly one concrete PURL exists for that advisory ID.
+	// advisory only when exactly one concrete PURL exists across all inputs AND that concrete
+	// finding is not suppressed by the baseline (so a subcomponent-scoped baseline never drops
+	// an untyped finding).
 	for id, purls := range purlsByID {
 		if len(purls) != 1 {
 			continue
@@ -432,8 +450,15 @@ func mergeFindings(findings []Finding) []Finding {
 		}
 		concreteKey := findingKey{id: id, purl: purls[0]}
 		concrete := byKey[concreteKey]
-		mergeFindingFields(&concrete, emptyFinding, true)
-		byKey[concreteKey] = concrete
+		// Check coverage on the non-aliasing post-merge candidate so merging an untyped
+		// finding's aliases cannot cause a subcomponent-scoped baseline to suppress it.
+		candidate := concrete
+		candidate.Aliases = slices.Clone(concrete.Aliases)
+		mergeFindingFields(&candidate, emptyFinding, firstSeen[emptyKey] < firstSeen[concreteKey])
+		if len(baseStatements) > 0 && baselineCoversFinding(baseStatements, candidate) {
+			continue
+		}
+		byKey[concreteKey] = candidate
 		delete(byKey, emptyKey)
 	}
 	out := make([]Finding, 0, len(byKey))
@@ -487,11 +512,11 @@ func statementMatchesSubcomponent(stmt Statement, purl string) bool {
 		if len(prod.Subcomponents) > 0 {
 			hasSubcomponents = true
 		}
-		if prod.Identifiers != nil && prod.Identifiers.PURL == purl {
+		if purl != "" && prod.Identifiers != nil && prod.Identifiers.PURL == purl {
 			productMatch = true
 		}
 		for _, sub := range prod.Subcomponents {
-			if sub.Identifiers != nil && sub.Identifiers.PURL == purl {
+			if purl != "" && sub.Identifiers != nil && sub.Identifiers.PURL == purl {
 				return true
 			}
 		}
@@ -502,7 +527,36 @@ func statementMatchesSubcomponent(stmt Statement, purl string) bool {
 	return productMatch
 }
 
-func statementFromFinding(docID, ts string, f Finding, extraProducts []Component, disambiguateID bool) Statement {
+func uniqueStatementID(baseID, purl string, disambiguateID bool, used map[string]struct{}) string {
+	_, collides := used[baseID]
+	stmtID := baseID
+	if disambiguateID || collides {
+		if purl != "" {
+			const purlHashBytes = 4
+			sum := sha256.Sum256([]byte(purl))
+			stmtID = baseID + "-" + hex.EncodeToString(sum[:purlHashBytes])
+		} else if collides {
+			stmtID = baseID + "-untyped"
+		}
+	}
+	if _, exists := used[stmtID]; !exists {
+		return stmtID
+	}
+	for suffix := 2; ; suffix++ {
+		candidate := stmtID + "-" + strconv.Itoa(suffix)
+		if _, exists := used[candidate]; !exists {
+			return candidate
+		}
+	}
+}
+
+func statementFromFinding(
+	docID, ts string,
+	f Finding,
+	extraProducts []Component,
+	disambiguateID bool,
+	usedIDs map[string]struct{},
+) Statement {
 	products := mergeComponents(nil, extraProducts)
 	if len(products) == 0 && f.PackageURL != "" {
 		products = []Component{{Identifiers: &Identifiers{PURL: f.PackageURL}}}
@@ -518,12 +572,7 @@ func statementFromFinding(docID, ts string, f Finding, extraProducts []Component
 		notes += " during scan of " + f.ScanTarget
 	}
 
-	stmtID := docID + "#" + f.ID
-	if disambiguateID && f.PackageURL != "" {
-		const purlHashBytes = 4
-		sum := sha256.Sum256([]byte(f.PackageURL))
-		stmtID += "-" + hex.EncodeToString(sum[:purlHashBytes])
-	}
+	stmtID := uniqueStatementID(docID+"#"+f.ID, f.PackageURL, disambiguateID, usedIDs)
 
 	stmt := Statement{
 		ID: stmtID,

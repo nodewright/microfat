@@ -354,6 +354,9 @@ func captureAndVerifyLockedSnapshot(tx *Transaction, destPath string, initial *S
 		if (ok || tx.SrcFile != nil) && (!ok || dev != initial.Dev || ino != initial.Ino) {
 			return nil, fmt.Errorf("%w: locked destination %s no longer matches source descriptor", ErrSourceModified, destPath)
 		}
+		if destFi.Size() != initial.Size || !destFi.ModTime().Equal(initial.ModTime) {
+			return nil, fmt.Errorf("%w: locked destination %s was modified before lock acquisition", ErrSourceModified, destPath)
+		}
 	}
 	lockedSnap, err := TakeSourceSnapshot(snapFile, destPath)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/nodewright/microfat/internal/format"
@@ -60,7 +61,7 @@ func observeVariantWithOpener(
 	// Keep the caller's explicit destination visible even when it does not exist.
 	requestedDir := cacheDir
 	if requestedDir == "" {
-		requestedDir = os.Getenv(format.EnvCacheDir)
+		requestedDir = strings.TrimSpace(os.Getenv(format.EnvCacheDir))
 	}
 	if requestedDir != "" {
 		res.CachedPath = filepath.Join(filepath.Clean(requestedDir), entry.SHA256)

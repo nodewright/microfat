@@ -22,7 +22,7 @@ use microfat_stub_runtime::launcher::{
     as_extraction_source, try_prepare_extraction, SelectedIndex,
 };
 use microfat_stub_runtime::sha256_hw::FastSha256;
-use microfat_stub_runtime::v3_extract::{extract_source_to_fd, verify_source_integrity};
+use microfat_stub_runtime::v3_extract::{extract_source_to_fd_with_mmap, verify_source_integrity};
 
 pub(crate) fn resolve_trim_created_unix_from(
     raw_env: Option<&[u8]>,
@@ -441,17 +441,57 @@ pub fn trim_v3_to_fd(
     write_index_and_trailer(out_fd, &index_bytes, current_off)
 }
 
-fn ensure_output_size(out_fd: libc::c_int, size: u64) -> Result<(), String> {
+fn preallocate_output_with<F, T>(
+    size: u64,
+    mut do_fallocate: F,
+    mut do_ftruncate: T,
+) -> Result<bool, String>
+where
+    F: FnMut(libc::off_t) -> Result<(), i32>,
+    T: FnMut(libc::off_t) -> Result<(), i32>,
+{
     let off =
         libc::off_t::try_from(size).map_err(|_| String::from("output size overflows off_t"))?;
-    // SAFETY: `out_fd` is an open writable staging descriptor owned by this transaction.
-    if unsafe { libc::ftruncate(out_fd, off) } != 0 {
-        return Err(crate::errno_msg(
-            "ftruncate output file failed",
-            last_errno(),
-        ));
+    if off <= 0 {
+        return Ok(false);
     }
-    Ok(())
+    loop {
+        match do_fallocate(off) {
+            Ok(()) => return Ok(true),
+            Err(libc::EINTR) => continue,
+            Err(libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => break,
+            Err(err) => return Err(crate::errno_msg("fallocate output file failed", err)),
+        }
+    }
+    loop {
+        match do_ftruncate(off) {
+            Ok(()) => return Ok(false),
+            Err(libc::EINTR) => continue,
+            Err(err) => return Err(crate::errno_msg("ftruncate output file failed", err)),
+        }
+    }
+}
+
+fn preallocate_output_fd(out_fd: libc::c_int, size: u64) -> Result<bool, String> {
+    preallocate_output_with(
+        size,
+        |off| {
+            // SAFETY: `out_fd` is an open writable staging descriptor owned by this transaction.
+            if unsafe { libc::fallocate(out_fd, 0, 0, off) } == 0 {
+                Ok(())
+            } else {
+                Err(last_errno())
+            }
+        },
+        |off| {
+            // SAFETY: `out_fd` is an open writable staging descriptor owned by this transaction.
+            if unsafe { libc::ftruncate(out_fd, off) } == 0 {
+                Ok(())
+            } else {
+                Err(last_errno())
+            }
+        },
+    )
 }
 
 pub fn extract_v2_to_fd_with_limits(
@@ -470,9 +510,10 @@ pub fn extract_v2_to_fd_with_limits(
     let (budget, dict_cow) =
         try_prepare_extraction(&selected, cgroup_limits, src_fd, mapped, false)
             .map_err(String::from)?;
-    ensure_output_size(out_fd, variant.uncompressed_size)?;
+    let allow_mmap_dst = preallocate_output_fd(out_fd, variant.uncompressed_size)?;
     let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
-    extract_source_to_fd(src_fd, mapped, source, out_fd).map_err(String::from)
+    extract_source_to_fd_with_mmap(src_fd, mapped, source, out_fd, allow_mmap_dst)
+        .map_err(String::from)
 }
 
 pub fn extract_v2_to_fd(
@@ -498,9 +539,10 @@ pub fn extract_v3_to_fd_with_limits(
     let (budget, dict_cow) =
         try_prepare_extraction(&selected, cgroup_limits, src_fd, mapped, false)
             .map_err(String::from)?;
-    ensure_output_size(out_fd, variant.uncompressed_size)?;
+    let allow_mmap_dst = preallocate_output_fd(out_fd, variant.uncompressed_size)?;
     let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
-    extract_source_to_fd(src_fd, mapped, source, out_fd).map_err(String::from)
+    extract_source_to_fd_with_mmap(src_fd, mapped, source, out_fd, allow_mmap_dst)
+        .map_err(String::from)
 }
 
 pub fn extract_v3_to_fd(
@@ -1194,5 +1236,24 @@ mod tests {
         assert_eq!(std::fs::metadata(&out_bad_v3_path).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preallocate_output_disables_mmap_when_fallocate_unsupported_and_fails_on_enospc() {
+        assert_eq!(
+            preallocate_output_with(4096, |_| Ok(()), |_| unreachable!()),
+            Ok(true)
+        );
+        assert_eq!(
+            preallocate_output_with(4096, |_| Err(libc::EOPNOTSUPP), |_| Ok(())),
+            Ok(false)
+        );
+        assert_eq!(
+            preallocate_output_with(0, |_| unreachable!(), |_| unreachable!()),
+            Ok(false)
+        );
+        let enospc_err = preallocate_output_with(4096, |_| Err(libc::ENOSPC), |_| unreachable!())
+            .expect_err("ENOSPC from fallocate must fail without falling back to sparse ftruncate");
+        assert!(enospc_err.contains("fallocate"));
     }
 }

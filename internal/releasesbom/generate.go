@@ -111,14 +111,7 @@ func resolveConverterPath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := install.ValidateStagingParent(filepath.Dir(absPath)); err != nil {
-		return "", err
-	}
-	resolved, err := filepath.EvalSymlinks(absPath)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(resolved), nil
+	return install.ResolveTrustedExecutablePath(absPath)
 }
 
 func verifyConverter(path, operatingSystem, arch string) error {

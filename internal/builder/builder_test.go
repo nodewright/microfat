@@ -1341,3 +1341,187 @@ func TestBuildAndPack_RejectsUnsupportedFormatVersion(t *testing.T) {
 	})
 	require.ErrorIs(t, err, format.ErrUnsupportedVersion)
 }
+
+func TestCompressionOverrideInheritanceHardening(t *testing.T) {
+	t.Parallel()
+
+	// 1. Manifest {profile: size, level: standard} + CLI --profile latency clears zstd level.
+	p, a, l := codec.MergeCompressionOverrides("size", "", "standard", "latency", "", "")
+	require.Equal(t, "latency", p)
+	require.Empty(t, a)
+	require.Empty(t, l)
+	require.NoError(t, codec.ValidateCompression(p, a, l))
+
+	// 2. Manifest {profile: balanced, level: best} + CLI --compression zstd preserves "best".
+	p, a, l = codec.MergeCompressionOverrides("balanced", "", "best", "", "zstd", "")
+	require.Equal(t, "balanced", p)
+	require.Equal(t, "zstd", a)
+	require.Equal(t, "best", l)
+	require.NoError(t, codec.ValidateCompression(p, a, l))
+
+	// 3. Manifest root zstd/standard + per-variant lz4 clears inherited zstd level in LoadManifest.
+	yamlContent := `
+app_name: mixed-codec-app
+target_os: linux
+target_arch: amd64
+compression:
+  algorithm: zstd
+  level: standard
+variants:
+  - level: v1
+    compression:
+      algorithm: lz4
+  - level: v3
+`
+	manifestPath := filepath.Join(t.TempDir(), "microfat.yaml")
+	require.NoError(t, os.WriteFile(manifestPath, []byte(yamlContent), 0o600))
+	m, err := builder.LoadManifest(manifestPath)
+	require.NoError(t, err)
+
+	// 4. Explicit invalid per-variant override (--variant-compression v1=lz4:standard) fails upfront
+	// in BuildAndPack before Go compilation starts.
+	_, err = builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+		VariantCompression: map[string]pack.VariantCompressionOptions{
+			"v1": {Compression: "lz4:standard"},
+		},
+	})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "invalid compression options for variant v1")
+
+	// 5. Three-layer merge: manifest root algorithm=zstd + variant {profile: latency, level: standard}
+	// + CLI --variant-compression v1=lz4 clears the incompatible zstd level cleanly.
+	mThreeLayer := &builder.Manifest{
+		AppName:     "three-layer-app",
+		TargetOS:    testOSLinux,
+		TargetArch:  testArchAMD64,
+		Compression: &builder.CompressionConfig{Algorithm: "zstd"},
+		Variants: []builder.VariantConfig{
+			{
+				Level: "v1",
+				Compression: &builder.CompressionConfig{
+					Profile: "latency",
+					Level:   "standard",
+				},
+			},
+			{Level: "v3"},
+		},
+	}
+	packOpts := builder.AssemblePackOptionsForTest(
+		mThreeLayer, "stub", "out", "three-layer-app", nil,
+		builder.BuildOptions{
+			VariantCompression: map[string]pack.VariantCompressionOptions{
+				"v1": {Compression: testCodecLZ4},
+			},
+		},
+	)
+	require.Equal(t, testCodecLZ4, packOpts.VariantCompression["v1"].Compression)
+	require.Empty(t, packOpts.VariantCompression["v1"].Level)
+	require.True(t, packOpts.VariantCompression["v1"].ClearInheritedLevel)
+	require.NoError(t, codec.ValidateCompression(
+		packOpts.VariantCompression["v1"].Profile,
+		packOpts.VariantCompression["v1"].Compression,
+		packOpts.VariantCompression["v1"].Level,
+	))
+
+	// 6. Variant profile override when root algorithm keeps effective codec at zstd must NOT
+	// silently wipe a valid zstd-only variant level ("speed").
+	mKeepZstd := &builder.Manifest{
+		AppName:     "keep-zstd-level-app",
+		TargetOS:    testOSLinux,
+		TargetArch:  testArchAMD64,
+		Compression: &builder.CompressionConfig{Algorithm: codec.AlgorithmZstd},
+		Variants: []builder.VariantConfig{
+			{Level: "v1", Compression: &builder.CompressionConfig{Level: "speed"}},
+		},
+	}
+	keepOpts := builder.AssemblePackOptionsForTest(
+		mKeepZstd, "stub", "out", "keep-zstd-level-app", nil,
+		builder.BuildOptions{
+			VariantCompression: map[string]pack.VariantCompressionOptions{
+				"v1": {Profile: "latency"},
+			},
+		},
+	)
+	require.Equal(t, "speed", keepOpts.VariantCompression["v1"].Level)
+	require.False(t, keepOpts.VariantCompression["v1"].ClearInheritedLevel)
+
+	// 7. Root {algorithm: zstd, level: best} + variant {algorithm: zstd, level: speed}
+	// + CLI --variant-compression v1=lz4 must NOT resurrect root's "best" onto lz4.
+	mNoResurrect := &builder.Manifest{
+		AppName:     "no-resurrect-app",
+		TargetOS:    testOSLinux,
+		TargetArch:  testArchAMD64,
+		Compression: &builder.CompressionConfig{Algorithm: codec.AlgorithmZstd, Level: "best"},
+		Variants: []builder.VariantConfig{
+			{Level: "v1", Compression: &builder.CompressionConfig{Algorithm: codec.AlgorithmZstd, Level: "speed"}},
+			{Level: "v2", Compression: &builder.CompressionConfig{Algorithm: "zstd:speed"}},
+		},
+	}
+	noResurrectOpts := builder.AssemblePackOptionsForTest(
+		mNoResurrect, "stub", "out", "no-resurrect-app", nil,
+		builder.BuildOptions{
+			VariantCompression: map[string]pack.VariantCompressionOptions{
+				"v1": {Compression: testCodecLZ4},
+				"v2": {Compression: testCodecLZ4},
+			},
+		},
+	)
+	for _, lvl := range []string{"v1", "v2"} {
+		vc := noResurrectOpts.VariantCompression[lvl]
+		require.Equal(t, testCodecLZ4, vc.Compression)
+		require.Empty(t, vc.Level)
+		require.True(t, vc.ClearInheritedLevel)
+	}
+
+	// 8. Global CLI codec switch combined with matching --variant-compression must compare against
+	// the manifest's original root codec so incompatible manifest variant levels are cleared.
+	mGlobalAndVar := &builder.Manifest{
+		AppName:     "global-and-var-override-app",
+		TargetOS:    testOSLinux,
+		TargetArch:  testArchAMD64,
+		Compression: &builder.CompressionConfig{Algorithm: codec.AlgorithmZstd},
+		Variants: []builder.VariantConfig{
+			{Level: "v1", Compression: &builder.CompressionConfig{Level: "standard"}},
+		},
+	}
+	for _, targetCodec := range []string{codec.AlgorithmNone, testCodecLZ4} {
+		bothOpts := builder.AssemblePackOptionsForTest(
+			mGlobalAndVar, "stub", "out", "global-and-var-override-app", nil,
+			builder.BuildOptions{
+				Compression: targetCodec,
+				VariantCompression: map[string]pack.VariantCompressionOptions{
+					"v1": {Compression: targetCodec},
+				},
+			},
+		)
+		vc := bothOpts.VariantCompression["v1"]
+		require.Equal(t, targetCodec, vc.Compression)
+		require.Empty(t, vc.Level)
+		require.True(t, vc.ClearInheritedLevel)
+		require.NoError(t, codec.ValidateCompression(vc.Profile, vc.Compression, vc.Level))
+	}
+
+	// 9. ClearInheritedLevel also strips an inline :level from root algorithm when variant keeps root codec.
+	mInlineRoot := &builder.Manifest{
+		AppName:     "inline-root-clear-app",
+		TargetOS:    testOSLinux,
+		TargetArch:  testArchAMD64,
+		Compression: &builder.CompressionConfig{Profile: "size", Algorithm: codec.AlgorithmZstd + ":fastest"},
+		Variants:    []builder.VariantConfig{{Level: "v1"}},
+	}
+	clearInlineOpts := builder.AssemblePackOptionsForTest(
+		mInlineRoot, "stub", "out", "inline-root-clear-app", nil,
+		builder.BuildOptions{
+			VariantCompression: map[string]pack.VariantCompressionOptions{
+				"v1": {ClearInheritedLevel: true},
+			},
+		},
+	)
+	require.True(t, clearInlineOpts.VariantCompression["v1"].ClearInheritedLevel)
+	_, err = builder.BuildAndPack(t.Context(), mInlineRoot, builder.BuildOptions{
+		VariantCompression: map[string]pack.VariantCompressionOptions{
+			"v1": {ClearInheritedLevel: true},
+		},
+	})
+	require.ErrorContains(t, err, "output destination path")
+}

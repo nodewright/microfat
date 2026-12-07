@@ -1194,6 +1194,22 @@ func (c *v3VerifyBlockCache) decodeOrHit(
 	return raw, nil
 }
 
+func (c *v3VerifyBlockCache) releaseRemaining(extents []format.V3Extent) {
+	for _, ext := range extents {
+		if int(ext.BlockIdx) >= len(c.remRefs) {
+			continue
+		}
+		c.remRefs[ext.BlockIdx]--
+		if c.remRefs[ext.BlockIdx] <= 0 {
+			if cached, ok := c.entries[ext.BlockIdx]; ok {
+				delete(c.entries, ext.BlockIdx)
+				c.usedBytes -= int64(len(cached))
+			}
+			delete(c.errs, ext.BlockIdx)
+		}
+	}
+}
+
 func verifyV3VariantWithCache(
 	r io.ReaderAt,
 	v3 *format.V3Index,
@@ -1211,6 +1227,10 @@ func verifyV3VariantWithCache(
 	}
 	origHasher := sha256.New()
 	var emitted uint64
+	nextExtent := 0
+	defer func() {
+		cache.releaseRemaining(v.Extents[nextExtent:])
+	}()
 	for ei, ext := range v.Extents {
 		if int(ext.BlockIdx) >= len(v3.Blocks) {
 			res.Error = format.ErrInvalidV3Extent
@@ -1219,6 +1239,7 @@ func verifyV3VariantWithCache(
 		}
 		blk := v3.Blocks[ext.BlockIdx]
 		raw, dErr := cache.decodeOrHit(r, ext.BlockIdx, blk, blockDec, scratchBuf)
+		nextExtent = ei + 1
 		if dErr != nil {
 			res.Error = fmt.Errorf("decompressing block %d (extent %d): %w", ext.BlockIdx, ei, dErr)
 			res.ErrorString = res.Error.Error()

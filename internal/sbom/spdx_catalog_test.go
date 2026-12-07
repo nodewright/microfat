@@ -116,6 +116,27 @@ func TestSPDXRejectsUnattributedNodes(t *testing.T) {
 			require.ErrorContains(t, graph.ValidateAttribution(catalog), "unattributed")
 		})
 	}
+	for _, kind := range []string{"Agent", "Organization"} {
+		t.Run("unattributed_"+kind, func(t *testing.T) {
+			t.Parallel()
+			v := jsonObject(t, fixture(t, "archive.spdx.json"))
+			creationID := text(nodeOfType(t, v, "CreationInfo")["@id"])
+			node := Object{
+				"spdxId":       "urn:unattributed:" + kind,
+				"type":         kind,
+				"creationInfo": creationID,
+				"name":         "extra",
+			}
+			v["@graph"] = append(array(v["@graph"]), node)
+			doc := nodeOfType(t, v, "SpdxDocument")
+			doc["element"] = append(array(doc["element"]), node["spdxId"])
+			graph, err := ReadSPDX(jsonBytes(t, v))
+			require.NoError(t, err)
+			catalog, err := graph.Catalog()
+			require.NoError(t, err)
+			require.ErrorContains(t, graph.ValidateAttribution(catalog), "unattributed SPDX creator agent")
+		})
+	}
 }
 
 func TestSPDXLicenseEdgesMustDescribeComponents(t *testing.T) {
@@ -168,6 +189,26 @@ func TestSPDXCreatorIntegrity(t *testing.T) {
 		},
 		"wrong_preserved_creator_count": func(t *testing.T, v Object) {
 			replaceExtension(t, nodeOfType(t, v, "SpdxDocument"), "metadataTools", `{"components":[]}`)
+		},
+		"createdBy_references_non_agent_node": func(t *testing.T, v Object) {
+			node := nodeOfType(t, v, "CreationInfo")
+			node["createdBy"] = []any{nodeOfType(t, v, "Tool")["spdxId"]}
+		},
+		"createdBy_references_missing_local_node": func(t *testing.T, v Object) {
+			docID, ok := nodeOfType(t, v, "SpdxDocument")["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			node := nodeOfType(t, v, "CreationInfo")
+			node["createdBy"] = []any{docBase + "#SPDXRef-MissingCreator"}
+		},
+		"createdBy_references_missing_local_node_without_doc_fragment": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docNode["spdxId"] = docBase
+			node := nodeOfType(t, v, "CreationInfo")
+			node["createdBy"] = []any{docBase + "#SPDXRef-MissingCreator"}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

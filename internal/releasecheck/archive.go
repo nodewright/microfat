@@ -158,21 +158,24 @@ func extractArchiveFileToDisk(tr io.Reader, hdr *tar.Header, destPath string, is
 		SHA256: hex.EncodeToString(fileHasher.Sum(nil)),
 		Size:   written,
 	}
-	if bi, err := buildinfo.ReadFile(destPath); err == nil {
-		ef.BuildInfo = bi
-	}
-	if prov, err := format.ReadStubProvenance(destPath); err == nil {
-		ef.StubProvenance = prov
-	}
-	if efHeader, err := elf.Open(destPath); err == nil {
-		ef.ELFHeader = &efHeader.FileHeader
-		for _, prog := range efHeader.Progs {
-			if prog.Type == elf.PT_INTERP {
-				ef.HasInterp = true
-				break
-			}
+	if rf, openErr := os.Open(destPath); openErr == nil { // #nosec G304 -- destPath is inside private stagingDir
+		if bi, err := format.ReadBuildInfoBounded(rf); err == nil {
+			ef.BuildInfo = bi
 		}
-		_ = efHeader.Close()
+		if prov, err := format.ReadStubProvenanceFromReader(rf); err == nil {
+			ef.StubProvenance = prov
+		}
+		if efHeader, err := format.NewELFFileBounded(rf); err == nil {
+			ef.ELFHeader = &efHeader.FileHeader
+			for _, prog := range efHeader.Progs {
+				if prog.Type == elf.PT_INTERP {
+					ef.HasInterp = true
+					break
+				}
+			}
+			_ = efHeader.Close()
+		}
+		_ = rf.Close()
 	}
 	return ef, nil
 }
@@ -439,10 +442,11 @@ func decompressAndVerifyVariants(f *os.File, idx *format.Index, expectedTiers []
 			Data:             payloadBytes,
 		}
 
-		if bi, err := buildinfo.Read(bytes.NewReader(payloadBytes)); err == nil {
+		payloadReader := bytes.NewReader(payloadBytes)
+		if bi, err := format.ReadBuildInfoBounded(payloadReader); err == nil {
 			vf.BuildInfo = bi
 		}
-		if elfFile, err := elf.NewFile(bytes.NewReader(payloadBytes)); err == nil {
+		if elfFile, err := format.NewELFFileBounded(payloadReader); err == nil {
 			vf.ELFHeader = &elfFile.FileHeader
 			_ = elfFile.Close()
 		}
@@ -582,18 +586,9 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 		seenEntries[cleanName] = true
 
 		if cleanName == targetName {
-			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
-				return fmt.Errorf("target entry %s is not a regular file", targetName)
-			}
-			if hdr.Size < 0 {
-				return fmt.Errorf("target entry %s has negative size %d", targetName, hdr.Size)
-			}
-			if hdr.Size > maxSingleFileBytes {
-				return fmt.Errorf("target entry %s exceeds size limit (%d > %d)", targetName, hdr.Size, maxSingleFileBytes)
-			}
-			data := make([]byte, hdr.Size)
-			if _, err := io.ReadFull(tr, data); err != nil {
-				return fmt.Errorf("reading target entry %s: %w", targetName, err)
+			data, readErr := readBoundedTarEntry(tr, hdr, targetName)
+			if readErr != nil {
+				return readErr
 			}
 			matchedBytes = data
 			found = true
@@ -611,6 +606,28 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 		return err
 	}
 	return writeFileAtomicNoFollow(destPath, matchedBytes, execPerms)
+}
+
+func readBoundedTarEntry(tr io.Reader, hdr *tar.Header, targetName string) ([]byte, error) {
+	if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		return nil, fmt.Errorf("target entry %s is not a regular file", targetName)
+	}
+	if hdr.Size < 0 {
+		return nil, fmt.Errorf("target entry %s has negative size %d", targetName, hdr.Size)
+	}
+	if hdr.Size > maxSingleFileBytes {
+		return nil, fmt.Errorf("target entry %s exceeds size limit (%d > %d)", targetName, hdr.Size, maxSingleFileBytes)
+	}
+	// Stream incrementally instead of pre-allocating hdr.Size up front so a truncated
+	// crafted header claiming 250 MiB fails at EOF without allocating 250 MiB.
+	data, err := io.ReadAll(io.LimitReader(tr, hdr.Size))
+	if err != nil {
+		return nil, fmt.Errorf("reading target entry %s: %w", targetName, err)
+	}
+	if int64(len(data)) != hdr.Size {
+		return nil, fmt.Errorf("reading target entry %s: %w", targetName, io.ErrUnexpectedEOF)
+	}
+	return data, nil
 }
 
 func writeFileAtomicNoFollow(destPath string, data []byte, perm os.FileMode) error {
