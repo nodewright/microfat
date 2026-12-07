@@ -61,6 +61,9 @@ Use -o - to stream verified bytes directly to stdout for tools such as go versio
 			}
 
 			destPath := filepath.Clean(outputPath)
+			if err := rejectSameInputOutput(f, args[0], destPath); err != nil {
+				return err
+			}
 			if fi, sErr := os.Stat(destPath); sErr == nil && fi.IsDir() {
 				return fmt.Errorf("destination output path %q is a directory", destPath)
 			}
@@ -117,6 +120,10 @@ func selectExtractLevel(
 	policy microarch.Policy,
 ) (string, error) {
 	if targetLevel != "" {
+		if microarch.Rank(idx.TargetArch, targetLevel) < 0 {
+			return "", fmt.Errorf("invalid variant level %q for target architecture %s (available: %s)",
+				targetLevel, idx.TargetArch, strings.Join(idx.VariantLevels(), ", "))
+		}
 		entry, found := idx.FindVariant(targetLevel)
 		if !found {
 			return "", fmt.Errorf("variant level %q not found in binary manifest (available: %s)",
@@ -131,6 +138,32 @@ func selectExtractLevel(
 			err, strings.Join(idx.VariantLevels(), ", "))
 	}
 	return res.SelectedVariant, nil
+}
+
+// rejectSameInputOutput fails closed if destPath names or aliases the input bundle
+// (same path, equivalent path spelling, symlink, or hardlink).
+func rejectSameInputOutput(srcFile *os.File, srcPath, destPath string) error {
+	cleanSrc := filepath.Clean(srcPath)
+	cleanDest := filepath.Clean(destPath)
+	absSrc, srcAbsErr := filepath.Abs(cleanSrc)
+	absDest, destAbsErr := filepath.Abs(cleanDest)
+	if srcAbsErr == nil && destAbsErr == nil && absSrc == absDest {
+		return fmt.Errorf(
+			"destination output path %q resolves to the input bundle %q; specify a distinct -o path or -o -",
+			destPath, srcPath,
+		)
+	}
+	if srcFile != nil {
+		srcInfo, srcErr := srcFile.Stat()
+		destInfo, destErr := os.Stat(cleanDest)
+		if srcErr == nil && destErr == nil && os.SameFile(srcInfo, destInfo) {
+			return fmt.Errorf(
+				"destination output path %q aliases the input bundle %q; specify a distinct -o path or -o -",
+				destPath, srcPath,
+			)
+		}
+	}
+	return nil
 }
 
 func writeFileAtomicWithMode(destPath string, mode os.FileMode, populate func(*os.File) error) error {

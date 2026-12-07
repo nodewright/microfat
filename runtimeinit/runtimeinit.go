@@ -10,6 +10,7 @@ import (
 	json "encoding/json/v2"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -205,7 +206,7 @@ func AutoTune(opts ...Option) Result {
 	)
 	plan.ApplyCPUPolicy(cfg.cpuPolicy)
 	res.ConstrainingLimit = plan.ConstrainingLimit
-	resolveGOGCPlan(cfg, activeProfile, &plan)
+	resolveGOGCPlan(cfg, activeProfile, activeLiveHeap, &plan)
 	res.SkippedReason = plan.GOGCSkippedReason
 
 	// 4. Apply configured limits and GC settings
@@ -215,16 +216,32 @@ func AutoTune(opts ...Option) Result {
 	return res
 }
 
-func resolveGOGCPlan(cfg *config, activeProfile Profile, plan *cgroup.TuningPlan) {
+func resolveGOGCPlan(cfg *config, activeProfile Profile, activeLiveHeap int64, plan *cgroup.TuningPlan) {
 	// Environment values can be changed after runtime startup. When preserving
 	// an existing limit, query the runtime instead of trusting the environment.
-	if activeProfile == ProfileBatchETL && cfg.explicitGOGC == nil && getenvFunc("GOGC") == "" {
-		effectiveLimit := plan.GOMEMLIMITBytes
-		if getenvFunc("GOMEMLIMIT") != "" || plan.GOMEMLIMITStr == "" {
-			effectiveLimit = currentMemoryLimitFunc()
+	if cfg.explicitGOGC == nil && getenvFunc("GOGC") == "" {
+		switch activeProfile {
+		case ProfileBatchETL:
+			effectiveLimit := plan.GOMEMLIMITBytes
+			if getenvFunc("GOMEMLIMIT") != "" || plan.GOMEMLIMITStr == "" {
+				effectiveLimit = currentMemoryLimitFunc()
+			}
+			plan.ResolveBatchGOGC(effectiveLimit)
+		case ProfileAdaptive:
+			if getenvFunc("GOMEMLIMIT") != "" || plan.GOMEMLIMITStr == "" {
+				effectiveLimit := currentMemoryLimitFunc()
+				plan.GOGC = 0
+				plan.GOGCStr = ""
+				plan.GOGCApplied = false
+				if activeLiveHeap > 0 && effectiveLimit > 0 && effectiveLimit != math.MaxInt64 {
+					if gogc, ok := cgroup.CalculateAdaptiveGOGC(effectiveLimit, activeLiveHeap); ok {
+						plan.GOGC = gogc
+						plan.GOGCStr = strconv.Itoa(gogc)
+						plan.GOGCApplied = true
+					}
+				}
+			}
 		}
-		plan.ResolveBatchGOGC(effectiveLimit)
-
 	}
 
 	if cfg.explicitGOGC != nil {

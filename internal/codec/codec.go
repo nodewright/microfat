@@ -311,6 +311,54 @@ func ResolveCompression(profile, algorithm, level string, payloadSize int64) (Co
 	return c, targetLevel, nil
 }
 
+// ValidateCompression validates profile, algorithm (including any inline ":level"), and level
+// before compilation or packaging begins.
+func ValidateCompression(profile, algorithm, level string) error {
+	if profile != "" && strings.TrimSpace(profile) == "" {
+		return fmt.Errorf("%w: %q (expected %s, %s, or %s)",
+			ErrUnsupportedProfile, profile, ProfileLatency, ProfileBalanced, ProfileSize)
+	}
+	if algorithm != "" && strings.TrimSpace(algorithm) == "" {
+		return fmt.Errorf("%w: %q", ErrUnsupportedCodec, algorithm)
+	}
+	if level != "" && strings.TrimSpace(level) == "" {
+		return fmt.Errorf("%w: %q", ErrInvalidCompressionLevel, level)
+	}
+	c, resolvedLevel, err := ResolveCompression(profile, algorithm, level, 0)
+	if err != nil {
+		return err
+	}
+	if _, specLevel := ParseCompressionSpec(algorithm); specLevel != "" {
+		if err := ValidateLevel(c, specLevel); err != nil {
+			return err
+		}
+	}
+	return ValidateLevel(c, resolvedLevel)
+}
+
+// ValidateLevel verifies that level is accepted by codec c.
+func ValidateLevel(c Codec, level string) error {
+	if c == nil {
+		return ErrUnsupportedCodec
+	}
+	level = strings.TrimSpace(level)
+	switch typed := c.(type) {
+	case *ZstdCodec:
+		_, err := typed.MapLevel(level)
+		return err
+	case *LZ4Codec:
+		_, err := typed.MapLevel(level)
+		return err
+	case *NoneCodec:
+		if level != "" {
+			return fmt.Errorf("%w: codec %s does not accept compression level %q", ErrInvalidCompressionLevel, AlgorithmNone, level)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // ParseLevelInt parses an integer string or returns defaultVal if empty or unparseable.
 func ParseLevelInt(level string, defaultVal int) (int, error) {
 	trimmed := strings.TrimSpace(level)

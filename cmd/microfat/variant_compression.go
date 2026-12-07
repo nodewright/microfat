@@ -33,7 +33,7 @@ func parseVariantCompression(raw []string, arch string, levels []string) (map[st
 			return nil, fmt.Errorf("invalid --variant-compression %q: expected level=codec[:level] (e.g. v3=zstd:best)", item)
 		}
 		level := format.NormalizeVariant(key)
-		if microarch.Rank(arch, level) < 0 {
+		if microarch.Rank(arch, key) < 0 {
 			return nil, fmt.Errorf("invalid --variant-compression level %q for architecture %s", key, arch)
 		}
 		if !available[level] {

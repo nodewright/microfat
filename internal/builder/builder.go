@@ -62,6 +62,31 @@ type BuildResult struct {
 	VariantPGOApplied map[string]string // level -> pgo flag applied
 }
 
+func resolveEffectiveCompression(m *Manifest, opts BuildOptions) (profile, compression, level string) {
+	if m != nil && m.Compression != nil {
+		profile = m.Compression.Profile
+		compression = m.Compression.Algorithm
+		level = m.Compression.Level
+	}
+	if opts.Profile != "" {
+		profile = opts.Profile
+	}
+	if opts.Compression != "" {
+		overrideAlgo, inlineLevel := codec.ParseCompressionSpec(opts.Compression)
+		prevAlgo, _ := codec.ParseCompressionSpec(compression)
+		compression = opts.Compression
+		if inlineLevel != "" {
+			level = inlineLevel
+		} else if overrideAlgo != prevAlgo {
+			level = ""
+		}
+	}
+	if opts.CompressionLevel != "" {
+		level = opts.CompressionLevel
+	}
+	return profile, compression, level
+}
+
 func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 	if m == nil {
 		return ErrInvalidManifest
@@ -69,12 +94,21 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 	if opts.EnableDict && opts.DictProfitable {
 		return pack.ErrConflictingDictOptions
 	}
+	if opts.DictSize < 0 || opts.DictSize > codec.MaxDictSize {
+		return fmt.Errorf("invalid dictionary size %d: must be between 1 and %d bytes", opts.DictSize, codec.MaxDictSize)
+	}
 	if opts.FormatVersion == format.FormatVersion1 {
 		return fmt.Errorf("%w: Format v1 was removed in v0.4.0; use Format v2", format.ErrUnsupportedVersion)
 	}
 	if opts.FormatVersion != 0 && opts.FormatVersion != format.FormatVersion2 && opts.FormatVersion != format.FormatVersion3 {
 		return fmt.Errorf("%w: got version %d, expected %d or %d",
 			format.ErrUnsupportedVersion, opts.FormatVersion, format.FormatVersion2, format.FormatVersion3)
+	}
+	effProfile, effAlgo, effLevel := resolveEffectiveCompression(m, opts)
+	if effProfile != "" || effAlgo != "" || effLevel != "" {
+		if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
+			return fmt.Errorf("invalid compression options: %w", err)
+		}
 	}
 	return nil
 }
@@ -93,14 +127,16 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 	m = mOwned
 
 	finalOutput := opts.OutputPath
+	outputFromManifest := false
 	if finalOutput == "" {
 		finalOutput = m.Output
+		outputFromManifest = true
 	}
 	if finalOutput == "" {
 		return nil, errors.New("output destination path must be specified via manifest 'output' or CLI '--output'")
 	}
 	finalOutput = filepath.Clean(finalOutput)
-	if !filepath.IsAbs(finalOutput) && m.Dir != "" {
+	if outputFromManifest && !filepath.IsAbs(finalOutput) && m.Dir != "" {
 		finalOutput = filepath.Join(m.Dir, finalOutput)
 	}
 
@@ -234,7 +270,11 @@ func resolveVariantPGO(v VariantConfig, defaultPGO, manifestDir, pkgDir string) 
 		if _, err := os.Stat(resolved); err != nil {
 			return "", fmt.Errorf("%w for variant %s: %s", ErrProfileNotFound, v.Level, resolved)
 		}
-		return "-pgo=" + resolved, nil
+		absResolved, err := filepath.Abs(resolved)
+		if err != nil {
+			return "", fmt.Errorf("resolving PGO profile path for variant %s: %w", v.Level, err)
+		}
+		return "-pgo=" + absResolved, nil
 	}
 
 	// Fallback to top-level default_pgo
@@ -251,13 +291,21 @@ func resolveVariantPGO(v VariantConfig, defaultPGO, manifestDir, pkgDir string) 
 		if _, err := os.Stat(resolved); err != nil {
 			return "", fmt.Errorf("%w (default_pgo): %s", ErrProfileNotFound, resolved)
 		}
-		return "-pgo=" + resolved, nil
+		absResolved, err := filepath.Abs(resolved)
+		if err != nil {
+			return "", fmt.Errorf("resolving default PGO profile path: %w", err)
+		}
+		return "-pgo=" + absResolved, nil
 	}
 
 	// Fallback to default.pgo in package directory
 	pkgDefault := filepath.Join(pkgDir, defaultPGOFile)
 	if stat, err := os.Stat(pkgDefault); err == nil && !stat.IsDir() {
-		return "-pgo=" + pkgDefault, nil
+		absDefault, err := filepath.Abs(pkgDefault)
+		if err != nil {
+			return "", fmt.Errorf("resolving package default PGO profile path: %w", err)
+		}
+		return "-pgo=" + absDefault, nil
 	}
 
 	return pgoOffFlag, nil
@@ -472,15 +520,6 @@ func assemblePackOptions(
 	}
 
 	if m.Compression != nil {
-		if m.Compression.Profile != "" {
-			packOpts.Profile = m.Compression.Profile
-		}
-		if m.Compression.Algorithm != "" {
-			packOpts.Compression = m.Compression.Algorithm
-		}
-		if m.Compression.Level != "" {
-			packOpts.CompressionLevel = m.Compression.Level
-		}
 		if m.Compression.EnableDict {
 			packOpts.EnableDict = true
 		}
@@ -492,17 +531,15 @@ func assemblePackOptions(
 		}
 	}
 
-	if opts.Profile != "" {
-		packOpts.Profile = opts.Profile
+	effProfile, effCompression, effLevel := resolveEffectiveCompression(m, opts)
+	if effProfile != "" {
+		packOpts.Profile = effProfile
 	}
-	if opts.Compression != "" {
-		packOpts.Compression = opts.Compression
-		if _, inlineLevel := codec.ParseCompressionSpec(opts.Compression); inlineLevel != "" {
-			packOpts.CompressionLevel = inlineLevel
-		}
+	if effCompression != "" {
+		packOpts.Compression = effCompression
 	}
-	if opts.CompressionLevel != "" {
-		packOpts.CompressionLevel = opts.CompressionLevel
+	if effLevel != "" {
+		packOpts.CompressionLevel = effLevel
 	}
 	if opts.EnableDict {
 		packOpts.EnableDict = true

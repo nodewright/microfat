@@ -236,8 +236,9 @@ func TestVerifySeals(t *testing.T) {
 		}
 
 		obs, err := VerifySeals(testMockValidFD, adapter)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrSealsMismatch)
 		assert.False(t, obs.Matches)
+		assert.Equal(t, ErrSealsMismatch.Error(), obs.Error)
 	})
 
 	t.Run("apply seals failure", func(t *testing.T) {
@@ -288,6 +289,9 @@ func TestCheckExecutableMode(t *testing.T) {
 		obs, err := CheckExecutableMode(testMockValidFD, adapter)
 		require.NoError(t, err)
 		assert.True(t, obs.IsExecutable)
+		assert.True(t, obs.Mode.IsRegular(), "regular POSIX file must translate to regular Go os.FileMode")
+		assert.Equal(t, "-rwxrwxrwx", obs.Mode.String())
+		assert.Equal(t, "0777", obs.ModeOctal)
 	})
 
 	t.Run("non-executable mode 0666", func(t *testing.T) {
@@ -301,6 +305,30 @@ func TestCheckExecutableMode(t *testing.T) {
 		obs, err := CheckExecutableMode(testMockValidFD, adapter)
 		require.NoError(t, err)
 		assert.False(t, obs.IsExecutable)
+		assert.True(t, obs.Mode.IsRegular())
+		assert.Equal(t, "-rw-rw-rw-", obs.Mode.String())
+	})
+
+	t.Run("posix file types and special bits translated cleanly", func(t *testing.T) {
+		cases := []struct {
+			raw     uint32
+			regular bool
+			str     string
+		}{
+			{unix.S_IFREG | 0o700, true, "-rwx------"},
+			{unix.S_IFDIR | 0o755, false, "drwxr-xr-x"},
+			{unix.S_IFLNK | 0o777, false, "Lrwxrwxrwx"},
+			{unix.S_IFIFO | 0o644, false, "prw-r--r--"},
+			{unix.S_IFSOCK | 0o600, false, "Srw-------"},
+			{unix.S_IFBLK | 0o660, false, "Drw-rw----"},
+			{unix.S_IFCHR | 0o660, false, "Dcrw-rw----"},
+			{unix.S_IFREG | unix.S_ISUID | unix.S_ISGID | unix.S_ISVTX | 0o755, true, "ugtrwxr-xr-x"},
+		}
+		for _, tc := range cases {
+			mode := posixModeToFileMode(tc.raw)
+			assert.Equal(t, tc.regular, mode.IsRegular(), "raw=%#o", tc.raw)
+			assert.Equal(t, tc.str, mode.String(), "raw=%#o", tc.raw)
+		}
 	})
 
 	t.Run("fstat failure", func(t *testing.T) {

@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -391,8 +392,14 @@ func TestCheckMemfdSupport_Mocked(t *testing.T) {
 	})
 
 	t.Run("AdapterWithoutClose", func(t *testing.T) {
+		pipeR, pipeW, pipeErr := os.Pipe()
+		require.NoError(t, pipeErr)
+		defer func() { _ = pipeR.Close() }()
+		defer func() { _ = pipeW.Close() }()
+
+		mockFD := int(pipeR.Fd())
 		adapter := &memfd.SyscallAdapter{
-			MemfdCreate: func(name string, flags int) (int, error) { return 106, nil },
+			MemfdCreate: func(name string, flags int) (int, error) { return mockFD, nil },
 			Fstat: func(fd int, stat *unix.Stat_t) error {
 				stat.Mode = unix.S_IFREG | 0o700
 				return nil
@@ -403,12 +410,15 @@ func TestCheckMemfdSupport_Mocked(t *testing.T) {
 				}
 				return 0, nil
 			},
-			Close: nil, // Must not close arbitrary host FD
+			Close: nil, // Must not close arbitrary host FD when MemfdCreate is mocked
 		}
 
 		obs := CheckMemfdSupport(adapter)
 		assert.True(t, obs.Available)
 		assert.True(t, obs.Passed)
+
+		_, fdErr := unix.FcntlInt(uintptr(mockFD), unix.F_GETFD, 0)
+		require.NoError(t, fdErr, "mocked MemfdCreate with Close==nil must not call real unix.Close on host FD")
 	})
 
 	t.Run("CriticalRegression_ModeErrorWithSuccessfulSeals", func(t *testing.T) {
@@ -474,6 +484,28 @@ func TestCheckMemfdSupport_Mocked(t *testing.T) {
 		assert.False(t, obs.Passed)
 		assert.Equal(t, "seals", obs.Phase)
 		assert.Contains(t, obs.Status, "mandatory seals missing in readback")
+	})
+
+	t.Run("PartialAdapterClosesRealKernelMemfd", func(t *testing.T) {
+		capturedFD := -1
+		adapter := &memfd.SyscallAdapter{
+			// Leave MemfdCreate and Close nil so real kernel memfd_create and close run.
+			FcntlInt: func(fd uintptr, cmd int, arg int) (int, error) {
+				capturedFD = int(fd)
+				return -1, unix.EPERM
+			},
+		}
+
+		obs := CheckMemfdSupport(adapter)
+		if obs.Phase == "creation" {
+			t.Skipf("kernel memfd_create unavailable in test environment: %s", obs.Error)
+		}
+		require.GreaterOrEqual(t, capturedFD, 0)
+		assert.False(t, obs.Passed)
+		assert.Equal(t, "seals", obs.Phase)
+
+		_, err := unix.FcntlInt(uintptr(capturedFD), unix.F_GETFD, 0)
+		assert.ErrorIs(t, err, unix.EBADF, "partial adapter with Close==nil must still close real kernel memfd")
 	})
 }
 

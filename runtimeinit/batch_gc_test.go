@@ -82,3 +82,93 @@ func TestBatchGCEffectiveRuntimeCeiling(t *testing.T) {
 		})
 	}
 }
+
+func TestAdaptiveGCEffectiveRuntimeCeiling(t *testing.T) {
+	const (
+		oneGiB   = 1 << 30
+		tightMem = 256 << 20
+		midMem   = 288 << 20
+		liveHeap = 192 << 20
+	)
+	for _, tc := range []struct {
+		name        string
+		cgroupLimit int64
+		userLimit   string
+		activeLimit int64
+		wantApplied bool
+		wantGOGC    int
+	}{
+		{
+			name:        "explicit tighter GOMEMLIMIT overrides 1GiB cgroup",
+			cgroupLimit: oneGiB,
+			userLimit:   "256MiB",
+			activeLimit: tightMem,
+			wantApplied: true,
+			wantGOGC:    33, // round((256/192 - 1) * 100) vs 100 from 1GiB cgroup
+		},
+		{
+			name:        "explicit GOMEMLIMIT without cgroup limit",
+			cgroupLimit: 0,
+			userLimit:   "288MiB",
+			activeLimit: midMem,
+			wantApplied: true,
+			wantGOGC:    50, // round((288/192 - 1) * 100)
+		},
+		{
+			name:        "active programmatic SetMemoryLimit without cgroup or env",
+			cgroupLimit: 0,
+			userLimit:   "",
+			activeLimit: midMem,
+			wantApplied: true,
+			wantGOGC:    50,
+		},
+		{
+			name:        "explicit GOMEMLIMIT=off skips adaptive GOGC inside 1GiB cgroup",
+			cgroupLimit: oneGiB,
+			userLimit:   "off",
+			activeLimit: math.MaxInt64,
+			wantApplied: false,
+		},
+		{
+			name:        "no cgroup and unlimited runtime skips adaptive GOGC",
+			cgroupLimit: 0,
+			userLimit:   "",
+			activeLimit: math.MaxInt64,
+			wantApplied: false,
+		},
+		{
+			name:        "cgroup-derived limit without user GOMEMLIMIT",
+			cgroupLimit: oneGiB,
+			userLimit:   "",
+			activeLimit: math.MaxInt64,
+			wantApplied: true,
+			wantGOGC:    cgroup.AdaptiveMaxGOGC,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldProbe, oldCurrent := retainedExecutableMemoryFunc, currentMemoryLimitFunc
+			t.Cleanup(func() { retainedExecutableMemoryFunc, currentMemoryLimitFunc = oldProbe, oldCurrent })
+			retainedExecutableMemoryFunc = func() (int64, error) { return 0, nil }
+			currentMemoryLimitFunc = func() int64 { return tc.activeLimit }
+
+			env := map[string]string{
+				boundaryMemoryEnvironment: tc.userLimit,
+				"GOGC":                    "",
+			}
+			limits := &cgroup.Limits{CgroupVersion: cgroup.VersionV2, MemoryLimitBytes: tc.cgroupLimit, CPUs: 2}
+			withIsolatedEnv(t, env, limits, nil, func(_ *int64, _ *int, gc *int, _ *bytes.Buffer) {
+				res := AutoTune(
+					WithProfile(ProfileAdaptive),
+					WithLiveHeapEstimate(liveHeap),
+					WithCPUPolicy(CPUPolicyStatic),
+				)
+				require.Equal(t, tc.wantApplied, res.GOGCApplied)
+				if tc.wantApplied {
+					require.Equal(t, tc.wantGOGC, *gc)
+				} else {
+					require.Equal(t, -999, *gc, "GC setter must not run when adaptive limit is unlimited/non-positive")
+				}
+			})
+		})
+	}
+}

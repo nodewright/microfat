@@ -691,3 +691,30 @@ func TestTrainDictionaryLargeSamples(t *testing.T) {
 		})
 	}
 }
+
+type dummyValidationCodec struct{}
+
+func (dummyValidationCodec) Name() string                             { return "dummy" }
+func (dummyValidationCodec) Compress(io.Writer, []byte, string) error { return nil }
+func (dummyValidationCodec) Decompress(io.Writer, io.Reader, int64) error {
+	return nil
+}
+
+func TestValidateCompressionAndValidateLevel(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, codec.ValidateCompression(codec.ProfileBalanced, codec.AlgorithmZstd, "standard"))
+	require.NoError(t, codec.ValidateCompression("", "lz4:best", ""))
+	require.NoError(t, codec.ValidateCompression("", codec.AlgorithmNone, ""))
+
+	require.ErrorIs(t, codec.ValidateCompression("   ", "", ""), codec.ErrUnsupportedProfile)
+	require.ErrorIs(t, codec.ValidateCompression("", "   ", ""), codec.ErrUnsupportedCodec)
+	require.ErrorIs(t, codec.ValidateCompression("", codec.AlgorithmZstd, "   "), codec.ErrInvalidCompressionLevel)
+	require.ErrorIs(t, codec.ValidateCompression("bogus", "", ""), codec.ErrUnsupportedProfile)
+	require.ErrorIs(t, codec.ValidateCompression("", "zstd:bogus", "fast"), codec.ErrInvalidCompressionLevel)
+	require.ErrorIs(t, codec.ValidateCompression("", codec.AlgorithmNone, "best"), codec.ErrInvalidCompressionLevel)
+	require.ErrorIs(t, codec.ValidateCompression("", codec.AlgorithmLZ4, "bogus"), codec.ErrInvalidCompressionLevel)
+
+	require.ErrorIs(t, codec.ValidateLevel(nil, ""), codec.ErrUnsupportedCodec)
+	require.NoError(t, codec.ValidateLevel(dummyValidationCodec{}, "anything"))
+}

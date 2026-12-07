@@ -26,6 +26,9 @@ const (
 
 	// executePermissionMask is the bitmask for any execute permission (owner, group, or other).
 	executePermissionMask = 0o111
+
+	// posixPermMask extracts standard POSIX rwxrwxrwx permission bits.
+	posixPermMask = 0o777
 )
 
 // SyscallAdapter provides injectable syscall functions for testing and isolation.
@@ -58,11 +61,17 @@ func (a *SyscallAdapter) fstat(fd int, stat *unix.Stat_t) error {
 	return unix.Fstat(fd, stat)
 }
 
-func (a *SyscallAdapter) closeFD(fd int) error {
+// CloseFD closes fd using adapter.Close when set, falling back to unix.Close when
+// adapter is nil or adapter.Close is nil.
+func (a *SyscallAdapter) CloseFD(fd int) error {
 	if a != nil && a.Close != nil {
 		return a.Close(fd)
 	}
 	return unix.Close(fd)
+}
+
+func (a *SyscallAdapter) closeFD(fd int) error {
+	return a.CloseFD(fd)
 }
 
 // CreateExecutable attempts to create an anonymous executable memory file descriptor using
@@ -124,6 +133,36 @@ func GetSeals(fd int, adapter *SyscallAdapter) (int, error) {
 	return adapter.fcntlInt(uintptr(fd), unix.F_GET_SEALS, 0)
 }
 
+func posixModeToFileMode(raw uint32) os.FileMode {
+	mode := os.FileMode(raw & posixPermMask)
+	switch raw & unix.S_IFMT {
+	case unix.S_IFBLK:
+		mode |= os.ModeDevice
+	case unix.S_IFCHR:
+		mode |= os.ModeDevice | os.ModeCharDevice
+	case unix.S_IFDIR:
+		mode |= os.ModeDir
+	case unix.S_IFIFO:
+		mode |= os.ModeNamedPipe
+	case unix.S_IFLNK:
+		mode |= os.ModeSymlink
+	case unix.S_IFREG:
+		// Regular file carries no extra Go os.FileMode type bits.
+	case unix.S_IFSOCK:
+		mode |= os.ModeSocket
+	}
+	if raw&unix.S_ISGID != 0 {
+		mode |= os.ModeSetgid
+	}
+	if raw&unix.S_ISUID != 0 {
+		mode |= os.ModeSetuid
+	}
+	if raw&unix.S_ISVTX != 0 {
+		mode |= os.ModeSticky
+	}
+	return mode
+}
+
 // CheckExecutableMode inspects the file mode on fd using Fstat and reports if
 // executable permission bits are present.
 func CheckExecutableMode(fd int, adapter *SyscallAdapter) (ModeObservation, error) {
@@ -131,7 +170,7 @@ func CheckExecutableMode(fd int, adapter *SyscallAdapter) (ModeObservation, erro
 	if err := adapter.fstat(fd, &stat); err != nil {
 		return ModeObservation{}, err
 	}
-	mode := os.FileMode(stat.Mode)
+	mode := posixModeToFileMode(stat.Mode)
 	isExec := (stat.Mode & executePermissionMask) != 0
 	return ModeObservation{
 		Mode:         mode,
@@ -142,6 +181,8 @@ func CheckExecutableMode(fd int, adapter *SyscallAdapter) (ModeObservation, erro
 
 // VerifySeals applies the mandatory TargetSeals to fd and verifies via F_GET_SEALS
 // that the resulting mask contains all required seal bits.
+// Returns ErrSealsMismatch alongside the populated SealsObservation if any required
+// seal bit is missing in readback.
 func VerifySeals(fd int, adapter *SyscallAdapter) (SealsObservation, error) {
 	if err := ApplyTargetSeals(fd, adapter); err != nil {
 		return SealsObservation{
@@ -159,10 +200,15 @@ func VerifySeals(fd int, adapter *SyscallAdapter) (SealsObservation, error) {
 		}, fmt.Errorf("getting seals: %w", err)
 	}
 	matches := (seals & TargetSeals) == TargetSeals
-	return SealsObservation{
+	obs := SealsObservation{
 		TargetMask:   TargetSeals,
 		ObservedMask: seals,
 		Matches:      matches,
 		Supported:    true,
-	}, nil
+	}
+	if !matches {
+		obs.Error = ErrSealsMismatch.Error()
+		return obs, ErrSealsMismatch
+	}
+	return obs, nil
 }

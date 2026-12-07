@@ -389,9 +389,12 @@ func collectARM64Requirements(level string, features map[string]bool) bool {
 }
 
 func hostSupports(host Info, level string) bool {
+	rank := Rank(host.Arch, level)
+	if rank < 0 {
+		return false
+	}
 	if canonicalArch(host.Arch) != ArchARM64 {
-		rank := Rank(host.Arch, level)
-		return rank >= 0 && rank <= Rank(host.Arch, host.Level)
+		return rank <= Rank(host.Arch, host.Level)
 	}
 	required := make(map[string]bool)
 	if !collectARM64Requirements(Normalize(level), required) {
@@ -412,10 +415,8 @@ func TierSatisfies(arch, requiredTier, targetTier string) bool {
 	if arch != ArchAMD64 && arch != ArchARM64 {
 		return false
 	}
-	reqNorm := Normalize(requiredTier)
-	tgtNorm := Normalize(targetTier)
-	reqRank := Rank(arch, reqNorm)
-	tgtRank := Rank(arch, tgtNorm)
+	reqRank := Rank(arch, requiredTier)
+	tgtRank := Rank(arch, targetTier)
 	if reqRank < 0 || tgtRank < 0 {
 		return false
 	}
@@ -424,8 +425,8 @@ func TierSatisfies(arch, requiredTier, targetTier string) bool {
 	}
 	reqFeatures := make(map[string]bool)
 	tgtFeatures := make(map[string]bool)
-	_ = collectARM64Requirements(reqNorm, reqFeatures)
-	_ = collectARM64Requirements(tgtNorm, tgtFeatures)
+	_ = collectARM64Requirements(Normalize(requiredTier), reqFeatures)
+	_ = collectARM64Requirements(Normalize(targetTier), tgtFeatures)
 	for feat := range reqFeatures {
 		if !tgtFeatures[feat] {
 			return false
@@ -450,7 +451,7 @@ func selectCompatibleVariant(arch, hostLevel string, availableLevels []string, p
 	}
 
 	effectiveMaxRank, policyApplied, overrideReason := computeEffectiveMaxRank(arch, hostRank, policy)
-	disabledSet := buildDisabledSet(policy.DisabledVariants)
+	disabledSet := buildDisabledSet(arch, policy.DisabledVariants)
 	if len(disabledSet) > 0 && policyApplied == "" {
 		policyApplied = "disable_variants"
 		overrideReason = fmt.Sprintf("MICROFAT_DISABLE_VARIANTS=%s", strings.Join(policy.DisabledVariants, ","))
@@ -474,7 +475,7 @@ func selectCompatibleVariant(arch, hostLevel string, availableLevels []string, p
 
 func resolveForcedVariant(arch string, hostRank int, hostLevel string, availableLevels []string, forceLevel string) (PolicyResult, error) {
 	normForced := Normalize(forceLevel)
-	forcedRank := Rank(arch, normForced)
+	forcedRank := Rank(arch, forceLevel)
 	if forcedRank < 0 {
 		return PolicyResult{}, fmt.Errorf("%w: unknown variant level %q", ErrIncompatibleForcedVariant, forceLevel)
 	}
@@ -484,7 +485,7 @@ func resolveForcedVariant(arch string, hostRank int, hostLevel string, available
 	}
 
 	for _, lvl := range availableLevels {
-		if Normalize(lvl) == normForced {
+		if Rank(arch, lvl) >= 0 && Normalize(lvl) == normForced {
 			return PolicyResult{
 				SelectedVariant: lvl,
 				PolicyApplied:   "force_level",
@@ -499,7 +500,7 @@ func computeEffectiveMaxRank(arch string, hostRank int, policy Policy) (int, str
 	explicitMaxRank := -1
 	hasExplicitMax := false
 	if policy.MaxLevel != "" {
-		explicitMaxRank = Rank(arch, Normalize(policy.MaxLevel))
+		explicitMaxRank = Rank(arch, policy.MaxLevel)
 		hasExplicitMax = explicitMaxRank >= 0
 	}
 
@@ -518,9 +519,12 @@ func computeEffectiveMaxRank(arch string, hostRank int, policy Policy) (int, str
 	}
 }
 
-func buildDisabledSet(disabled []string) map[string]struct{} {
+func buildDisabledSet(arch string, disabled []string) map[string]struct{} {
 	disabledSet := make(map[string]struct{}, len(disabled))
 	for _, d := range disabled {
+		if Rank(arch, d) < 0 {
+			continue
+		}
 		disabledSet[Normalize(d)] = struct{}{}
 	}
 	return disabledSet
@@ -541,8 +545,8 @@ func filterAndRankCandidates(
 ) []variantCandidate {
 	candidates := make([]variantCandidate, 0, len(availableLevels))
 	for _, lvl := range availableLevels {
+		r := Rank(arch, lvl)
 		norm := Normalize(lvl)
-		r := Rank(arch, norm)
 		_, disabled := disabledSet[norm]
 		if !candidateAllowedByPolicy(r, hostRank, effectiveMaxRank, disabled) {
 			continue
@@ -562,93 +566,120 @@ func IsSupported(level string) bool {
 	return hostSupports(info, level)
 }
 
-// Normalize cleans up variant strings (e.g. "amd64_v3" -> "v3", "V3" -> "v3", "v8.0" -> "v8.0", "arm64-v8.2" -> "v8.2").
-func Normalize(level string) string {
+func splitArchPrefixAndLevel(level string) (prefixArch string, norm string) {
 	l := strings.ToLower(strings.TrimSpace(level))
 	l = strings.TrimPrefix(l, "linux_")
 	l = strings.TrimPrefix(l, "darwin_")
 	l = strings.TrimPrefix(l, "windows_")
-	l = strings.TrimPrefix(l, "amd64_")
-	l = strings.TrimPrefix(l, "amd64-")
-	l = strings.TrimPrefix(l, "arm64_")
-	l = strings.TrimPrefix(l, "arm64-")
-	l = strings.TrimPrefix(l, "x86_64_")
-	l = strings.TrimPrefix(l, "x86_64-")
-	l = strings.TrimPrefix(l, "x86-64_")
-	l = strings.TrimPrefix(l, "x86-64-")
-	l = strings.TrimPrefix(l, "aarch64_")
-	l = strings.TrimPrefix(l, "aarch64-")
+
+	for _, p := range []string{"amd64_", "amd64-", "x86_64_", "x86_64-", "x86-64_", "x86-64-"} {
+		if rest, ok := strings.CutPrefix(l, p); ok {
+			prefixArch = ArchAMD64
+			l = rest
+			break
+		}
+	}
+	if prefixArch == "" {
+		for _, p := range []string{"arm64_", "arm64-", "aarch64_", "aarch64-"} {
+			if rest, ok := strings.CutPrefix(l, p); ok {
+				prefixArch = ArchARM64
+				l = rest
+				break
+			}
+		}
+	}
 
 	if l == "" {
-		return "v1"
+		return prefixArch, ""
 	}
 	if !strings.HasPrefix(l, "v") {
 		l = "v" + l
 	}
-	return l
+	return prefixArch, l
 }
 
-// Rank maps a normalized level string to an integer rank for comparison.
-// Returns -1 if the level is unknown.
-//
-//revive:disable-next-line:cyclomatic Keep the static architecture rank mapping explicit; Revive counts default arms unlike gocyclo.
+// Normalize cleans up variant strings (e.g. "amd64_v3" -> "v3", "V3" -> "v3", "v8.0" -> "v8.0", "arm64-v8.2" -> "v8.2").
+// Empty, whitespace-only, or prefix-only strings return "" rather than coercing to "v1".
+func Normalize(level string) string {
+	_, norm := splitArchPrefixAndLevel(level)
+	return norm
+}
+
+// Rank maps a level string to an integer rank for arch.
+// Returns -1 if the level is empty, unknown, or carries a foreign architecture prefix.
 func Rank(arch, level string) int {
-	norm := Normalize(level)
-	switch strings.ToLower(arch) {
-	case ArchAMD64, "x86_64", "x86-64":
-		switch norm {
-		case AMD64v1:
-			return rankAMD64v1
-		case AMD64v2:
-			return rankAMD64v2
-		case AMD64v3:
-			return rankAMD64v3
-		case AMD64v4:
-			return rankAMD64v4
-		default:
-			return rankUnknown
-		}
-	case ArchARM64, "aarch64":
-		switch norm {
-		case ARM64v8_0:
-			return rankARM64v8_0
-		case ARM64v8_1:
-			return rankARM64v8_1
-		case ARM64v8_2:
-			return rankARM64v8_2
-		case ARM64v8_3:
-			return rankARM64v8_3
-		case ARM64v8_4:
-			return rankARM64v8_4
-		case ARM64v8_5:
-			return rankARM64v8_5
-		case ARM64v8_6:
-			return rankARM64v8_6
-		case ARM64v8_7:
-			return rankARM64v8_7
-		case ARM64v8_8:
-			return rankARM64v8_8
-		case ARM64v8_9:
-			return rankARM64v8_9
-		case ARM64v9_0:
-			return rankARM64v9_0
-		case ARM64v9_1:
-			return rankARM64v9_1
-		case ARM64v9_2:
-			return rankARM64v9_2
-		case ARM64v9_3:
-			return rankARM64v9_3
-		case ARM64v9_4:
-			return rankARM64v9_4
-		case ARM64v9_5:
-			return rankARM64v9_5
-		default:
-			return rankUnknown
-		}
+	prefixArch, norm := splitArchPrefixAndLevel(level)
+	if norm == "" {
+		return rankUnknown
+	}
+	targetArch := canonicalArch(arch)
+	if prefixArch != "" && prefixArch != targetArch {
+		return rankUnknown
+	}
+	switch targetArch {
+	case ArchAMD64:
+		return rankAMD64(norm)
+	case ArchARM64:
+		return rankARM64(norm)
 	default:
 		if norm == "v1" {
 			return rankBaseline
 		}
+		return rankUnknown
+	}
+}
+
+func rankAMD64(norm string) int {
+	switch norm {
+	case AMD64v1:
+		return rankAMD64v1
+	case AMD64v2:
+		return rankAMD64v2
+	case AMD64v3:
+		return rankAMD64v3
+	case AMD64v4:
+		return rankAMD64v4
+	default:
+		return rankUnknown
+	}
+}
+
+//revive:disable-next-line:cyclomatic Keep the static ARM64 rank table explicit.
+func rankARM64(norm string) int {
+	switch norm {
+	case ARM64v8_0:
+		return rankARM64v8_0
+	case ARM64v8_1:
+		return rankARM64v8_1
+	case ARM64v8_2:
+		return rankARM64v8_2
+	case ARM64v8_3:
+		return rankARM64v8_3
+	case ARM64v8_4:
+		return rankARM64v8_4
+	case ARM64v8_5:
+		return rankARM64v8_5
+	case ARM64v8_6:
+		return rankARM64v8_6
+	case ARM64v8_7:
+		return rankARM64v8_7
+	case ARM64v8_8:
+		return rankARM64v8_8
+	case ARM64v8_9:
+		return rankARM64v8_9
+	case ARM64v9_0:
+		return rankARM64v9_0
+	case ARM64v9_1:
+		return rankARM64v9_1
+	case ARM64v9_2:
+		return rankARM64v9_2
+	case ARM64v9_3:
+		return rankARM64v9_3
+	case ARM64v9_4:
+		return rankARM64v9_4
+	case ARM64v9_5:
+		return rankARM64v9_5
+	default:
 		return rankUnknown
 	}
 }

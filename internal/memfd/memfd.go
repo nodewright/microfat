@@ -9,6 +9,10 @@ import (
 // or unsupported environments.
 var ErrUnsupported = errors.New("memfd operations are unsupported on this platform")
 
+// ErrSealsMismatch is returned by VerifySeals when F_GET_SEALS succeeds but does not
+// report all mandatory TargetSeals bits.
+var ErrSealsMismatch = errors.New("mandatory seals missing in readback")
+
 // CreateResult captures the metadata and descriptor returned from an executable memfd creation attempt.
 type CreateResult struct {
 	// FD is the owned file descriptor on success, or -1 on error.
