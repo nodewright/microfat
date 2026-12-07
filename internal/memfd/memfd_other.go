@@ -21,6 +21,14 @@ type SyscallAdapter struct {
 	Close       func(fd int) error
 }
 
+// CloseFD invokes adapter.Close when set, otherwise returns ErrUnsupported on non-Linux platforms.
+func (a *SyscallAdapter) CloseFD(fd int) error {
+	if a != nil && a.Close != nil {
+		return a.Close(fd)
+	}
+	return ErrUnsupported
+}
+
 // CreateExecutable returns ErrUnsupported on non-Linux platforms.
 func CreateExecutable(name string, adapter *SyscallAdapter) (CreateResult, error) {
 	return CreateResult{FD: -1}, ErrUnsupported

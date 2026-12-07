@@ -3,11 +3,11 @@
 package lifecycle
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/nodewright/microfat/internal/memfd"
-	"golang.org/x/sys/unix"
 )
 
 // MemfdSupportObservation records the outcome of host memfd prerequisite checks.
@@ -64,13 +64,9 @@ func CheckMemfdSupport(adapter *memfd.SyscallAdapter) MemfdSupportObservation {
 	}
 
 	defer func() {
-		if adapter != nil {
-			if adapter.Close != nil {
-				_ = adapter.Close(res.FD)
-			}
-			return
+		if adapter == nil || adapter.Close != nil || adapter.MemfdCreate == nil {
+			_ = adapter.CloseFD(res.FD)
 		}
-		_ = unix.Close(res.FD)
 	}()
 
 	obs.CreationStrategy = res.CreationStrategy()
@@ -119,7 +115,7 @@ func CheckMemfdSupport(adapter *memfd.SyscallAdapter) MemfdSupportObservation {
 		obs.Passed = false
 		obs.Phase = "seals"
 		obs.Execution = ExecutionNotTested
-		if sealsErr != nil {
+		if sealsErr != nil && !errors.Is(sealsErr, memfd.ErrSealsMismatch) {
 			obs.Cause = sealsErr
 			obs.Error = sealsErr.Error()
 			obs.ErrorMessage = sealsErr.Error()
@@ -134,6 +130,7 @@ func CheckMemfdSupport(adapter *memfd.SyscallAdapter) MemfdSupportObservation {
 				obs.Hint = "memfd creation and sealing succeeded, but seal verification (F_GET_SEALS) failed. Check kernel status or security policies."
 			}
 		} else {
+			obs.Cause = memfd.ErrSealsMismatch
 			obs.Operation = "get_seals"
 			obs.Status = "Seal verification failed (mandatory seals missing in readback)"
 			obs.Error = "mandatory seals missing in readback"

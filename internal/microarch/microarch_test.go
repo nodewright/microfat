@@ -700,12 +700,35 @@ func TestNormalizeAndRank(t *testing.T) {
 		{"aarch64_v9.0", "v9.0"},
 		{"arm64-v8.2", "v8.2"},
 		{"aarch64-v9.2", "v9.2"},
-		{"", "v1"},
+		{"", ""},
+		{"   ", ""},
+		{"amd64_", ""},
+		{"arm64-", ""},
+		{"linux_", ""},
 	}
 	for _, p := range prefixes {
 		norm := Normalize(p.input)
 		if norm != p.expected {
 			t.Errorf("Normalize(%q) = %q, expected %q", p.input, norm, p.expected)
+		}
+	}
+
+	// Foreign architecture prefixes and empty/prefix-only strings must fail ranking (#687).
+	for _, bad := range []struct{ arch, level string }{
+		{ArchAMD64, ""},
+		{ArchAMD64, "   "},
+		{ArchAMD64, "amd64_"},
+		{ArchAMD64, "arm64_v3"},
+		{ArchAMD64, "arm64-v1"},
+		{ArchAMD64, "aarch64_v3"},
+		{ArchARM64, ""},
+		{ArchARM64, "arm64_"},
+		{ArchARM64, "amd64_v8.0"},
+		{ArchARM64, "x86_64_v8.2"},
+		{ArchARM64, "x86-64-v9.0"},
+	} {
+		if got := Rank(bad.arch, bad.level); got != -1 {
+			t.Errorf("Rank(%q, %q) = %d, expected -1", bad.arch, bad.level, got)
 		}
 	}
 
@@ -1341,6 +1364,9 @@ func TestTierSatisfies(t *testing.T) {
 		{"arm64 v9.0 satisfies v9.1", ArchARM64, ARM64v9_0, ARM64v9_1, true},
 		{"unknown required tier rejected", ArchAMD64, "unknown_tier", "v1", false},
 		{"unknown target tier rejected", ArchARM64, ARM64v8_0, "unknown_tier", false},
+		{"foreign arm64 prefix rejected on amd64", ArchAMD64, "arm64_v1", "arm64_v3", false},
+		{"foreign amd64 prefix rejected on arm64", ArchARM64, "amd64_v8.0", "arm64_v8.2", false},
+		{"foreign target prefix rejected on amd64", ArchAMD64, "v1", "aarch64-v3", false},
 		{"unsupported arch rejected", "mips64", "v1", "v1", false},
 	}
 	for _, tc := range cases {
@@ -1350,5 +1376,25 @@ func TestTierSatisfies(t *testing.T) {
 				t.Fatalf("TierSatisfies(%q, %q, %q) = %v, want %v", tc.arch, tc.required, tc.target, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHostSupportsRejectsForeignArchPrefix(t *testing.T) {
+	t.Parallel()
+
+	armHost := Info{Arch: ArchARM64, Level: ARM64v8_0, Features: arm64RequirementsMap[ARM64v8_0].RequiredFeatures}
+	if hostSupports(armHost, "amd64_v8.0") {
+		t.Fatalf("expected arm64 hostSupports to reject foreign prefix amd64_v8.0")
+	}
+	if !hostSupports(armHost, "arm64_v8.0") {
+		t.Fatalf("expected arm64 hostSupports to accept matching prefix arm64_v8.0")
+	}
+
+	amdHost := Info{Arch: ArchAMD64, Level: AMD64v3}
+	if hostSupports(amdHost, "arm64_v1") {
+		t.Fatalf("expected amd64 hostSupports to reject foreign prefix arm64_v1")
+	}
+	if !hostSupports(amdHost, "amd64_v2") {
+		t.Fatalf("expected amd64 hostSupports to accept matching prefix amd64_v2")
 	}
 }

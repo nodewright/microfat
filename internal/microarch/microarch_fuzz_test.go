@@ -25,10 +25,12 @@ func FuzzVariantLevelParsing(f *testing.F) {
 	f.Fuzz(func(t *testing.T, level string) {
 		norm := microarch.Normalize(level)
 		if norm == "" {
-			t.Fatalf("Normalize(%q) produced empty string", level)
+			if microarch.Rank(microarch.ArchAMD64, level) != -1 || microarch.Rank(microarch.ArchARM64, level) != -1 {
+				t.Fatalf("empty normalized level %q ranked as valid", level)
+			}
 		}
-		_ = microarch.Rank(microarch.ArchAMD64, norm)
-		_ = microarch.Rank(microarch.ArchARM64, norm)
+		_ = microarch.Rank(microarch.ArchAMD64, level)
+		_ = microarch.Rank(microarch.ArchARM64, level)
 		_ = microarch.IsSupported(level)
 		_ = microarch.Compare(microarch.ArchAMD64, level, "v1")
 		_ = microarch.Compare(microarch.ArchARM64, level, "v8.0")

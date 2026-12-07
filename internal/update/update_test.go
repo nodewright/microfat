@@ -428,3 +428,41 @@ func TestCapabilityAfterActivation(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionsValidateStagingCosignAndPinUpFront(t *testing.T) {
+	t.Parallel()
+	validPin := strings.Repeat("a", 64)
+	validCases := []Options{
+		{Staging: "/tmp/microfat-stage"},
+		{Cosign: "/usr/local/bin/cosign", CosignSHA256: validPin},
+	}
+	for _, tc := range validCases {
+		require.NoError(t, tc.Validate())
+	}
+
+	invalidCases := []struct {
+		name string
+		opts Options
+	}{
+		{name: "relative staging", opts: Options{Staging: "relative/stage"}},
+		{name: "unclean staging", opts: Options{Staging: "/tmp/a/../stage"}},
+		{name: "relative cosign", opts: Options{Cosign: "relative/cosign", CosignSHA256: validPin}},
+		{name: "unclean cosign", opts: Options{Cosign: "/usr/bin/../cosign", CosignSHA256: validPin}},
+		{name: "short sha256", opts: Options{Cosign: "/usr/bin/cosign", CosignSHA256: "deadbeef"}},
+		{name: "uppercase sha256", opts: Options{Cosign: "/usr/bin/cosign", CosignSHA256: strings.ToUpper(validPin)}},
+		{name: "non-hex sha256", opts: Options{Cosign: "/usr/bin/cosign", CosignSHA256: strings.Repeat("z", 64)}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Error(t, tc.opts.Validate())
+		})
+	}
+
+	// Ensure Run fails before invoking the remote release client even when current == target.
+	service, _, client, _, _ := updateFixture(t)
+	client.target = service.version
+	_, err := service.Run(t.Context(), Options{Staging: "relative/bad"})
+	require.Error(t, err)
+	assert.Empty(t, client.calls, "invalid options must fail before calling remote release client")
+}

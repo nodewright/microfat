@@ -422,7 +422,7 @@ func validateOptions(opts *Options) error {
 			return fmt.Errorf("%w: variant level must not be empty", ErrInvalidVariant)
 		}
 		normLvl := format.NormalizeVariant(lvl)
-		if microarch.Rank(opts.TargetArch, normLvl) < 0 {
+		if microarch.Rank(opts.TargetArch, lvl) < 0 {
 			return fmt.Errorf("%w: unrecognized or invalid microarchitecture level %q for arch %s",
 				ErrInvalidVariant, lvl, opts.TargetArch)
 		}
@@ -446,7 +446,7 @@ func validateOptions(opts *Options) error {
 			return fmt.Errorf("%w: variant compression level must not be empty", ErrInvalidVariant)
 		}
 		normLvl := format.NormalizeVariant(lvl)
-		if microarch.Rank(opts.TargetArch, normLvl) < 0 {
+		if microarch.Rank(opts.TargetArch, lvl) < 0 {
 			return fmt.Errorf("%w: unrecognized or invalid variant compression level %q for arch %s",
 				ErrInvalidVariant, lvl, opts.TargetArch)
 		}
@@ -484,6 +484,9 @@ func validateStubForFormat(opts *Options) error {
 func validateDictionaryAndFormatOptions(opts *Options) error {
 	if opts.EnableDict && opts.DictProfitable {
 		return ErrConflictingDictOptions
+	}
+	if opts.DictSize < 0 || opts.DictSize > codec.MaxDictSize {
+		return fmt.Errorf("invalid dictionary size %d: must be between 1 and %d bytes", opts.DictSize, codec.MaxDictSize)
 	}
 	if opts.MaxSpoolBytes < 0 {
 		return fmt.Errorf("%w: negative max spool bytes %d", ErrSpoolBudgetExceeded, opts.MaxSpoolBytes)

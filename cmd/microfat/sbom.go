@@ -61,6 +61,12 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 			}
 			defer func() { _ = f.Close() }()
 
+			if outputPath != "-" {
+				if sameErr := rejectSameInputOutput(f, args[0], destPath); sameErr != nil {
+					return sameErr
+				}
+			}
+
 			_, bi, err := pack.InspectBuildInfo(f, fileSize)
 			if err != nil {
 				return fmt.Errorf("inspecting fat binary for SBOM: %w", err)

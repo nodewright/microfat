@@ -1940,8 +1940,9 @@ func TestNormalizeVariant(t *testing.T) {
 		input    string
 		expected string
 	}{
-		{input: "", expected: "v1"},
-		{input: "  ", expected: "v1"},
+		{input: "", expected: ""},
+		{input: "  ", expected: ""},
+		{input: "amd64_", expected: ""},
 		{input: "v1", expected: "v1"},
 		{input: "v2", expected: "v2"},
 		{input: "v3", expected: "v3"},

@@ -150,7 +150,7 @@ func extractGoTierFromBuildInfo(info *debug.BuildInfo, targetArch string) (tier 
 			raw = defaultAMD64BuildTier
 		}
 		norm := format.NormalizeVariant(raw)
-		if microarch.Rank(arch, norm) < 0 {
+		if microarch.Rank(arch, raw) < 0 {
 			return "", false, false, fmt.Errorf("invalid GOAMD64 setting %q", raw)
 		}
 		return norm, false, false, nil
@@ -316,7 +316,7 @@ func validateStubNoteCompatibility(kv map[string]string, targetArch string, leve
 	}
 	if baseTier := kv["baseline_tier"]; baseTier != "" {
 		norm := format.NormalizeVariant(baseTier)
-		if microarch.Rank(arch, norm) < 0 {
+		if microarch.Rank(arch, baseTier) < 0 {
 			return fmt.Errorf("%w: stub provenance note invalid baseline_tier %q for %s", ErrInvalidELF, baseTier, arch)
 		}
 		for _, lvl := range levels {

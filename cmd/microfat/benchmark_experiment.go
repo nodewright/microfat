@@ -104,14 +104,22 @@ func newExperimentRunCmd() *cobra.Command {
 }
 
 func newExperimentGateCmd() *cobra.Command {
-	var input, calibrationPath string
-	policy := ci.DefaultPolicy()
+	var (
+		input             string
+		calibrationPath   string
+		startupCalibrated bool
+		startupFloorNS    float64
+	)
 	cmd := &cobra.Command{Use: "gate --input <bundle>", Short: "Evaluate coarse base/head regression policy", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if calibrationPath != "" && (cmd.Flags().Changed("startup-calibrated") || cmd.Flags().Changed("startup-floor-ns")) {
+				return errors.New("--calibration cannot be combined with --startup-calibrated or --startup-floor-ns")
+			}
 			exp, err := report.ReadBundle(input)
 			if err != nil {
 				return err
 			}
+			policy := ci.DefaultPolicy()
 			if calibrationPath != "" {
 				data, err := report.ReadBounded(calibrationPath)
 				if err != nil {
@@ -125,6 +133,13 @@ func newExperimentGateCmd() *cobra.Command {
 				policy, reason = calibration.Policy(exp)
 				if _, err := fmt.Fprintln(cmd.OutOrStdout(), "Startup calibration:", reason); err != nil {
 					return err
+				}
+			} else {
+				if cmd.Flags().Changed("startup-calibrated") {
+					policy.Calibrated = startupCalibrated
+				}
+				if cmd.Flags().Changed("startup-floor-ns") {
+					policy.StartupFloorNS = startupFloorNS
 				}
 			}
 			comparisons, err := compare.Revisions(exp)
@@ -153,8 +168,8 @@ func newExperimentGateCmd() *cobra.Command {
 		}}
 	cmd.Flags().StringVar(&input, "input", "", "Verified paired base/head evidence bundle")
 	cmd.Flags().StringVar(&calibrationPath, "calibration", "", "Trusted base revision calibration policy")
-	cmd.Flags().BoolVar(&policy.Calibrated, "startup-calibrated", false, "Enable a previously calibrated startup threshold")
-	cmd.Flags().Float64Var(&policy.StartupFloorNS, "startup-floor-ns", 0, "Absolute startup regression floor from no-change calibration")
+	cmd.Flags().BoolVar(&startupCalibrated, "startup-calibrated", false, "Enable a previously calibrated startup threshold")
+	cmd.Flags().Float64Var(&startupFloorNS, "startup-floor-ns", 0, "Absolute startup regression floor from no-change calibration")
 	return cmd
 }
 

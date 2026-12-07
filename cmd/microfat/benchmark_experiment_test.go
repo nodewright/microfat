@@ -110,3 +110,40 @@ func TestExperimentRunCommand(t *testing.T) {
 		require.Error(t, cmd.Execute())
 	}
 }
+
+func TestExperimentGateCalibrationConflictAndIsolation(t *testing.T) {
+	t.Parallel()
+	bundle := cliExperiment(t)
+	calPath := filepath.Join(t.TempDir(), "cal.json")
+	calJSON := `{"schema_version":1,"base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","startup_floor_ns":1000}`
+	require.NoError(t, os.WriteFile(calPath, []byte(calJSON), 0o600))
+
+	// --calibration combined with explicit --startup-calibrated or --startup-floor-ns must fail.
+	for _, extra := range [][]string{
+		{"--startup-calibrated"},
+		{"--startup-floor-ns", "500"},
+	} {
+		cmd := newExperimentGateCmd()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		args := append([]string{experimentInputFlag, bundle, "--calibration", calPath}, extra...)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "--calibration cannot be combined")
+	}
+
+	// Reusing the same gate command instance must not leak policy state across invocations.
+	gateCmd := newExperimentGateCmd()
+	gateCmd.SetOut(io.Discard)
+	gateCmd.SetErr(io.Discard)
+	gateCmd.SetArgs([]string{experimentInputFlag, bundle, "--startup-calibrated"})
+	require.Error(t, gateCmd.Execute(), "calibrated without floor must fail")
+	// Explicit --startup-floor-ns without --calibration exercises the floor branch cleanly.
+	require.NoError(t, gateCmd.Flags().Set("startup-calibrated", "false"))
+	gateCmd.SetArgs([]string{experimentInputFlag, bundle, "--startup-floor-ns", "1000000"})
+	require.NoError(t, gateCmd.Execute(), "explicit startup floor on clean bundle must succeed")
+	// Reset flag value cleanly to verify policy is freshly built inside RunE.
+	gateCmd.SetArgs([]string{experimentInputFlag, bundle})
+	require.NoError(t, gateCmd.Execute(), "default policy on clean bundle must succeed after prior failure")
+}

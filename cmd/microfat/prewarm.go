@@ -69,6 +69,9 @@ func parsePrewarmLimit(raw string, present bool) (pack.PrewarmOptions, error) {
 }
 
 func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error {
+	if cmd.Flags().Changed("level") && strings.TrimSpace(opts.targetLevel) == "" {
+		return errors.New("flag --level cannot be empty")
+	}
 	admission, err := parsePrewarmLimit(opts.maxPayloadBytes, cmd.Flags().Changed("max-payload-bytes"))
 	if err != nil {
 		return err
@@ -143,10 +146,14 @@ func (opts *prewarmCommandOptions) selectLevels(idx *format.Index) ([]string, er
 	case opts.allVariants:
 		return idx.VariantLevels(), nil
 	case opts.targetLevel != "":
-		if _, found := idx.FindVariant(opts.targetLevel); !found {
+		if microarch.Rank(idx.TargetArch, opts.targetLevel) < 0 {
+			return nil, fmt.Errorf("invalid variant level %q for target architecture %s", opts.targetLevel, idx.TargetArch)
+		}
+		entry, found := idx.FindVariant(opts.targetLevel)
+		if !found {
 			return nil, fmt.Errorf("variant level %q not found in binary manifest", opts.targetLevel)
 		}
-		return []string{opts.targetLevel}, nil
+		return []string{entry.Level}, nil
 	default:
 		selected, err := microarch.SelectVariantForHost(
 			idx.TargetArch, microarch.Detect(), idx.VariantLevels(), microarch.ReadPolicyFromEnv())

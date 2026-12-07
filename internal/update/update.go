@@ -3,10 +3,14 @@ package update
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/nodewright/microfat/internal/builder"
 	"github.com/nodewright/microfat/internal/install"
@@ -40,6 +44,20 @@ func (o Options) Validate() error {
 	}
 	if o.Check && (o.AllowDowngrade || o.System || o.Staging != "" || o.Cosign != "" || o.CosignSHA256 != "") {
 		return errors.New("--check cannot use mutation-only flags")
+	}
+	for _, p := range []struct{ name, value string }{
+		{"--staging-dir", o.Staging},
+		{"--cosign", o.Cosign},
+	} {
+		if p.value != "" && (!filepath.IsAbs(p.value) || filepath.Clean(p.value) != p.value) {
+			return fmt.Errorf("%s must be a clean absolute path", p.name)
+		}
+	}
+	if o.CosignSHA256 != "" {
+		digest, err := hex.DecodeString(o.CosignSHA256)
+		if err != nil || len(digest) != sha256.Size || o.CosignSHA256 != strings.ToLower(o.CosignSHA256) {
+			return errors.New("--cosign-sha256 must be a lowercase 64-character hex SHA-256 digest")
+		}
 	}
 	return nil
 }

@@ -428,6 +428,9 @@ when unset, trim preserves the source binary's creation timestamp.`,
 					return errors.New("destination output path cannot be empty")
 				}
 			}
+			if err := validateTrimFlags(cmd, targetLevel, maxLevel); err != nil {
+				return err
+			}
 
 			metaPolicy, err := lifecycle.ParsePolicy(metadataPolicyStr)
 			if err != nil {
@@ -455,36 +458,9 @@ when unset, trim preserves the source binary's creation timestamp.`,
 				return fmt.Errorf("reading binary manifest: %w", err)
 			}
 
-			policy := microarch.ReadPolicyFromEnv()
-			if targetLevel != "" {
-				policy.ForceLevel = targetLevel
-			}
-			if maxLevel != "" {
-				policy.MaxLevel = maxLevel
-			}
-			if disabledVariants != "" {
-				for v := range strings.SplitSeq(disabledVariants, ",") {
-					v = strings.TrimSpace(v)
-					if v != "" {
-						policy.DisabledVariants = append(policy.DisabledVariants, v)
-					}
-				}
-			}
-			if policyName != "" {
-				policy.Name = strings.ToLower(strings.TrimSpace(policyName))
-			}
-
-			hostInfo := microarch.Detect()
-			var policyRes microarch.PolicyResult
-			var selErr error
-			if targetLevel != "" {
-				// Explicit trimming transforms an artifact; it does not execute it on this host.
-				policyRes, selErr = microarch.SelectVariantWithPolicy(idx.TargetArch, targetLevel, idx.VariantLevels(), policy)
-			} else {
-				policyRes, selErr = microarch.SelectVariantForHost(idx.TargetArch, hostInfo, idx.VariantLevels(), policy)
-			}
-			if selErr != nil {
-				return fmt.Errorf("selecting optimal variant with policy: %w", selErr)
+			policyRes, err := resolveTrimTargetLevel(cmd, idx, targetLevel, maxLevel, disabledVariants, policyName)
+			if err != nil {
+				return err
 			}
 			targetLevel = policyRes.SelectedVariant
 
@@ -624,20 +600,20 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 				return err
 			}
 			flags.CreatedUnix = epoch
-			if err := validateEmptyStubFlags(cmd, flags); err != nil {
+			if err := validatePackBuildFlags(cmd, flags); err != nil {
 				return err
-			}
-			if err := validateFormatVersionFlag(cmd, flags.FormatVersion); err != nil {
-				return err
-			}
-			if flags.EnableDict && flags.DictProfitable {
-				return pack.ErrConflictingDictOptions
 			}
 			if flags.SkipELFValidation {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
 					"[microfat] Warning: ELF platform, architecture and declared ABI validation explicitly skipped via --skip-elf-validation")
 			}
-			if flags.ManifestPath != "" {
+			if cmd.Flags().Changed("manifest") {
+				if strings.TrimSpace(flags.ManifestPath) == "" {
+					return errors.New("flag --manifest cannot be empty")
+				}
+				if err := rejectConflictingDirectPackFlags(cmd); err != nil {
+					return err
+				}
 				return runManifestPack(cmd, flags, rawCompression)
 			}
 			return runDirectPack(cmd, flags, appName, targetOS, targetArch, rawVariants, rawCompression)
@@ -672,6 +648,116 @@ func explicitFormatVersion(cmd *cobra.Command, version int) int {
 		return version
 	}
 	return 0
+}
+
+func validateTrimFlags(cmd *cobra.Command, targetLevel, maxLevel string) error {
+	if cmd.Flags().Changed("level") {
+		if strings.TrimSpace(targetLevel) == "" {
+			return errors.New("flag --level cannot be empty")
+		}
+		if cmd.Flags().Changed("max-level") || cmd.Flags().Changed("disable-variants") || cmd.Flags().Changed("policy") {
+			return errors.New("flag --level cannot be combined with --max-level, --disable-variants, or --policy")
+		}
+	}
+	if cmd.Flags().Changed("max-level") && strings.TrimSpace(maxLevel) == "" {
+		return errors.New("flag --max-level cannot be empty")
+	}
+	return nil
+}
+
+func resolveTrimTargetLevel(
+	cmd *cobra.Command,
+	idx *format.Index,
+	targetLevel, maxLevel, disabledVariants, policyName string,
+) (microarch.PolicyResult, error) {
+	policy := microarch.ReadPolicyFromEnv()
+	if targetLevel != "" {
+		policy.ForceLevel = targetLevel
+	}
+	if maxLevel != "" {
+		if cmd.Flags().Changed("max-level") && microarch.Rank(idx.TargetArch, maxLevel) < 0 {
+			return microarch.PolicyResult{}, fmt.Errorf("invalid --max-level %q for target architecture %s", maxLevel, idx.TargetArch)
+		}
+		policy.MaxLevel = maxLevel
+	}
+	if disabledVariants != "" {
+		for v := range strings.SplitSeq(disabledVariants, ",") {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				policy.DisabledVariants = append(policy.DisabledVariants, v)
+			}
+		}
+	}
+	if policyName != "" {
+		policy.Name = strings.ToLower(strings.TrimSpace(policyName))
+	}
+
+	var (
+		policyRes microarch.PolicyResult
+		selErr    error
+	)
+	if targetLevel != "" {
+		// Explicit trimming transforms an artifact; it does not execute it on this host.
+		policyRes, selErr = microarch.SelectVariantWithPolicy(idx.TargetArch, targetLevel, idx.VariantLevels(), policy)
+	} else {
+		policyRes, selErr = microarch.SelectVariantForHost(idx.TargetArch, microarch.Detect(), idx.VariantLevels(), policy)
+	}
+	if selErr != nil {
+		return microarch.PolicyResult{}, fmt.Errorf("selecting optimal variant with policy: %w", selErr)
+	}
+	return policyRes, nil
+}
+
+func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
+	if flags.Profile != "" {
+		opts.Profile = flags.Profile
+	}
+	if flags.Compression != "" {
+		opts.Compression = flags.Compression
+		if _, inlineLevel := codec.ParseCompressionSpec(flags.Compression); inlineLevel != "" {
+			opts.CompressionLevel = inlineLevel
+		}
+	}
+	if flags.CompressionLevel != "" {
+		opts.CompressionLevel = flags.CompressionLevel
+	}
+	if flags.EnableDict {
+		opts.EnableDict = flags.EnableDict
+	}
+	if flags.DictProfitable {
+		opts.DictProfitable = flags.DictProfitable
+	}
+	if flags.DictSize > 0 {
+		opts.DictSize = flags.DictSize
+	}
+	if flags.FormatVersion != 0 {
+		opts.FormatVersion = flags.FormatVersion
+	}
+}
+
+func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) error {
+	if err := validateEmptyStubFlags(cmd, flags); err != nil {
+		return err
+	}
+	if err := validateFormatVersionFlag(cmd, flags.FormatVersion); err != nil {
+		return err
+	}
+	if flags.EnableDict && flags.DictProfitable {
+		return pack.ErrConflictingDictOptions
+	}
+	if cmd.Flags().Changed("dict-size") && (flags.DictSize <= 0 || flags.DictSize > codec.MaxDictSize) {
+		return fmt.Errorf("flag --dict-size must be between 1 and %d bytes (got %d)", codec.MaxDictSize, flags.DictSize)
+	}
+	return nil
+}
+
+func rejectConflictingDirectPackFlags(cmd *cobra.Command) error {
+	for _, name := range []string{"name", "os", "arch", "variant"} {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("flag --manifest cannot be combined with direct-pack flag --%s", name)
+		}
+	}
+	return nil
 }
 
 func validateFormatVersionFlag(cmd *cobra.Command, version int) error {
@@ -750,6 +836,9 @@ func runDirectPack(
 	if err != nil {
 		return err
 	}
+	if err := codec.ValidateCompression(flags.Profile, flags.Compression, flags.CompressionLevel); err != nil {
+		return fmt.Errorf("invalid compression options: %w", err)
+	}
 	actualStubPath, err := builder.ResolveStubWithOptions(builder.ResolveStubOptions{
 		CLIStub:    flags.StubPath,
 		CLIProfile: flags.StubProfile,
@@ -789,30 +878,7 @@ func runDirectPack(
 	opts.ABIReportCallback = func(report *pack.ArtifactABIReport) {
 		artifactABIReport = report
 	}
-	if flags.Profile != "" {
-		opts.Profile = flags.Profile
-	}
-	if flags.Compression != "" {
-		opts.Compression = flags.Compression
-		if _, inlineLevel := codec.ParseCompressionSpec(flags.Compression); inlineLevel != "" {
-			opts.CompressionLevel = inlineLevel
-		}
-	}
-	if flags.CompressionLevel != "" {
-		opts.CompressionLevel = flags.CompressionLevel
-	}
-	if flags.EnableDict {
-		opts.EnableDict = flags.EnableDict
-	}
-	if flags.DictProfitable {
-		opts.DictProfitable = flags.DictProfitable
-	}
-	if flags.DictSize > 0 {
-		opts.DictSize = flags.DictSize
-	}
-	if flags.FormatVersion != 0 {
-		opts.FormatVersion = flags.FormatVersion
-	}
+	applyDirectPackFlags(&opts, flags)
 	opts.WarnFunc = func(format string, args ...any) {
 		var msg string
 		if len(args) == 0 {
@@ -894,14 +960,8 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 				return err
 			}
 			flags.CreatedUnix = epoch
-			if err := validateEmptyStubFlags(cmd, flags); err != nil {
+			if err := validatePackBuildFlags(cmd, flags); err != nil {
 				return err
-			}
-			if err := validateFormatVersionFlag(cmd, flags.FormatVersion); err != nil {
-				return err
-			}
-			if flags.EnableDict && flags.DictProfitable {
-				return pack.ErrConflictingDictOptions
 			}
 			if flags.SkipELFValidation {
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),

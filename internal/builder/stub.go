@@ -277,13 +277,28 @@ func emitStubBypassNotice(warnFunc func(format string, args ...any), stubPath st
 //  6. Returns ErrStubNotFound with an explanatory error.
 //
 // Implicit repository-relative lookups (such as bin/microfat-stub or ../bin/microfat-stub) are strictly forbidden.
-func validateStubOptions(opts ResolveStubOptions) error {
-	if opts.CLIProfile != "" && opts.CLIProfile != StubProfileFull && opts.CLIProfile != StubProfileMinimal {
-		return fmt.Errorf("%w: %q (expected %q or %q)", ErrInvalidStubProfile, opts.CLIProfile, StubProfileFull, StubProfileMinimal)
+func normalizeStubProfile(profile string) (string, error) {
+	if profile == "" {
+		return "", nil
 	}
-	if opts.ManifestProfile != "" && opts.ManifestProfile != StubProfileFull && opts.ManifestProfile != StubProfileMinimal {
-		return fmt.Errorf("%w: %q (expected %q or %q)", ErrInvalidStubProfile, opts.ManifestProfile, StubProfileFull, StubProfileMinimal)
+	p := strings.ToLower(strings.TrimSpace(profile))
+	if p != StubProfileFull && p != StubProfileMinimal {
+		return "", fmt.Errorf("%w: %q (expected %q or %q)", ErrInvalidStubProfile, profile, StubProfileFull, StubProfileMinimal)
 	}
+	return p, nil
+}
+
+func validateStubOptions(opts *ResolveStubOptions) error {
+	cliProfile, err := normalizeStubProfile(opts.CLIProfile)
+	if err != nil {
+		return err
+	}
+	manifestProfile, err := normalizeStubProfile(opts.ManifestProfile)
+	if err != nil {
+		return err
+	}
+	opts.CLIProfile = cliProfile
+	opts.ManifestProfile = manifestProfile
 	return nil
 }
 
@@ -306,7 +321,7 @@ func discoverCompanionStub(companionName, targetArch, effectiveProfile string) (
 // ResolveStubWithOptions resolves the launcher stub path honoring stub profiles,
 // explicit overrides, companion discovery, and candidate validation.
 func ResolveStubWithOptions(opts ResolveStubOptions) (string, error) {
-	if err := validateStubOptions(opts); err != nil {
+	if err := validateStubOptions(&opts); err != nil {
 		return "", err
 	}
 

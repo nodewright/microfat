@@ -152,7 +152,7 @@ func ValidateManifest(m *Manifest) error {
 		return ErrEmptyManifest
 	}
 
-	if err := validateCompressionConfig(m.Compression, "manifest root"); err != nil {
+	if err := validateCompressionConfig(m.Compression, nil, "manifest root"); err != nil {
 		return err
 	}
 	if m.FormatVersion == format.FormatVersion1 {
@@ -181,11 +181,11 @@ func ValidateManifest(m *Manifest) error {
 		}
 
 		normLevel := microarch.Normalize(levelTrimmed)
-		if microarch.Rank(m.TargetArch, normLevel) < 0 {
+		if microarch.Rank(m.TargetArch, levelTrimmed) < 0 {
 			return fmt.Errorf("%w: %q is not a valid level for %s", ErrInvalidVariantLevel, v.Level, m.TargetArch)
 		}
 
-		if err := validateCompressionConfig(v.Compression, fmt.Sprintf("variant %s", normLevel)); err != nil {
+		if err := validateCompressionConfig(v.Compression, m.Compression, fmt.Sprintf("variant %s", normLevel)); err != nil {
 			return err
 		}
 
@@ -199,26 +199,30 @@ func ValidateManifest(m *Manifest) error {
 	return validateTargetEnvironment(m)
 }
 
-func validateCompressionConfig(c *CompressionConfig, contextStr string) error {
+func validateCompressionConfig(c, inherited *CompressionConfig, contextStr string) error {
 	if c == nil {
 		return nil
 	}
 	if c.EnableDict && c.DictProfitable {
 		return fmt.Errorf("%w: %w in %s", ErrInvalidManifest, pack.ErrConflictingDictOptions, contextStr)
 	}
-	if c.Profile != "" {
-		p := strings.ToLower(strings.TrimSpace(c.Profile))
-		switch p {
-		case codec.ProfileLatency, codec.ProfileBalanced, codec.ProfileSize:
-		default:
-			return fmt.Errorf("%w: invalid compression profile %q in %s", ErrInvalidManifest, c.Profile, contextStr)
+	if c.DictSize < 0 || c.DictSize > codec.MaxDictSize {
+		return fmt.Errorf("%w: invalid compression.dict_size %d in %s (must be between 1 and %d)",
+			ErrInvalidManifest, c.DictSize, contextStr, codec.MaxDictSize)
+	}
+	effProfile := c.Profile
+	effAlgo := c.Algorithm
+	effLevel := c.Level
+	if inherited != nil {
+		if effProfile == "" {
+			effProfile = inherited.Profile
+		}
+		if effAlgo == "" {
+			effAlgo = inherited.Algorithm
 		}
 	}
-	if c.Algorithm != "" {
-		algo, _ := codec.ParseCompressionSpec(c.Algorithm)
-		if _, err := codec.Get(algo); err != nil {
-			return fmt.Errorf("%w: invalid compression algorithm %q in %s: %v", ErrInvalidManifest, c.Algorithm, contextStr, err)
-		}
+	if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
+		return fmt.Errorf("%w: invalid compression configuration in %s: %w", ErrInvalidManifest, contextStr, err)
 	}
 	return nil
 }
