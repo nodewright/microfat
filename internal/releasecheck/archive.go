@@ -406,8 +406,9 @@ func decompressAndVerifyVariants(f *os.File, idx *format.Index, expectedTiers []
 			if err != nil {
 				return fmt.Errorf("getting codec %s: %w", v.Compression, err)
 			}
-			secReader := io.NewSectionReader(f, v.Offset, v.CompressedSize)
-			decompErr = codec.DecompressWithOptionalDict(c, mw, secReader, v.UncompressedSize, dictBytes)
+			decompErr = codec.DecompressSectionWithOptionalDict(
+				c, mw, f, v.Offset, v.CompressedSize, v.UncompressedSize, dictBytes,
+			)
 		}
 		if decompErr != nil {
 			return fmt.Errorf("decompressing variant %s: %w", v.Level, decompErr)

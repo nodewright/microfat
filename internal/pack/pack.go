@@ -801,9 +801,10 @@ func VerifyBinary(r io.ReaderAt, totalSize int64) (*format.Index, []Verification
 			continue
 		}
 
-		secReader := io.NewSectionReader(r, v.Offset, v.CompressedSize)
 		hasher := sha256.New()
-		if err := codec.DecompressWithOptionalDict(c, hasher, secReader, v.UncompressedSize, dictBytes); err != nil {
+		if err := codec.DecompressSectionWithOptionalDict(
+			c, hasher, r, v.Offset, v.CompressedSize, v.UncompressedSize, dictBytes,
+		); err != nil {
 			res.Error = fmt.Errorf("decompressing variant payload: %w", err)
 			res.ErrorString = res.Error.Error()
 			results = append(results, res)
@@ -982,8 +983,9 @@ func PrewarmVariantWithDict(
 		if lookupErr != nil {
 			return fmt.Errorf("lookup codec %q for %s: %w", entry.Compression, entry.Level, lookupErr)
 		}
-		secReader := io.NewSectionReader(r, entry.Offset, entry.CompressedSize)
-		return codec.DecompressWithOptionalDict(c, w, secReader, entry.UncompressedSize, dict)
+		return codec.DecompressSectionWithOptionalDict(
+			c, w, r, entry.Offset, entry.CompressedSize, entry.UncompressedSize, dict,
+		)
 	})
 }
 
