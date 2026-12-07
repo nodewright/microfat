@@ -1398,3 +1398,28 @@ func TestHostSupportsRejectsForeignArchPrefix(t *testing.T) {
 		t.Fatalf("expected amd64 hostSupports to accept matching prefix amd64_v2")
 	}
 }
+
+func TestHostSupportsUsesAMD64PolicyAndFallback(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		host  Info
+		level string
+		want  bool
+	}{
+		{"amd64 v3 supports v2", Info{Arch: ArchAMD64, Level: "v3"}, "v2", true},
+		{"amd64 v3 rejects v4", Info{Arch: ArchAMD64, Level: "v3"}, "v4", false},
+		{"amd64 rejects foreign arm64 level", Info{Arch: ArchAMD64, Level: "v4"}, "arm64_v8.0", false},
+		{"amd64 invalid host rejects v1", Info{Arch: ArchAMD64, Level: "invalid"}, "v1", false},
+		{"fallback arch baseline v1 supported", Info{Arch: "riscv64", Level: "v1"}, "v1", true},
+		{"fallback arch unknown rejected", Info{Arch: "riscv64", Level: "v1"}, "v2", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := hostSupports(tc.host, tc.level); got != tc.want {
+				t.Fatalf("hostSupports(%+v, %q) = %v, want %v", tc.host, tc.level, got, tc.want)
+			}
+		})
+	}
+}

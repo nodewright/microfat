@@ -41,7 +41,7 @@ if [[ "${ma_out}" != "${expected_ma}" ]]; then
 fi
 
 codec_out="$(z3 formal/smt/lz4_zstd_bounds.smt2)"
-expected_codec=$'sat\nunsat\nunsat\nsat\nunsat'
+expected_codec=$'sat\nunsat\nunsat\nsat\nunsat\nsat\nunsat\nunsat'
 if [[ "${codec_out}" != "${expected_codec}" ]]; then
     printf 'Unexpected Z3 output for formal/smt/lz4_zstd_bounds.smt2:\n%s\n' "${codec_out}" >&2
     exit 1
@@ -93,4 +93,4 @@ if [[ "${v3_mut_out}" == "${expected_v3}" ]]; then
     exit 1
 fi
 
-printf 'Z3 %s verified Format v2 (4), cgroup (10), microarch DAG (5), codec bounds (5), and Format v3 (5) + mutants.\n' "${z3_ver}"
+printf 'Z3 %s verified Format v2 (4), cgroup (10), microarch DAG (5), codec bounds (8), and Format v3 (5) + mutants.\n' "${z3_ver}"

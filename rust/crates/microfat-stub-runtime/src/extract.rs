@@ -987,7 +987,18 @@ pub fn check_extraction_budget(
 
     let (decoder_i64, zstd_max_window) = match variant.compression {
         Compression::None => (NONE_COPY_ALLOWANCE, MAX_ZSTD_WINDOW),
-        Compression::Lz4 => (LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW),
+        Compression::Lz4 => {
+            let extra_compressed = if mapped_variant_slice(mapped, variant).is_none() {
+                i64::try_from(variant.compressed_size)
+                    .map_err(|_| "compressed payload size overflows i64")?
+            } else {
+                0
+            };
+            let lz4_allowance = LZ4_DECODER_ALLOWANCE
+                .checked_add(extra_compressed)
+                .ok_or("extraction memory budget overflow")?;
+            (lz4_allowance, MAX_ZSTD_WINDOW)
+        }
         Compression::Zstd => {
             let inspected_win = inspect_zstd_frame_window(self_fd, mapped, variant)?;
             let bounded_win = match compute_extraction_zstd_max_window(
@@ -1296,6 +1307,60 @@ mod tests {
         assert!(
             check_extraction_budget(Some(limits), -1, None, &variant, None, false).is_ok(),
             "cache materialization keeps static effective ceiling"
+        );
+    }
+
+    #[test]
+    fn check_extraction_budget_accounts_for_compressed_lz4_when_unmapped() {
+        const MB: u64 = 1024 * 1024;
+        let variant = SelectedVariant {
+            level: b"v3",
+            offset: 0,
+            compressed_size: 30 * MB,
+            uncompressed_size: 40 * MB,
+            sha256: [0; 32],
+            compression: Compression::Lz4,
+            rank: 3,
+        };
+        let limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some((130 * MB) as i64),
+            memory_high: None,
+            effective_memory_limit: Some((130 * MB) as i64),
+            live_memfd_ceiling: None,
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+        // Non-mmap LZ4 reads `compressed_size` (30 MiB) into RAM while holding `full_dst` (40 MiB):
+        // 40 + 30 + 12.03 + 64 = 146.03 MiB > 130 MiB -> must refuse before allocation.
+        let err = check_extraction_budget(Some(limits), -1, None, &variant, None, false)
+            .expect_err("unmapped LZ4 must account for simultaneous compressed + uncompressed RAM");
+        assert_eq!(err, "estimated extraction memory exceeds cgroup ceiling");
+
+        // When a mapped view covers the variant slice, only uncompressed + allowance + headroom is needed:
+        // 40 + 12.03 + 64 = 116.03 MiB <= 130 MiB -> must be admitted.
+        // SAFETY: static NUL-terminated string passed to `libc::memfd_create`.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"microfat-lz4-map-budget".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let fd = crate::io::OwnedFd::from_raw(raw_fd);
+        // SAFETY: `fd` is an open owned memfd descriptor; sizing to `compressed_size` creates sparse pages.
+        assert_eq!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), (30 * MB) as libc::off_t) },
+            0
+        );
+        let mapped = MappedFile::try_map_fd(fd.as_raw_fd(), 30 * MB).expect("mmap sparse memfd");
+        assert!(
+            check_extraction_budget(
+                Some(limits),
+                fd.as_raw_fd(),
+                Some(&mapped),
+                &variant,
+                None,
+                false
+            )
+            .is_ok(),
+            "mmap-backed LZ4 should not double-charge compressed heap allocation"
         );
     }
 

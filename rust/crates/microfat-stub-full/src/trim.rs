@@ -222,6 +222,7 @@ pub fn compact_v3_block_pool(
 
     let mut remap = vec![0u32; total_blocks];
     let mut kept_blocks = Vec::new();
+    let mut kept_raw_sizes = Vec::new();
     for (orig_idx, &is_used) in used.iter().enumerate() {
         if !is_used {
             continue;
@@ -230,13 +231,33 @@ pub fn compact_v3_block_pool(
             .block_meta(orig_idx as u32)
             .ok_or_else(|| String::from("missing v3 block metadata during compaction"))?;
         remap[orig_idx] = kept_blocks.len() as u32;
+        kept_raw_sizes.push(meta.raw_size);
         kept_blocks.push(meta);
     }
 
+    let verified_blocks =
+        microfat_stub_core::protocols::verify_v3_compaction_reindex_inductive(&used, &remap)
+            .ok_or_else(|| String::from("format v3 compaction reindexing failed verification"))?;
+    if verified_blocks as usize != kept_blocks.len() {
+        return Err(String::from(
+            "format v3 compaction block count mismatch after verification",
+        ));
+    }
+
+    let extent_cap = variant.extent_count as usize;
+    let mut new_block_indices = Vec::with_capacity(extent_cap);
+    let mut ext_offsets = Vec::with_capacity(extent_cap);
+    let mut ext_lengths = Vec::with_capacity(extent_cap);
+    let mut ext_filtered = Vec::with_capacity(extent_cap);
     let mut reindexed_extents = Vec::with_capacity(variant.extents_bytes.len());
     for ext_res in variant.extents(parsed.header.machine) {
         let ext = ext_res.map_err(|_| String::from("invalid v3 extent during reindexing"))?;
-        write_u32_le(&mut reindexed_extents, remap[ext.block_idx as usize]);
+        let new_idx = remap[ext.block_idx as usize];
+        new_block_indices.push(new_idx);
+        ext_offsets.push(ext.variant_offset);
+        ext_lengths.push(ext.length);
+        ext_filtered.push(ext.filtered);
+        write_u32_le(&mut reindexed_extents, new_idx);
         write_u64_le(&mut reindexed_extents, ext.variant_offset);
         write_u32_le(&mut reindexed_extents, ext.length);
         if ext.filtered {
@@ -245,6 +266,20 @@ pub fn compact_v3_block_pool(
         } else {
             reindexed_extents.push(0);
         }
+    }
+
+    if !microfat_stub_core::protocols::verify_v3_extent_partition_inductive(
+        &new_block_indices,
+        &ext_offsets,
+        &ext_lengths,
+        &ext_filtered,
+        &kept_raw_sizes,
+        parsed.header.machine,
+        variant.uncompressed_size,
+    ) {
+        return Err(String::from(
+            "format v3 compacted variant extents failed partition verification",
+        ));
     }
 
     Ok(CompactedV3Pool {

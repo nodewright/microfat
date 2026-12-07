@@ -231,7 +231,6 @@ pub const fn may_access_env_or_cache(privilege_checked: bool, unprivileged_ok: b
                     && (!filtered[k] || machine == 62u16 || machine == 183u16)
                 )
             )
-        decreases block_indices.len() - idx
 ))]
 pub fn verify_v3_extent_partition_from(
     idx: usize,
@@ -247,41 +246,50 @@ pub fn verify_v3_extent_partition_from(
     if uncompressed_size > 1_073_741_824u64 {
         return false;
     }
-    if idx == block_indices.len() {
-        return expected_off == uncompressed_size;
+    let mut cur = idx;
+    let mut cur_off = expected_off;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            idx <= cur <= block_indices.len(),
+            block_indices.len() == variant_offsets.len(),
+            block_indices.len() == lengths.len(),
+            block_indices.len() == filtered.len(),
+            uncompressed_size <= 1_073_741_824u64,
+            cur_off <= uncompressed_size,
+            forall|k: int| #![trigger block_indices[k]] idx <= k < cur ==> (
+                (block_indices[k] as int) < block_raw_sizes.len()
+                && lengths[k] == block_raw_sizes[block_indices[k] as int]
+                && 0 < lengths[k] && lengths[k] <= 4_194_304u32
+                && (variant_offsets[k] as int) + (lengths[k] as int) <= uncompressed_size as int
+                && (!filtered[k] || machine == 62u16 || machine == 183u16)
+            ),
+        decreases block_indices.len() - cur
+    ))]
+    while cur < block_indices.len() {
+        let b_idx = block_indices[cur] as usize;
+        if b_idx >= block_raw_sizes.len() {
+            return false;
+        }
+        let raw = block_raw_sizes[b_idx];
+        let len = lengths[cur];
+        if len == 0 || len > 4_194_304u32 || len != raw {
+            return false;
+        }
+        if filtered[cur] && machine != 62u16 && machine != 183u16 {
+            return false;
+        }
+        let v_off = variant_offsets[cur];
+        if v_off != cur_off {
+            return false;
+        }
+        let len_u64 = len as u64;
+        if len_u64 > uncompressed_size - cur_off {
+            return false;
+        }
+        cur_off += len_u64;
+        cur += 1;
     }
-    let b_idx = block_indices[idx] as usize;
-    if b_idx >= block_raw_sizes.len() {
-        return false;
-    }
-    let raw = block_raw_sizes[b_idx];
-    let len = lengths[idx];
-    if len == 0 || len > 4_194_304u32 || len != raw {
-        return false;
-    }
-    if filtered[idx] && machine != 62u16 && machine != 183u16 {
-        return false;
-    }
-    let v_off = variant_offsets[idx];
-    if v_off != expected_off {
-        return false;
-    }
-    let len_u64 = len as u64;
-    if len_u64 > uncompressed_size - expected_off {
-        return false;
-    }
-    let next_off = expected_off + len_u64;
-    verify_v3_extent_partition_from(
-        idx + 1,
-        next_off,
-        block_indices,
-        variant_offsets,
-        lengths,
-        filtered,
-        block_raw_sizes,
-        machine,
-        uncompressed_size,
-    )
+    cur_off == uncompressed_size
 }
 
 /// Inductively verifies that a variant's Format v3 extents form a valid partition of `[0, uncompressed_size)`.
@@ -351,7 +359,6 @@ pub fn verify_v3_extent_partition_inductive(
                     && forall|k: int| #![trigger kept[k]] idx <= k < kept.len() && kept[k] ==> (remap[k] as int) < (total as int),
                 None => true,
             }
-        decreases kept.len() - idx
 ))]
 pub fn verify_v3_compaction_reindex_from(
     idx: usize,
@@ -359,17 +366,28 @@ pub fn verify_v3_compaction_reindex_from(
     kept: &[bool],
     remap: &[u32],
 ) -> Option<u32> {
-    if idx == kept.len() {
-        return Some(next_id);
-    }
-    if kept[idx] {
-        if remap[idx] != next_id || next_id == u32::MAX {
-            return None;
+    let mut cur = idx;
+    let mut cur_id = next_id;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            idx <= cur <= kept.len(),
+            kept.len() == remap.len(),
+            next_id <= cur_id,
+            (cur_id as int) <= cur as int,
+            (cur_id as int) <= kept.len(),
+            forall|k: int| #![trigger kept[k]] idx <= k < cur && kept[k] ==> (remap[k] as int) < (cur_id as int),
+        decreases kept.len() - cur
+    ))]
+    while cur < kept.len() {
+        if kept[cur] {
+            if remap[cur] != cur_id || cur_id == u32::MAX {
+                return None;
+            }
+            cur_id += 1;
         }
-        verify_v3_compaction_reindex_from(idx + 1, next_id + 1, kept, remap)
-    } else {
-        verify_v3_compaction_reindex_from(idx + 1, next_id, kept, remap)
+        cur += 1;
     }
+    Some(cur_id)
 }
 
 /// Inductively verifies complete Format v3 `trim` block-pool compaction mapping (`kept[i] => remap[i] < compacted_len`).
@@ -741,6 +759,26 @@ mod tests {
             &blocks,
             V3_MACHINE_X86_64_VERUS,
             0,
+        ));
+        // Extent length must match referenced block raw size (len != raw).
+        assert!(!verify_v3_extent_partition_inductive(
+            &[0],
+            &[0],
+            &[32],
+            &[false],
+            &blocks,
+            V3_MACHINE_X86_64_VERUS,
+            32,
+        ));
+        // Extent length must not exceed remaining uncompressed_size - cur_off.
+        assert!(!verify_v3_extent_partition_inductive(
+            &[0],
+            &[0],
+            &[64],
+            &[false],
+            &blocks,
+            V3_MACHINE_X86_64_VERUS,
+            32,
         ));
 
         assert_eq!(
