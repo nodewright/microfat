@@ -13,6 +13,7 @@ use microfat_stub_core::lifecycle::{
 use microfat_stub_core::policy::encode_hex_8;
 use microfat_stub_runtime::io::{bytes_to_cstr, fstat_fd, last_errno, random_bytes_8, OwnedFd};
 
+const FLAG_META_POLICY: &[u8] = b"--microfat:metadata-policy";
 const FLAG_META_POLICY_PREFIX: &[u8] = b"--microfat:metadata-policy=";
 const FLAG_BREAK_HARDLINKS: &[u8] = b"--microfat:break-hardlinks";
 const ACL_ACCESS_CSTR: &[u8] = b"system.posix_acl_access\0";
@@ -37,7 +38,10 @@ impl Default for LifecycleOptions {
 
 pub fn parse_lifecycle_options(args: &[&[u8]]) -> Result<LifecycleOptions, String> {
     let mut opts = LifecycleOptions::default();
-    for &arg in args {
+    for (idx, &arg) in args.iter().enumerate() {
+        if idx == 0 && is_image_mutation(arg) {
+            continue;
+        }
         if let Some(val) = arg.strip_prefix(FLAG_META_POLICY_PREFIX) {
             let Some(pol) = parse_metadata_policy(val) else {
                 return Err(join_strs(&[
@@ -48,8 +52,18 @@ pub fn parse_lifecycle_options(args: &[&[u8]]) -> Result<LifecycleOptions, Strin
             };
             opts.policy = pol;
             opts.explicit_policy = true;
+        } else if arg == FLAG_META_POLICY {
+            return Err(String::from(
+                "missing value for \"--microfat:metadata-policy\": expected \"--microfat:metadata-policy=strict\" or \"--microfat:metadata-policy=strip\"",
+            ));
         } else if arg == FLAG_BREAK_HARDLINKS {
             opts.break_hardlinks = true;
+        } else if arg.starts_with(b"--microfat:") {
+            return Err(join_strs(&[
+                "unrecognized lifecycle option \"",
+                &lossy(arg),
+                "\"",
+            ]));
         }
     }
     Ok(opts)
@@ -924,6 +938,20 @@ mod tests {
         let err = parse_lifecycle_options(&[b"--microfat:metadata-policy=invalid"])
             .expect_err("invalid policy must fail");
         assert!(err.contains("invalid metadata policy"));
+
+        let missing_eq = parse_lifecycle_options(&[
+            b"--microfat:trim-to",
+            b"--microfat:metadata-policy",
+            b"strip",
+            b"/tmp/out",
+        ])
+        .expect_err("metadata-policy without = must fail");
+        assert!(missing_eq.contains("missing value"));
+
+        let unknown_opt =
+            parse_lifecycle_options(&[b"--microfat:trim-to", b"--microfat:dry-run", b"/tmp/out"])
+                .expect_err("unknown --microfat:* mutation flag must fail");
+        assert!(unknown_opt.contains("unrecognized lifecycle option"));
     }
 
     #[test]

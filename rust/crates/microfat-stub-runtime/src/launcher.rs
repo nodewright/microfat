@@ -120,10 +120,12 @@ fn prepare_dispatch_env(
 
 fn refuse_meta_command(profile: StubProfile) -> ! {
     match profile {
-        StubProfile::Minimal => fatal("meta-commands are disabled in minimal launcher stub profile"),
-        StubProfile::Full => fatal(
-            "meta-commands in microfat-stub-full are scaffolded and will be completed in #534; run without --microfat:* flags or use microfat CLI",
+        StubProfile::Minimal => fatal(
+            "meta-commands are disabled in minimal launcher stub profile; use microfat inspect or repack with --stub-profile=full",
         ),
+        StubProfile::Full => {
+            fatal("unrecognized microfat meta-command; run --microfat:help for supported commands")
+        }
     }
 }
 

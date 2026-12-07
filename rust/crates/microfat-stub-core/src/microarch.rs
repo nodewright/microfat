@@ -387,13 +387,15 @@ pub fn parse_normalized_level_rank(arch: TargetArch, raw: &[u8]) -> u8 {
     parse_level_rank(arch, &buf[..len])
 }
 
+pub const MAX_DISABLED_RANKS: usize = 16;
+
 /// Variant selection policy mirroring `MICROFAT_FORCE_LEVEL`, `MICROFAT_MAX_LEVEL`,
 /// and `MICROFAT_DISABLE_VARIANTS` without allocation.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SelectionPolicy {
     pub force_rank: Option<u8>,
     pub max_rank: Option<u8>,
-    pub disabled_ranks: [u8; 8],
+    pub disabled_ranks: [u8; MAX_DISABLED_RANKS],
     pub disabled_len: usize,
 }
 
@@ -402,7 +404,7 @@ impl SelectionPolicy {
         Self {
             force_rank: None,
             max_rank: None,
-            disabled_ranks: [0; 8],
+            disabled_ranks: [0; MAX_DISABLED_RANKS],
             disabled_len: 0,
         }
     }
@@ -774,7 +776,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(17)]
     fn verify_policy_selection_sigill_free() {
         let is_arm64: bool = kani::any();
         let host = if is_arm64 {

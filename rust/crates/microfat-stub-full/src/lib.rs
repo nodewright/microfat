@@ -429,7 +429,10 @@ fn handle_meta_dispatch(
             exit_ok();
         }
         if lifecycle::is_prefix_or_exact(arg1, FLAG_INFO) {
-            let json_out = info::is_info_json(arg1, rest_args);
+            let json_out = match info::parse_info_json(arg1, rest_args) {
+                Ok(v) => v,
+                Err(e) => emit_meta_error_and_exit(&e),
+            };
             info::print_info(
                 index,
                 host_caps,
@@ -447,6 +450,13 @@ fn handle_meta_dispatch(
                 emit_meta_error_and_exit(&e);
             }
             exit_ok();
+        }
+        if !lifecycle::is_image_mutation(arg1) && arg1.starts_with(b"--microfat:") {
+            emit_meta_error_and_exit(&join_strs(&[
+                "unrecognized microfat meta-command \"",
+                &lossy(arg1),
+                "\"; run --microfat:help for supported commands",
+            ]));
         }
         return false;
     }
@@ -478,7 +488,10 @@ fn handle_meta_dispatch(
         exit_ok();
     }
     if lifecycle::is_prefix_or_exact(arg1, FLAG_INFO) {
-        let json_out = info::is_info_json(arg1, rest_args);
+        let json_out = match info::parse_info_json(arg1, rest_args) {
+            Ok(v) => v,
+            Err(e) => emit_meta_error_and_exit(&e),
+        };
         info::print_info(
             index,
             host_caps,
@@ -634,6 +647,13 @@ fn handle_meta_dispatch(
         exit_ok();
     }
 
+    if arg1.starts_with(b"--microfat:") {
+        emit_meta_error_and_exit(&join_strs(&[
+            "unrecognized microfat meta-command \"",
+            &lossy(arg1),
+            "\"; run --microfat:help for supported commands",
+        ]));
+    }
     false
 }
 
