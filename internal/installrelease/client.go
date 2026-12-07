@@ -308,16 +308,13 @@ func copyLocal(ctx context.Context, path string, limit int64, destination io.Wri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	info, err := os.Lstat(path)
+	file, info, err := inputfile.OpenRegularNoFollow(path)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() > limit {
+	if info.Size() <= 0 || info.Size() > limit {
+		_ = file.Close()
 		return errors.New("invalid local release artifact type or size")
-	}
-	file, err := inputfile.Open(path)
-	if err != nil {
-		return err
 	}
 	count, copyErr := io.Copy(destination, io.LimitReader(file, limit+1))
 	closeErr := file.Close()

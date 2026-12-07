@@ -15,6 +15,8 @@ import (
 
 	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/benchmarks/process"
+	"github.com/nodewright/microfat/internal/inputfile"
+	"github.com/nodewright/microfat/internal/install"
 	"github.com/nodewright/microfat/internal/releasecheck"
 	"github.com/nodewright/microfat/internal/sbom"
 )
@@ -92,12 +94,31 @@ func Convert(ctx context.Context, data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("install pinned cdx-convert with scripts/install-cdxgen.sh: %w", err)
 	}
-	if err := verifyConverter(path, runtime.GOOS, runtime.GOARCH); err != nil {
+	resolved, err := resolveConverterPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyConverter(resolved, runtime.GOOS, runtime.GOARCH); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, converterTimeout)
 	defer cancel()
-	return runConverter(ctx, path, data, process.Run)
+	return runConverter(ctx, resolved, data, process.Run)
+}
+
+func resolveConverterPath(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if err := install.ValidateStagingParent(filepath.Dir(absPath)); err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Clean(resolved), nil
 }
 
 func verifyConverter(path, operatingSystem, arch string) error {
@@ -113,8 +134,10 @@ func verifyConverter(path, operatingSystem, arch string) error {
 		return fmt.Errorf("unsupported converter architecture %s", arch)
 	}
 	_, expected, _ = strings.Cut(expected, "@")
-	// #nosec G304 -- path was resolved from the caller's tool PATH and must match a fixed digest.
-	file, err := os.Open(path)
+	if err := install.ValidateVerifierExecutable(path); err != nil {
+		return err
+	}
+	file, _, err := inputfile.OpenRegularNoFollow(path)
 	if err != nil {
 		return err
 	}
@@ -153,19 +176,14 @@ func runConverter(ctx context.Context, path string, data []byte, run processRunn
 }
 
 func readBoundedOutput(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > sbom.MaxDocumentBytes {
-		return nil, fmt.Errorf("invalid cdx-convert output type or size")
-	}
-	// #nosec G304 -- output is inside a private owned temporary directory.
-	file, err := os.Open(path)
+	file, info, err := inputfile.OpenRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
+	if info.Size() > sbom.MaxDocumentBytes {
+		return nil, fmt.Errorf("invalid cdx-convert output type or size")
+	}
 	data, err := io.ReadAll(io.LimitReader(file, sbom.MaxDocumentBytes+1))
 	if err != nil {
 		return nil, err

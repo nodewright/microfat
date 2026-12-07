@@ -26,6 +26,7 @@ const (
 	maxTotalExtractBytes = 500 * 1024 * 1024 // 500 MB
 	maxArchiveBytes      = 512 * 1024 * 1024 // Includes tar headers and padding.
 	maxArchivePadding    = 1024 * 1024
+	maxArchiveEntries    = 1024
 	dirPerms             = 0o755
 	filePerms            = 0o644
 	execPerms            = 0o755
@@ -104,13 +105,16 @@ func sanitizeTarEntryName(rawName string) (string, error) {
 }
 
 func extractArchiveFileToDisk(tr io.Reader, hdr *tar.Header, destPath string, isRequiredExe bool, total *int64) (*ExecutableFacts, error) {
+	if hdr.Size < 0 {
+		return nil, fmt.Errorf("file %s has negative size (%d)", hdr.Name, hdr.Size)
+	}
 	if hdr.Size > maxSingleFileBytes {
 		return nil, fmt.Errorf("file %s exceeds size limit (%d > %d)", hdr.Name, hdr.Size, maxSingleFileBytes)
 	}
-	*total += hdr.Size
-	if *total > maxTotalExtractBytes {
+	if hdr.Size > maxTotalExtractBytes-*total {
 		return nil, fmt.Errorf("archive exceeds total size limit (%d)", maxTotalExtractBytes)
 	}
+	*total += hdr.Size
 
 	if isRequiredExe && (hdr.Mode&0o111 == 0) {
 		return nil, fmt.Errorf("required executable %s must have executable permissions, got mode %o", destPath, hdr.Mode)
@@ -249,6 +253,7 @@ func ValidateArchive(archivePath, expectedArch string, contract *ReleaseContract
 
 func processArchiveEntries(tr *tar.Reader, stagingDir string, facts *ArchiveFacts) error {
 	var totalExtracted int64
+	entries := 0
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -256,6 +261,10 @@ func processArchiveEntries(tr *tar.Reader, stagingDir string, facts *ArchiveFact
 		}
 		if err != nil {
 			return fmt.Errorf("reading tar entry: %w", err)
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("archive exceeds entry limit (%d)", maxArchiveEntries)
 		}
 
 		cleanName, err := sanitizeTarEntryName(hdr.Name)
@@ -468,6 +477,7 @@ func ExtractArchiveSafely(archivePath, targetDir string) error {
 	tr := tar.NewReader(decoded)
 	seenEntries := make(map[string]bool)
 	var totalExtracted int64
+	entries := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -476,6 +486,10 @@ func ExtractArchiveSafely(archivePath, targetDir string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("reading tar header: %w", err)
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("archive exceeds entry limit (%d)", maxArchiveEntries)
 		}
 
 		cleanName, err := sanitizeTarEntryName(hdr.Name)
@@ -539,6 +553,7 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 	seenEntries := make(map[string]bool)
 	var matchedBytes []byte
 	found := false
+	entries := 0
 
 	for {
 		hdr, err := tr.Next()
@@ -547,6 +562,10 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 		}
 		if err != nil {
 			return err
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("archive exceeds entry limit (%d)", maxArchiveEntries)
 		}
 
 		cleanName, err := sanitizeTarEntryName(hdr.Name)
@@ -591,8 +610,43 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(destPath), dirPerms); err != nil {
 		return err
 	}
+	return writeFileAtomicNoFollow(destPath, matchedBytes, execPerms)
+}
 
-	return os.WriteFile(destPath, matchedBytes, execPerms)
+func writeFileAtomicNoFollow(destPath string, data []byte, perm os.FileMode) error {
+	destDir := filepath.Dir(destPath)
+	tmp, err := os.CreateTemp(destDir, ".microfat-extract-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	_, writeErr := tmp.Write(data)
+	chmodErr := tmp.Chmod(perm)
+	syncErr := tmp.Sync()
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, chmodErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(destPath); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular destination %s", destPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func getBuildSetting(bi *buildinfo.BuildInfo, key string) (string, bool) {
