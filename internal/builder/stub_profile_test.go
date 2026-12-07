@@ -97,12 +97,24 @@ func TestDetectStubProfile(t *testing.T) {
 
 	readBuildInfoFunc = func(io.ReaderAt) (*buildinfo.BuildInfo, error) {
 		return &buildinfo.BuildInfo{
+			Path: "github.com/nodewright/microfat/cmd/microfat-stub",
 			Settings: []debug.BuildSetting{
 				{Key: "-tags", Value: "minimal,other"},
 			},
 		}, nil
 	}
 	assert.Equal(t, StubProfileMinimal, DetectStubProfile(customStubFile))
+
+	// Non-stub Go binaries built with -tags=minimal must not be misclassified (#686).
+	readBuildInfoFunc = func(io.ReaderAt) (*buildinfo.BuildInfo, error) {
+		return &buildinfo.BuildInfo{
+			Path: "example.com/thirdparty/app",
+			Settings: []debug.BuildSetting{
+				{Key: "-tags", Value: "minimal,other"},
+			},
+		}, nil
+	}
+	assert.Empty(t, DetectStubProfile(customStubFile))
 
 	readBuildInfoFunc = func(io.ReaderAt) (*buildinfo.BuildInfo, error) {
 		return &buildinfo.BuildInfo{

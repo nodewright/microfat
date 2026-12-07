@@ -117,7 +117,7 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 		return nil, err
 	}
 
-	stubInfo := extractStubBuildInfo(r, stubSHA256)
+	stubInfo := extractStubBuildInfo(io.NewSectionReader(r, 0, stubEnd), stubSHA256)
 	variants := make([]VariantBuildInfo, 0, len(idx.Variants))
 	var payloadBuf bytes.Buffer
 	for _, entry := range idx.Variants {

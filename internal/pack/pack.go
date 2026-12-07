@@ -675,6 +675,18 @@ func TrimBinaryWithOptions(
 		return nil, errors.New("invalid stub offset in binary index")
 	}
 
+	keepDict := idx.DictionarySize > 0 && strings.EqualFold(selected.Compression, codec.AlgorithmZstd)
+	var dictBytes []byte
+	if keepDict {
+		dictBytes, err = readVerifiedDictionary(r, idx)
+		if err != nil {
+			return nil, fmt.Errorf("verifying dictionary before trim: %w", err)
+		}
+	}
+	if err := extractVariantWithDict(r, idx, *selected, dictBytes, io.Discard); err != nil {
+		return nil, fmt.Errorf("verifying selected variant %q before trim: %w", selected.Level, err)
+	}
+
 	// 1. Copy Stub Binary Bytes (offset 0 to stubSize)
 	stubReader := io.NewSectionReader(r, 0, stubSize)
 	if _, err := io.Copy(out, stubReader); err != nil {
@@ -683,7 +695,7 @@ func TrimBinaryWithOptions(
 
 	currentOffset := stubSize
 	var dictOffset int64
-	if idx.DictionarySize > 0 {
+	if keepDict {
 		var dictErr error
 		dictOffset, currentOffset, dictErr = copyTrimmedSegment(
 			out, r, idx.DictionaryOffset, idx.DictionarySize, currentOffset, "dictionary",
@@ -722,7 +734,7 @@ func TrimBinaryWithOptions(
 			},
 		},
 	}
-	if idx.DictionarySize > 0 {
+	if keepDict {
 		newIdx.DictionaryOffset = dictOffset
 		newIdx.DictionarySize = idx.DictionarySize
 		newIdx.DictionarySHA256 = idx.DictionarySHA256

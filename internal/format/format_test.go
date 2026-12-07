@@ -2072,7 +2072,7 @@ func TestValidateBounds_VariantValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("Duplicate normalized variant aliases return ErrDuplicateVariant", func(t *testing.T) {
+	t.Run("Non-canonical prefixed variant level returns ErrInvalidVariant", func(t *testing.T) {
 		t.Parallel()
 		idx := &Index{
 			Version:    FormatVersionCurrent,
@@ -2083,12 +2083,12 @@ func TestValidateBounds_VariantValidation(t *testing.T) {
 			},
 		}
 		err := idx.ValidateBounds(1000)
-		if !errors.Is(err, ErrDuplicateVariant) {
-			t.Fatalf("expected ErrDuplicateVariant for aliased levels, got %v", err)
+		if !errors.Is(err, ErrInvalidVariant) {
+			t.Fatalf("expected ErrInvalidVariant for non-canonical prefixed level, got %v", err)
 		}
 	})
 
-	t.Run("Duplicate case-insensitive variant levels return ErrDuplicateVariant", func(t *testing.T) {
+	t.Run("Non-canonical uppercase variant level returns ErrInvalidVariant", func(t *testing.T) {
 		t.Parallel()
 		idx := &Index{
 			Version:    FormatVersionCurrent,
@@ -2099,8 +2099,8 @@ func TestValidateBounds_VariantValidation(t *testing.T) {
 			},
 		}
 		err := idx.ValidateBounds(1000)
-		if !errors.Is(err, ErrDuplicateVariant) {
-			t.Fatalf("expected ErrDuplicateVariant for case mismatch, got %v", err)
+		if !errors.Is(err, ErrInvalidVariant) {
+			t.Fatalf("expected ErrInvalidVariant for non-canonical uppercase level, got %v", err)
 		}
 	})
 

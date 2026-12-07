@@ -5,6 +5,7 @@ import (
 	"debug/buildinfo"
 	"debug/elf"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -186,6 +187,100 @@ func TestReadStubProvenanceAndEngine(t *testing.T) {
 		require.NoError(t, exeErr)
 		assert.Equal(t, StubEngineUnknown, DetectStubEngine(exe))
 	})
+
+	t.Run("MalformedShstrtabDoesNotBlockPTNote", func(t *testing.T) {
+		t.Parallel()
+		var stubNote bytes.Buffer
+		appendELFNoteRecord(&stubNote, MicrofatNoteOwner, MicrofatStubNoteType, []byte(
+			"stub_impl=rust\nprofile=minimal\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\n",
+		))
+		elfBytes := buildSyntheticNoteELF(elf.EM_X86_64, stubNote.Bytes())
+
+		// Append a malicious .shstrtab section header claiming SHF_COMPRESSED + huge sh_size.
+		// Stdlib debug/elf.NewFile would fail or OOM here; bounded PT_NOTE scanning ignores sections.
+		shoff := uint64(len(elfBytes))
+		var shdr [64]byte
+		binary.LittleEndian.PutUint32(shdr[4:8], uint32(elf.SHT_STRTAB))
+		binary.LittleEndian.PutUint64(shdr[8:16], uint64(elf.SHF_COMPRESSED))
+		binary.LittleEndian.PutUint64(shdr[24:32], shoff+64)
+		binary.LittleEndian.PutUint64(shdr[32:40], 1<<40)
+		elfBytes = append(elfBytes, shdr[:]...)
+		binary.LittleEndian.PutUint64(elfBytes[40:48], shoff)
+		binary.LittleEndian.PutUint16(elfBytes[58:60], 64)
+		binary.LittleEndian.PutUint16(elfBytes[60:62], 1)
+		binary.LittleEndian.PutUint16(elfBytes[62:64], 0)
+
+		prov, err := ReadStubProvenanceFromReader(bytes.NewReader(elfBytes))
+		require.NoError(t, err)
+		require.NotNil(t, prov)
+		assert.Equal(t, StubEngineRustMinimal, prov.Engine())
+		assert.Equal(t, "minimal", prov.Profile)
+	})
+
+	t.Run("BoundedELF64HeaderAndReadEdgeCases", func(t *testing.T) {
+		t.Parallel()
+		// Non-ELF magic.
+		prov, err := ReadStubProvenanceFromReader(bytes.NewReader(make([]byte, elf64EhdrSize)))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// ELF32 rejected cleanly.
+		elf32 := make([]byte, elf64EhdrSize)
+		copy(elf32[:4], []byte{0x7f, 'E', 'L', 'F'})
+		elf32[elf.EI_CLASS] = byte(elf.ELFCLASS32)
+		prov, err = ReadStubProvenanceFromReader(bytes.NewReader(elf32))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// Invalid EI_DATA rejected cleanly.
+		badData := append([]byte(nil), elf32...)
+		badData[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		badData[elf.EI_DATA] = 99
+		prov, err = ReadStubProvenanceFromReader(bytes.NewReader(badData))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// Zero phnum rejected cleanly.
+		zeroPh := append([]byte(nil), badData...)
+		zeroPh[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		prov, err = ReadStubProvenanceFromReader(bytes.NewReader(zeroPh))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// Big-endian ELF64 with truncated phTable returns nil.
+		beTrunc := append([]byte(nil), zeroPh...)
+		beTrunc[elf.EI_DATA] = byte(elf.ELFDATA2MSB)
+		binary.BigEndian.PutUint64(beTrunc[elf64PhoffOffset:elf64PhoffOffset+8], elf64EhdrSize)
+		binary.BigEndian.PutUint16(beTrunc[elf64PhentsizeOffset:elf64PhentsizeOffset+2], elf64PhdrSize)
+		binary.BigEndian.PutUint16(beTrunc[elf64PhnumOffset:elf64PhnumOffset+2], 1)
+		prov, err = ReadStubProvenanceFromReader(bytes.NewReader(beTrunc))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// Valid phdr pointing to a truncated PT_NOTE segment continues cleanly and returns nil.
+		truncNote := make([]byte, elf64EhdrSize+elf64PhdrSize)
+		copy(truncNote, beTrunc)
+		ph := truncNote[elf64EhdrSize:]
+		binary.BigEndian.PutUint32(ph[0:4], uint32(elf.PT_NOTE))
+		binary.BigEndian.PutUint64(ph[elf64PhOffStart:elf64PhOffStart+8], uint64(len(truncNote)))
+		binary.BigEndian.PutUint64(ph[elf64PhFileszStart:elf64PhFileszStart+8], 64)
+		prov, err = ReadStubProvenanceFromReader(bytes.NewReader(truncNote))
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+
+		// readFullAt maps short read with nil error to io.ErrUnexpectedEOF.
+		_, rErr := readFullAt(shortNilReaderAt{}, make([]byte, 8), 0)
+		require.ErrorIs(t, rErr, io.ErrUnexpectedEOF)
+	})
+}
+
+type shortNilReaderAt struct{}
+
+func (shortNilReaderAt) ReadAt(p []byte, _ int64) (int, error) {
+	if len(p) > 0 {
+		return 1, nil
+	}
+	return 0, nil
 }
 
 func TestDetectGoBuildInfoEngine(t *testing.T) {
@@ -215,6 +310,14 @@ func TestDetectGoBuildInfoEngine(t *testing.T) {
 		{
 			name: "regular_cli",
 			bi:   &buildinfo.BuildInfo{Path: "github.com/nodewright/microfat/cmd/microfat"},
+			want: StubEngineUnknown,
+		},
+		{
+			name: "non_stub_minimal_tag",
+			bi: &buildinfo.BuildInfo{
+				Path:     "example.com/thirdparty/service",
+				Settings: []debug.BuildSetting{{Key: "-tags", Value: "minimal,netgo"}},
+			},
 			want: StubEngineUnknown,
 		},
 	}

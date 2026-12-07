@@ -87,3 +87,92 @@ func TestZstdBlockEncoderRoundTripAndDict(t *testing.T) {
 		assert.Equal(t, s, out.Bytes())
 	}
 }
+
+func TestZstdAndLZ4BlockDecoderReuse(t *testing.T) {
+	t.Parallel()
+
+	// ZstdBlockDecoder construction error paths & nil close safety.
+	var nilZstd *ZstdBlockDecoder
+	nilZstd.Close()
+	(&ZstdBlockDecoder{}).Close()
+
+	_, err := NewZstdBlockDecoder(nil, DefaultDecoderMaxWindow+1)
+	require.ErrorIs(t, err, ErrWindowSizeExceeded)
+	_, err = NewZstdBlockDecoder([]byte("corrupt-dict"), 0)
+	require.ErrorIs(t, err, ErrDecompressionFailed)
+
+	// Train dictionary and encode multiple distinct blocks, then decode all via one reusable decoder.
+	samples := make([][]byte, 0, 6)
+	for i := range 6 {
+		var s bytes.Buffer
+		for j := range 48 {
+			_, wErr := fmt.Fprintf(&s, "reuse_block_%02d_entry_%03d_%x\n", i, j, (i+3)*(j+7))
+			require.NoError(t, wErr)
+		}
+		samples = append(samples, s.Bytes())
+	}
+	dict, err := TrainDictionary(samples, 4096, "default")
+	require.NoError(t, err)
+
+	enc, err := NewZstdBlockEncoder("default", dict, 64*1024)
+	require.NoError(t, err)
+	defer func() { _ = enc.Close() }()
+
+	dec, err := NewZstdBlockDecoder(dict, 64*1024)
+	require.NoError(t, err)
+	defer dec.Close()
+
+	for _, raw := range samples {
+		comp := enc.Encode(nil, raw)
+		var out bytes.Buffer
+		require.NoError(t, dec.Decode(&out, bytes.NewReader(comp), int64(len(raw))))
+		assert.Equal(t, raw, out.Bytes())
+	}
+
+	// Error paths do not poison subsequent reuse.
+	var errOut bytes.Buffer
+	require.ErrorIs(t, dec.Decode(&errOut, bytes.NewReader(nil), -1), ErrSizeMismatch)
+	require.ErrorIs(t, dec.Decode(&errOut, bytes.NewReader(nil), DefaultMaxPayloadSize+1), ErrSizeMismatch)
+	require.ErrorIs(t, dec.Decode(&errOut, bytes.NewReader([]byte("not-zstd")), 10), ErrDecompressionFailed)
+	comp0 := enc.Encode(nil, samples[0])
+	require.ErrorIs(t, dec.Decode(&errOut, bytes.NewReader(comp0), int64(len(samples[0])-1)), ErrSizeMismatch)
+	require.ErrorIs(t, dec.Decode(&errOut, bytes.NewReader(comp0), int64(len(samples[0])+1)), ErrSizeMismatch)
+
+	errOut.Reset()
+	require.NoError(t, dec.Decode(&errOut, bytes.NewReader(comp0), int64(len(samples[0]))))
+	assert.Equal(t, samples[0], errOut.Bytes())
+
+	// ZstdBlockDecoder enforces maxWindow and wraps ErrWindowSizeExceeded.
+	largeRaw := bytes.Repeat([]byte("zstd-window-exceeded-check-0123456789abcdef"), 4000)
+	var largeComp bytes.Buffer
+	zstdCodec := NewZstdCodec()
+	require.NoError(t, zstdCodec.Compress(&largeComp, largeRaw, "default"))
+	tightDec, err := NewZstdBlockDecoder(nil, 1024)
+	require.NoError(t, err)
+	defer tightDec.Close()
+	errOut.Reset()
+	require.ErrorIs(t, tightDec.Decode(&errOut, bytes.NewReader(largeComp.Bytes()), int64(len(largeRaw))), ErrWindowSizeExceeded)
+
+	// LZ4BlockDecoder reuse across valid blocks and error recovery.
+	lz4Codec := NewLZ4Codec()
+	lz4Dec := NewLZ4BlockDecoder()
+	for _, raw := range samples[:3] {
+		var comp bytes.Buffer
+		require.NoError(t, lz4Codec.Compress(&comp, raw, "default"))
+		var out bytes.Buffer
+		require.NoError(t, lz4Dec.Decode(&out, bytes.NewReader(comp.Bytes()), int64(len(raw))))
+		assert.Equal(t, raw, out.Bytes())
+	}
+	errOut.Reset()
+	require.ErrorIs(t, lz4Dec.Decode(&errOut, bytes.NewReader(nil), -1), ErrSizeMismatch)
+	require.ErrorIs(t, lz4Dec.Decode(&errOut, bytes.NewReader(nil), DefaultMaxPayloadSize+1), ErrSizeMismatch)
+	require.ErrorIs(t, lz4Dec.Decode(&errOut, bytes.NewReader([]byte("bad-lz4")), 16), ErrDecompressionFailed)
+
+	var compLZ4 bytes.Buffer
+	require.NoError(t, lz4Codec.Compress(&compLZ4, samples[1], "default"))
+	require.ErrorIs(t, lz4Dec.Decode(&errOut, bytes.NewReader(compLZ4.Bytes()), int64(len(samples[1])-1)), ErrSizeMismatch)
+	require.ErrorIs(t, lz4Dec.Decode(&errOut, bytes.NewReader(compLZ4.Bytes()), int64(len(samples[1])+5)), ErrSizeMismatch)
+	errOut.Reset()
+	require.NoError(t, lz4Dec.Decode(&errOut, bytes.NewReader(compLZ4.Bytes()), int64(len(samples[1]))))
+	assert.Equal(t, samples[1], errOut.Bytes())
+}

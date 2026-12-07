@@ -111,3 +111,35 @@ func (c *LZ4Codec) Decompress(w io.Writer, r io.Reader, uncompressedSize int64) 
 
 	return nil
 }
+
+// LZ4BlockDecoder reuses a single lz4.Reader across multiple bounded blocks.
+type LZ4BlockDecoder struct {
+	r *lz4.Reader
+}
+
+// NewLZ4BlockDecoder creates a reusable LZ4 block decoder.
+func NewLZ4BlockDecoder() *LZ4BlockDecoder {
+	return &LZ4BlockDecoder{r: lz4.NewReader(nil)}
+}
+
+// Decode decompresses an LZ4 stream from r into w, enforcing exact uncompressedSize.
+func (d *LZ4BlockDecoder) Decode(w io.Writer, r io.Reader, uncompressedSize int64) error {
+	if uncompressedSize < 0 {
+		return fmt.Errorf("%w: invalid negative uncompressed size %d", ErrSizeMismatch, uncompressedSize)
+	}
+	if uncompressedSize > DefaultMaxPayloadSize {
+		return fmt.Errorf("%w: uncompressed size %d exceeds safety limit %d", ErrSizeMismatch, uncompressedSize, DefaultMaxPayloadSize)
+	}
+	d.r.Reset(r)
+	bw := newBoundedWriter(w, uncompressedSize)
+	if _, copyErr := io.Copy(bw, d.r); copyErr != nil {
+		if errors.Is(copyErr, ErrSizeMismatch) {
+			return copyErr
+		}
+		return fmt.Errorf("%w: %w", ErrDecompressionFailed, copyErr)
+	}
+	if bw.written != uncompressedSize {
+		return fmt.Errorf("%w: expected %d bytes, got %d", ErrSizeMismatch, uncompressedSize, bw.written)
+	}
+	return nil
+}

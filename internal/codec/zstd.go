@@ -387,3 +387,68 @@ func (e *ZstdBlockEncoder) Close() error {
 	}
 	return e.enc.Close()
 }
+
+// ZstdBlockDecoder reuses one single-threaded low-memory zstd.Decoder with optional pre-parsed dictionary.
+type ZstdBlockDecoder struct {
+	dec *zstd.Decoder
+}
+
+// NewZstdBlockDecoder initializes a reusable single-threaded block decoder enforcing maxWindow.
+func NewZstdBlockDecoder(dict []byte, maxWindow uint64) (*ZstdBlockDecoder, error) {
+	if maxWindow == 0 {
+		maxWindow = DefaultDecoderMaxWindow
+	}
+	if maxWindow > DefaultDecoderMaxWindow {
+		return nil, fmt.Errorf("%w: requested window cap %d exceeds limit %d", ErrWindowSizeExceeded, maxWindow, DefaultDecoderMaxWindow)
+	}
+	effectiveWindow := max(maxWindow, zstd.MinWindowSize)
+	opts := []zstd.DOption{
+		zstd.WithDecoderConcurrency(singleThreadConcurrency),
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxMemory(DefaultDecoderMaxMemory),
+		zstd.WithDecoderMaxWindow(effectiveWindow),
+	}
+	if len(dict) > 0 {
+		opts = append(opts, zstd.WithDecoderDicts(dict))
+	}
+	dec, err := zstd.NewReader(nil, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: initializing zstd block decoder: %w", ErrDecompressionFailed, err)
+	}
+	return &ZstdBlockDecoder{dec: dec}, nil
+}
+
+// Decode decompresses a bounded zstd block stream from r into w, enforcing exact uncompressedSize.
+func (d *ZstdBlockDecoder) Decode(w io.Writer, r io.Reader, uncompressedSize int64) error {
+	if uncompressedSize < 0 {
+		return fmt.Errorf("%w: invalid negative uncompressed size %d", ErrSizeMismatch, uncompressedSize)
+	}
+	if uncompressedSize > DefaultMaxPayloadSize {
+		return fmt.Errorf("%w: uncompressed size %d exceeds safety limit %d", ErrSizeMismatch, uncompressedSize, DefaultMaxPayloadSize)
+	}
+	if err := d.dec.Reset(r); err != nil {
+		return fmt.Errorf("%w: resetting zstd block decoder: %w", ErrDecompressionFailed, err)
+	}
+	bw := newBoundedWriter(w, uncompressedSize)
+	if _, copyErr := io.Copy(bw, d.dec); copyErr != nil {
+		if errors.Is(copyErr, ErrSizeMismatch) {
+			return copyErr
+		}
+		if errors.Is(copyErr, zstd.ErrWindowSizeExceeded) || errors.Is(copyErr, zstd.ErrDecoderSizeExceeded) {
+			return fmt.Errorf("%w: %w: %w", ErrDecompressionFailed, ErrWindowSizeExceeded, copyErr)
+		}
+		return fmt.Errorf("%w: %w", ErrDecompressionFailed, copyErr)
+	}
+	if bw.written != uncompressedSize {
+		return fmt.Errorf("%w: expected %d bytes, got %d", ErrSizeMismatch, uncompressedSize, bw.written)
+	}
+	return nil
+}
+
+// Close releases all internal buffers held by the block decoder.
+func (d *ZstdBlockDecoder) Close() {
+	if d != nil && d.dec != nil {
+		d.dec.Close()
+		d.dec = nil
+	}
+}
