@@ -103,6 +103,20 @@ func VariantCodecSet(v3 *V3Index, level string) ([]uint8, error) {
 	return codecs, nil
 }
 
+func resolveV3ReconstructionWindow(r io.ReaderAt, v3 *V3Index, level string, maxWindow uint64) (uint64, error) {
+	inspectedWin, err := InspectV3VariantZstdMaxWindow(r, v3, level)
+	if err != nil {
+		return 0, err
+	}
+	if inspectedWin == 0 {
+		return maxWindow, nil
+	}
+	if maxWindow > 0 && inspectedWin > maxWindow {
+		return 0, fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, inspectedWin, maxWindow)
+	}
+	return inspectedWin, nil
+}
+
 // ReconstructV3Variant streams, verifies per-block SHA-256 hashes, unfilters, and verifies the
 // full reconstructed variant payload against OrigSHA256.
 func ReconstructV3Variant(
@@ -122,6 +136,10 @@ func ReconstructV3Variant(
 	}
 
 	var err error
+	maxWindow, err = resolveV3ReconstructionWindow(r, v3, level, maxWindow)
+	if err != nil {
+		return err
+	}
 	if v3.HasDict && len(dict) == 0 {
 		dict, err = ReadVerifiedV3Dictionary(r, v3)
 		if err != nil {

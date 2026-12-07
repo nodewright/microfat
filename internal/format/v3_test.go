@@ -497,6 +497,16 @@ func TestV3DecodeAndValidationEdgeCases(t *testing.T) {
 	err = ReconstructV3Variant(bytes.NewReader(badHdr), v3, "v1", &bytes.Buffer{}, nil, 0)
 	require.Error(t, err)
 
+	// Caller maxWindow smaller than inspected Zstd block window fails closed before decompression.
+	err = ReconstructV3Variant(bytes.NewReader(rawBin), v3, "v1", &bytes.Buffer{}, nil, win-1)
+	require.ErrorIs(t, err, codec.ErrWindowSizeExceeded)
+
+	// Caller maxWindow >= inspected Zstd block window succeeds and tightens to inspected window.
+	resolvedWin, err := resolveV3ReconstructionWindow(bytes.NewReader(rawBin), v3, "v1", win*4)
+	require.NoError(t, err)
+	require.Equal(t, win, resolvedWin)
+	require.NoError(t, ReconstructV3Variant(bytes.NewReader(rawBin), v3, "v1", &bytes.Buffer{}, nil, win))
+
 	// Unfilter failure when filtered extent meets EM_NONE
 	badMach := *v3
 	badMach.Machine = V3MachineNone

@@ -13,8 +13,9 @@ use microfat_stub_core::cgroup::{
     UNLIMITED_CGROUP_V1_THRESHOLD,
 };
 use microfat_stub_core::codec_bounds::{
-    lz4_block_max_size, LZ4F_LEGACY_MAGIC, LZ4F_MAGIC, LZ4_DECODER_ALLOWANCE, LZ4_DICT_MAX,
-    LZ4_SKIPPABLE_BASE, LZ4_SKIPPABLE_MASK, MAX_ZSTD_WINDOW, MIN_ZSTD_WINDOW, NONE_COPY_ALLOWANCE,
+    compute_extraction_zstd_max_window, lz4_block_max_size, parse_zstd_window_descriptor,
+    LZ4F_LEGACY_MAGIC, LZ4F_MAGIC, LZ4_DECODER_ALLOWANCE, LZ4_DICT_MAX, LZ4_SKIPPABLE_BASE,
+    LZ4_SKIPPABLE_MASK, MAX_ZSTD_WINDOW, MIN_ZSTD_WINDOW, NONE_COPY_ALLOWANCE,
     ZSTD_FALLBACK_ALLOWANCE, ZSTD_MAX_SKIPPABLE_FRAMES, ZSTD_SKIPPABLE_BASE, ZSTD_SKIPPABLE_MASK,
 };
 use microfat_stub_core::format::{Compression, DictMeta, FormatError, SelectedVariant};
@@ -892,6 +893,19 @@ pub fn inspect_zstd_frame_window_at(
             return Ok(None);
         }
 
+        if slice.len() < 5 {
+            return Ok(None);
+        }
+        let fhd = slice[4];
+        if (fhd & 0x20) == 0 {
+            if slice.len() < 6 {
+                return Ok(None);
+            }
+            let _ = parse_zstd_window_descriptor(fhd, slice[5])?;
+        } else {
+            let _ = parse_zstd_window_descriptor(fhd, 0)?;
+        }
+
         match parse_frame_header(slice) {
             Ok(hdr) => {
                 if hdr.window_size > MAX_ZSTD_WINDOW {
@@ -914,7 +928,7 @@ pub fn inspect_zstd_frame_window_at(
         }
     }
 
-    Ok(None)
+    Err("zstd decompression failed: excessive consecutive skippable frames")
 }
 
 pub fn inspect_zstd_frame_window(
@@ -933,6 +947,9 @@ pub fn check_extraction_budget(
     dict: Option<DictMeta>,
     for_memfd: bool,
 ) -> Result<u64, &'static str> {
+    const FALLBACK_MAX_WINDOW: u64 =
+        ((ZSTD_FALLBACK_ALLOWANCE - DEFAULT_ZSTD_OVERHEAD_BYTES) / 2) as u64;
+
     let payload_i64 =
         i64::try_from(variant.uncompressed_size).map_err(|_| "payload size overflows i64")?;
     let dict_i64 = match dict {
@@ -940,35 +957,74 @@ pub fn check_extraction_budget(
         None => 0,
     };
 
+    let finite_ceiling = limits
+        .and_then(|l| l.extraction_ceiling(for_memfd))
+        .filter(|&c| c < UNLIMITED_CGROUP_V1_THRESHOLD);
+    let retained_after_headroom =
+        finite_ceiling.map(|c| c.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES));
+
     let (decoder_i64, zstd_max_window) = match variant.compression {
         Compression::None => (NONE_COPY_ALLOWANCE, MAX_ZSTD_WINDOW),
         Compression::Lz4 => (LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW),
-        Compression::Zstd => match inspect_zstd_frame_window(self_fd, mapped, variant)? {
-            Some(win) => {
-                let win_i64 = i64::try_from(win)
-                    .map_err(|_| "zstd frame window exceeds maximum allowed size")?;
-                let mem = zstd_decoder_memory(
-                    win_i64,
-                    DEFAULT_ZSTD_MAX_WINDOW,
-                    DEFAULT_ZSTD_OVERHEAD_BYTES,
-                    DEFAULT_ZSTD_MAX_DECODER_MEMORY,
-                )
-                .ok_or("zstd frame window exceeds maximum allowed size")?;
-                (mem, win)
-            }
-            None => (ZSTD_FALLBACK_ALLOWANCE, MAX_ZSTD_WINDOW),
-        },
+        Compression::Zstd => {
+            let inspected_win = inspect_zstd_frame_window(self_fd, mapped, variant)?;
+            let bounded_win = match compute_extraction_zstd_max_window(
+                inspected_win,
+                retained_after_headroom,
+                payload_i64,
+                dict_i64,
+                payload_i64,
+            ) {
+                Ok(w) => {
+                    if inspected_win.is_none() {
+                        let payload_bound = payload_i64.max(MIN_ZSTD_WINDOW as i64) as u64;
+                        cmp::min(cmp::min(w, FALLBACK_MAX_WINDOW), payload_bound)
+                            .max(MIN_ZSTD_WINDOW)
+                    } else {
+                        w
+                    }
+                }
+                Err(_) => {
+                    if let (Some(lim), Some(eff)) =
+                        (limits, limits.and_then(|l| l.effective_memory_limit))
+                    {
+                        if for_memfd
+                            && lim.live_memfd_tightened()
+                            && compute_extraction_zstd_max_window(
+                                inspected_win,
+                                Some(eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)),
+                                payload_i64,
+                                dict_i64,
+                                payload_i64,
+                            )
+                            .is_ok()
+                        {
+                            return Err("estimated extraction memory exceeds live cgroup headroom");
+                        }
+                    }
+                    return Err(if inspected_win.is_some() {
+                        "zstd frame window exceeds maximum allowed size"
+                    } else {
+                        "estimated extraction memory exceeds cgroup ceiling"
+                    });
+                }
+            };
+            let win_i64 = i64::try_from(bounded_win.max(MIN_ZSTD_WINDOW))
+                .map_err(|_| "zstd frame window exceeds maximum allowed size")?;
+            let mem = zstd_decoder_memory(
+                win_i64,
+                DEFAULT_ZSTD_MAX_WINDOW,
+                DEFAULT_ZSTD_OVERHEAD_BYTES,
+                DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+            )
+            .ok_or("zstd frame window exceeds maximum allowed size")?;
+            (mem, bounded_win)
+        }
     };
 
-    let Some(lim) = limits else {
+    let Some(ceiling) = finite_ceiling else {
         return Ok(zstd_max_window);
     };
-    let Some(ceiling) = lim.extraction_ceiling(for_memfd) else {
-        return Ok(zstd_max_window);
-    };
-    if ceiling >= UNLIMITED_CGROUP_V1_THRESHOLD {
-        return Ok(zstd_max_window);
-    }
 
     let estimate = extraction_memory(
         payload_i64,
@@ -979,8 +1035,9 @@ pub fn check_extraction_budget(
     .ok_or("extraction memory budget overflow")?;
     if estimate > ceiling {
         if for_memfd
-            && lim.live_memfd_tightened()
-            && lim.effective_memory_limit.is_some_and(|e| estimate <= e)
+            && limits.is_some_and(|l| {
+                l.live_memfd_tightened() && l.effective_memory_limit.is_some_and(|e| estimate <= e)
+            })
         {
             return Err("estimated extraction memory exceeds live cgroup headroom");
         }
@@ -1300,5 +1357,232 @@ mod tests {
             hash_fd_stream_pread(dst_fd.as_raw_fd(), payload.len() as u64),
             Ok(expected_sha)
         );
+    }
+
+    #[test]
+    fn inspect_zstd_frame_window_rejects_excessive_skippable_frames_and_clamps_fallback() {
+        let dir = make_temp_dir("zstd-skippable");
+
+        // Build a valid minimal Zstd frame (single-segment, 16-byte raw block).
+        let mut valid_frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10];
+        let blk = [0x42u8; 16];
+        let hdr: u32 = 1 | ((blk.len() as u32) << 3);
+        valid_frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        valid_frame.extend_from_slice(&blk);
+
+        // Exactly ZSTD_MAX_SKIPPABLE_FRAMES (8) leading skippable frames must succeed.
+        let mut ok_stream = Vec::new();
+        for _ in 0..ZSTD_MAX_SKIPPABLE_FRAMES {
+            ok_stream.extend_from_slice(&ZSTD_SKIPPABLE_BASE.to_le_bytes());
+            ok_stream.extend_from_slice(&0u32.to_le_bytes());
+        }
+        ok_stream.extend_from_slice(&valid_frame);
+        let ok_path = dir.join("skip8.bin");
+        fs::write(&ok_path, &ok_stream).unwrap();
+        let ok_c = bytes_to_cstr(ok_path.as_os_str().as_bytes()).unwrap();
+        let ok_fd = open_nul_readonly(&ok_c).unwrap();
+        let ok_map = MappedFile::try_map_fd(ok_fd.as_raw_fd(), ok_stream.len() as u64);
+        assert_eq!(
+            inspect_zstd_frame_window_at(ok_fd.as_raw_fd(), None, 0, ok_stream.len() as u64),
+            Ok(Some(MIN_ZSTD_WINDOW))
+        );
+        assert_eq!(
+            inspect_zstd_frame_window_at(
+                ok_fd.as_raw_fd(),
+                ok_map.as_ref(),
+                0,
+                ok_stream.len() as u64,
+            ),
+            Ok(Some(MIN_ZSTD_WINDOW))
+        );
+
+        // ZSTD_MAX_SKIPPABLE_FRAMES + 1 (9) leading skippable frames must fail closed (Err),
+        // never returning Ok(None) to bypass cgroup window budgeting.
+        let mut bad_stream = Vec::new();
+        for _ in 0..=ZSTD_MAX_SKIPPABLE_FRAMES {
+            bad_stream.extend_from_slice(&ZSTD_SKIPPABLE_BASE.to_le_bytes());
+            bad_stream.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bad_stream.extend_from_slice(&valid_frame);
+        let bad_path = dir.join("skip9.bin");
+        fs::write(&bad_path, &bad_stream).unwrap();
+        let bad_c = bytes_to_cstr(bad_path.as_os_str().as_bytes()).unwrap();
+        let bad_fd = open_nul_readonly(&bad_c).unwrap();
+        let bad_map = MappedFile::try_map_fd(bad_fd.as_raw_fd(), bad_stream.len() as u64);
+        assert!(
+            inspect_zstd_frame_window_at(bad_fd.as_raw_fd(), None, 0, bad_stream.len() as u64)
+                .is_err(),
+            ">8 leading skippable frames must fail closed via pread"
+        );
+        assert!(
+            inspect_zstd_frame_window_at(
+                bad_fd.as_raw_fd(),
+                bad_map.as_ref(),
+                0,
+                bad_stream.len() as u64,
+            )
+            .is_err(),
+            ">8 leading skippable frames must fail closed via mmap"
+        );
+
+        let bad_var = SelectedVariant {
+            level: b"v1",
+            offset: 0,
+            compressed_size: bad_stream.len() as u64,
+            uncompressed_size: 16,
+            sha256: [0; 32],
+            compression: Compression::Zstd,
+            rank: 1,
+        };
+        assert!(
+            check_extraction_budget(
+                None,
+                bad_fd.as_raw_fd(),
+                bad_map.as_ref(),
+                &bad_var,
+                None,
+                true
+            )
+            .is_err(),
+            "check_extraction_budget must reject >8 skippable frames even without cgroup limits"
+        );
+
+        // Corrupt/non-zstd magic (returns Ok(None) from inspection) must never grant MAX_ZSTD_WINDOW
+        // and must clamp against cgroup retained budget via LAW-KANI-06.
+        let junk = b"not-a-zstd-frame-header";
+        let junk_path = dir.join("junk.bin");
+        fs::write(&junk_path, junk).unwrap();
+        let junk_c = bytes_to_cstr(junk_path.as_os_str().as_bytes()).unwrap();
+        let junk_fd = open_nul_readonly(&junk_c).unwrap();
+        let junk_var = SelectedVariant {
+            level: b"v1",
+            offset: 0,
+            compressed_size: junk.len() as u64,
+            uncompressed_size: 8 * 1024 * 1024,
+            sha256: [0; 32],
+            compression: Compression::Zstd,
+            rank: 1,
+        };
+        let win_unlimited =
+            check_extraction_budget(None, junk_fd.as_raw_fd(), None, &junk_var, None, true)
+                .expect("unlimited fallback should clamp window rather than grant 128MiB");
+        assert!(
+            win_unlimited < MAX_ZSTD_WINDOW,
+            "fallback zstd_max_window must not grant MAX_ZSTD_WINDOW on None, got {win_unlimited}"
+        );
+
+        // Large finite cgroup (512 MiB) with large payload (160 MiB) must stay monotonically bounded
+        // by FALLBACK_MAX_WINDOW rather than escalating to MAX_ZSTD_WINDOW (128 MiB).
+        let large_var = SelectedVariant {
+            uncompressed_size: 160 * 1024 * 1024,
+            ..junk_var
+        };
+        let large_cgroup = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(512 * 1024 * 1024),
+            live_memfd_ceiling: Some(512 * 1024 * 1024),
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+        let win_large_cgroup = check_extraction_budget(
+            Some(large_cgroup),
+            junk_fd.as_raw_fd(),
+            None,
+            &large_var,
+            None,
+            true,
+        )
+        .expect("large finite cgroup fallback should clamp below MAX_ZSTD_WINDOW");
+        assert_eq!(
+            win_large_cgroup,
+            ((ZSTD_FALLBACK_ALLOWANCE - DEFAULT_ZSTD_OVERHEAD_BYTES) / 2) as u64
+        );
+        assert!(win_large_cgroup < MAX_ZSTD_WINDOW);
+
+        // Tight cgroup (64 MiB headroom + 8 MiB payload + 6 MiB remaining = 78 MiB):
+        // compute_extraction_zstd_max_window clamps window to (6 MiB - 4 MiB)/2 = 1 MiB.
+        let tight = CgroupLimits {
+            version: 2,
+            memory_limit: Some(78 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(78 * 1024 * 1024),
+            live_memfd_ceiling: Some(78 * 1024 * 1024),
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+        let win_tight = check_extraction_budget(
+            Some(tight),
+            junk_fd.as_raw_fd(),
+            None,
+            &junk_var,
+            None,
+            true,
+        )
+        .expect("tight cgroup should clamp fallback window via LAW-KANI-06");
+        assert_eq!(win_tight, 1024 * 1024);
+
+        // Insufficient cgroup (74 MiB <= 64 MiB headroom + 8 MiB payload + 4 MiB overhead) must reject.
+        let too_tight = CgroupLimits {
+            memory_limit: Some(74 * 1024 * 1024),
+            effective_memory_limit: Some(74 * 1024 * 1024),
+            live_memfd_ceiling: Some(74 * 1024 * 1024),
+            ..tight
+        };
+        assert!(
+            check_extraction_budget(
+                Some(too_tight),
+                junk_fd.as_raw_fd(),
+                None,
+                &junk_var,
+                None,
+                true,
+            )
+            .is_err(),
+            "insufficient retained cgroup budget must fail closed on fallback window"
+        );
+
+        // Live memfd tightening on fallback window reports live headroom error specifically.
+        let live_tight = CgroupLimits {
+            memory_limit: Some(128 * 1024 * 1024),
+            effective_memory_limit: Some(128 * 1024 * 1024),
+            live_memfd_ceiling: Some(74 * 1024 * 1024),
+            ..tight
+        };
+        assert_eq!(
+            check_extraction_budget(
+                Some(live_tight),
+                junk_fd.as_raw_fd(),
+                None,
+                &junk_var,
+                None,
+                true,
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds live cgroup headroom"
+        );
+
+        // Non-single-segment Zstd frame with valid 64 KiB Window_Descriptor (exp=6, mantissa=0 => 0x30)
+        // exercises LAW-KANI-06 parse_zstd_window_descriptor Ok branch; 4-byte/5-byte truncations return Ok(None).
+        let non_ss_ok = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 0x30, 0x01, 0x00, 0x00];
+        let ns_path = dir.join("non_ss.bin");
+        fs::write(&ns_path, non_ss_ok).unwrap();
+        let ns_c = bytes_to_cstr(ns_path.as_os_str().as_bytes()).unwrap();
+        let ns_fd = open_nul_readonly(&ns_c).unwrap();
+        assert_eq!(
+            inspect_zstd_frame_window_at(ns_fd.as_raw_fd(), None, 0, non_ss_ok.len() as u64),
+            Ok(Some(64 * 1024))
+        );
+        assert_eq!(
+            inspect_zstd_frame_window_at(ns_fd.as_raw_fd(), None, 0, 4),
+            Ok(None)
+        );
+        assert_eq!(
+            inspect_zstd_frame_window_at(ns_fd.as_raw_fd(), None, 0, 5),
+            Ok(None)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -93,6 +93,28 @@ func DecompressWithOptionalDictAndWindow(
 	return c.Decompress(w, r, uncompressedSize)
 }
 
+// DecompressSectionWithOptionalDict pre-inspects Zstd frame headers at [offset, offset+compressedSize)
+// (rejecting excessive consecutive skippable frames and windows beyond DefaultDecoderMaxWindow)
+// before streaming decompression into w with the inspected per-frame window cap.
+func DecompressSectionWithOptionalDict(
+	c Codec,
+	w io.Writer,
+	r io.ReaderAt,
+	offset, compressedSize, uncompressedSize int64,
+	dict []byte,
+) error {
+	var maxWindow uint64
+	if _, ok := c.(*ZstdCodec); ok {
+		win, err := InspectZstdFrameWindow(r, offset, compressedSize)
+		if err != nil {
+			return err
+		}
+		maxWindow = win
+	}
+	secReader := io.NewSectionReader(r, offset, compressedSize)
+	return DecompressWithOptionalDictAndWindow(c, w, secReader, uncompressedSize, dict, maxWindow)
+}
+
 // boundedWriter wraps an io.Writer and enforces an upper bound on total bytes written.
 // If a write operation attempts to exceed the bound, it writes up to the bound and returns ErrSizeMismatch.
 type boundedWriter struct {

@@ -11,10 +11,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use microfat_stub_core::cgroup::{
     admit_v3_decode_workers, compute_gomaxprocs, zstd_decoder_memory, DEFAULT_MIN_HEADROOM_BYTES,
     DEFAULT_ZSTD_MAX_DECODER_MEMORY, DEFAULT_ZSTD_MAX_WINDOW, DEFAULT_ZSTD_OVERHEAD_BYTES,
-    V3_WORKER_STACK_BYTES,
+    UNLIMITED_CGROUP_V1_THRESHOLD, V3_WORKER_STACK_BYTES,
 };
 use microfat_stub_core::codec_bounds::{
-    LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW, ZSTD_FALLBACK_ALLOWANCE,
+    compute_extraction_zstd_max_window, LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW, MIN_ZSTD_WINDOW,
 };
 use microfat_stub_core::elffilter::{transform_arm64, transform_x86_64};
 use microfat_stub_core::format::{DictMeta, SelectedVariant};
@@ -144,6 +144,7 @@ pub fn plan_v3_extraction(
     let mut uses_zstd = false;
     let mut uses_lz4 = false;
     let mut has_inspected_zstd_win = false;
+    let mut has_uninspected_zstd = false;
     let mut max_inspected_win = 0u64;
 
     for ext_res in index.selected.extents(index.header.machine) {
@@ -172,14 +173,19 @@ pub fn plan_v3_extraction(
             }
             V3BlockCodec::Zstd => {
                 uses_zstd = true;
-                if let Some(w) = inspect_zstd_frame_window_at(
+                match inspect_zstd_frame_window_at(
                     self_fd,
                     mapped,
                     meta.offset,
                     u64::from(meta.compressed_size),
                 )? {
-                    has_inspected_zstd_win = true;
-                    max_inspected_win = cmp::max(max_inspected_win, w);
+                    Some(w) => {
+                        has_inspected_zstd_win = true;
+                        max_inspected_win = cmp::max(max_inspected_win, w);
+                    }
+                    None => {
+                        has_uninspected_zstd = true;
+                    }
                 }
             }
         }
@@ -192,10 +198,98 @@ pub fn plan_v3_extraction(
         return Err("Format v3 variant contains empty or oversized block budget");
     }
 
+    let ceiling_opt = limits.and_then(|l| l.extraction_ceiling(for_memfd));
+    let finite_ceiling = ceiling_opt.filter(|&c| c < UNLIMITED_CGROUP_V1_THRESHOLD);
+    let retained_after_headroom =
+        finite_ceiling.map(|c| c.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES));
+    let lz4_worker_mem = if uses_lz4 { LZ4_DECODER_ALLOWANCE } else { 0 };
+    let cpu_cap = limits
+        .and_then(|l| compute_gomaxprocs(l.quota_us, l.period_us))
+        .map_or_else(online_cpu_count, |q| usize::try_from(q).unwrap_or(1).max(1));
+
     let (zstd_max_window, zstd_worker_mem) = if !uses_zstd {
         (MAX_ZSTD_WINDOW, 0i64)
-    } else if has_inspected_zstd_win {
-        let win_i64 = i64::try_from(max_inspected_win)
+    } else {
+        let inspected_win = if has_inspected_zstd_win && !has_uninspected_zstd {
+            Some(max_inspected_win)
+        } else {
+            None
+        };
+        let bounded_win = match compute_extraction_zstd_max_window(
+            inspected_win,
+            retained_after_headroom,
+            max_block_raw_size as i64,
+            dict_i64,
+            payload_i64,
+        ) {
+            Ok(w) => {
+                if inspected_win.is_none() && finite_ceiling.is_none() {
+                    let block_bound = cmp::max(max_inspected_win, max_block_raw_size as u64)
+                        .min(V3_MAX_BLOCK_RAW_SIZE);
+                    cmp::min(w, block_bound).max(MIN_ZSTD_WINDOW)
+                } else {
+                    w
+                }
+            }
+            Err(_) => {
+                if let (Some(lim), Some(eff)) =
+                    (limits, limits.and_then(|l| l.effective_memory_limit))
+                {
+                    if for_memfd && lim.live_memfd_tightened() {
+                        if let Ok(eff_win) = compute_extraction_zstd_max_window(
+                            inspected_win,
+                            Some(eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)),
+                            max_block_raw_size as i64,
+                            dict_i64,
+                            payload_i64,
+                        ) {
+                            if let Some(eff_zstd_mem) = i64::try_from(eff_win.max(MIN_ZSTD_WINDOW))
+                                .ok()
+                                .and_then(|win_i64| {
+                                    zstd_decoder_memory(
+                                        win_i64,
+                                        DEFAULT_ZSTD_MAX_WINDOW,
+                                        DEFAULT_ZSTD_OVERHEAD_BYTES,
+                                        DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+                                    )
+                                })
+                            {
+                                let eff_base = V3_COPY_BUFFER_ALLOWANCE
+                                    .saturating_add(eff_zstd_mem)
+                                    .saturating_add(lz4_worker_mem)
+                                    .saturating_add(max_block_raw_size as i64);
+                                let eff_extra = V3_WORKER_STACK_BYTES
+                                    .saturating_add(max_block_raw_size as i64)
+                                    .saturating_add(eff_zstd_mem)
+                                    .saturating_add(lz4_worker_mem);
+                                if admit_v3_decode_workers(
+                                    cpu_cap,
+                                    unique_blocks,
+                                    payload_i64,
+                                    dict_i64,
+                                    eff_base,
+                                    eff_extra,
+                                    DEFAULT_MIN_HEADROOM_BYTES,
+                                    Some(eff),
+                                )
+                                .is_some()
+                                {
+                                    return Err(
+                                        "estimated extraction memory exceeds live cgroup headroom",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                return Err(if inspected_win.is_some() {
+                    "zstd frame window exceeds maximum allowed size"
+                } else {
+                    "estimated extraction memory exceeds cgroup ceiling"
+                });
+            }
+        };
+        let win_i64 = i64::try_from(bounded_win.max(MIN_ZSTD_WINDOW))
             .map_err(|_| "zstd frame window exceeds maximum allowed size")?;
         let mem = zstd_decoder_memory(
             win_i64,
@@ -204,12 +298,9 @@ pub fn plan_v3_extraction(
             DEFAULT_ZSTD_MAX_DECODER_MEMORY,
         )
         .ok_or("zstd frame window exceeds maximum allowed size")?;
-        (max_inspected_win, mem)
-    } else {
-        (MAX_ZSTD_WINDOW, ZSTD_FALLBACK_ALLOWANCE)
+        (bounded_win, mem)
     };
 
-    let lz4_worker_mem = if uses_lz4 { LZ4_DECODER_ALLOWANCE } else { 0 };
     let base_decoder = V3_COPY_BUFFER_ALLOWANCE
         .saturating_add(zstd_worker_mem)
         .saturating_add(lz4_worker_mem)
@@ -218,11 +309,6 @@ pub fn plan_v3_extraction(
         .saturating_add(max_block_raw_size as i64)
         .saturating_add(zstd_worker_mem)
         .saturating_add(lz4_worker_mem);
-
-    let cpu_cap = limits
-        .and_then(|l| compute_gomaxprocs(l.quota_us, l.period_us))
-        .map_or_else(online_cpu_count, |q| usize::try_from(q).unwrap_or(1).max(1));
-    let ceiling_opt = limits.and_then(|l| l.extraction_ceiling(for_memfd));
 
     let workers = match admit_v3_decode_workers(
         cpu_cap,
@@ -935,6 +1021,208 @@ mod tests {
             assert!(err.contains("SHA-256"));
             let _ = MappedWritableFile::try_map_fd(target_raw, 0);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_synthetic_v3_zstd_block_container(
+        block_bytes: &[u8],
+        raw_len: usize,
+    ) -> V3ArchiveBuild {
+        let orig = vec![0x42u8; raw_len];
+        let orig_sha = FastSha256::digest(&orig);
+        let mut container = b"STUBHDR!".to_vec();
+        let blk_off = container.len() as u64;
+        container.extend_from_slice(block_bytes);
+        let index_off = container.len() as u64;
+
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"\x00\xFAM3");
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(b"app");
+        idx.push(5);
+        idx.extend_from_slice(b"linux");
+        idx.push(5);
+        idx.extend_from_slice(b"amd64");
+        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        idx.push(0); // no dict
+                     // 1 Zstd block in pool (codec = 1)
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.extend_from_slice(&blk_off.to_le_bytes());
+        idx.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
+        idx.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        idx.push(1u8); // V3BlockCodec::Zstd
+        idx.extend_from_slice(&orig_sha);
+
+        // 1 baseline variant
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.push(2);
+        idx.extend_from_slice(b"v1");
+        idx.push(0);
+        idx.extend_from_slice(&(raw_len as u64).to_le_bytes());
+        idx.extend_from_slice(&orig_sha);
+        idx.extend_from_slice(&0u32.to_le_bytes());
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.extend_from_slice(&0u32.to_le_bytes());
+        idx.extend_from_slice(&0u64.to_le_bytes());
+        idx.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        idx.push(0);
+
+        let idx_len = idx.len();
+        let idx_sha = FastSha256::digest(&idx);
+        container.extend_from_slice(&idx);
+        V3ArchiveBuild {
+            bytes: container,
+            orig,
+            index_offset: index_off,
+            index_len: idx_len,
+            index_sha: idx_sha,
+        }
+    }
+
+    #[test]
+    fn plan_v3_extraction_rejects_excessive_zstd_skippable_frames_and_clamps_fallback() {
+        let dir = make_temp_dir("v3-zstd-skip");
+        let mut valid_frame = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10];
+        let blk = [0x42u8; 16];
+        let hdr: u32 = 1 | ((blk.len() as u32) << 3);
+        valid_frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        valid_frame.extend_from_slice(&blk);
+
+        // 9 leading skippable frames (> ZSTD_MAX_SKIPPABLE_FRAMES) must fail closed in plan_v3_extraction.
+        let mut skip9 = Vec::new();
+        for _ in 0..=microfat_stub_core::codec_bounds::ZSTD_MAX_SKIPPABLE_FRAMES {
+            skip9.extend_from_slice(
+                &microfat_stub_core::codec_bounds::ZSTD_SKIPPABLE_BASE.to_le_bytes(),
+            );
+            skip9.extend_from_slice(&0u32.to_le_bytes());
+        }
+        skip9.extend_from_slice(&valid_frame);
+        let built_bad = build_synthetic_v3_zstd_block_container(&skip9, 16);
+        let bad_path = dir.join("skip9.fat");
+        fs::write(&bad_path, &built_bad.bytes).unwrap();
+        let bad_c = bytes_to_cstr(bad_path.as_os_str().as_bytes()).unwrap();
+        let bad_fd = open_nul_readonly(&bad_c).unwrap();
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: built_bad.index_offset,
+            index_size: built_bad.index_len,
+            expected_index_sha256: built_bad.index_sha,
+        };
+        let idx_start = built_bad.index_offset as usize;
+        let validated_bad = verify_and_select_v3(
+            &tr,
+            &built_bad.bytes[idx_start..idx_start + built_bad.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        assert!(
+            plan_v3_extraction(None, bad_fd.as_raw_fd(), None, &validated_bad, true).is_err(),
+            "Format v3 plan must reject >8 skippable frames before worker admission"
+        );
+
+        // Corrupt non-zstd block magic (returns Ok(None)) must clamp zstd_max_window below MAX_ZSTD_WINDOW.
+        let built_junk = build_synthetic_v3_zstd_block_container(b"not-zstd-block!!", 16);
+        let junk_path = dir.join("junk.fat");
+        fs::write(&junk_path, &built_junk.bytes).unwrap();
+        let junk_c = bytes_to_cstr(junk_path.as_os_str().as_bytes()).unwrap();
+        let junk_fd = open_nul_readonly(&junk_c).unwrap();
+        let tr_junk = microfat_stub_core::format::TrailerInfo {
+            index_offset: built_junk.index_offset,
+            index_size: built_junk.index_len,
+            expected_index_sha256: built_junk.index_sha,
+        };
+        let idx_start_j = built_junk.index_offset as usize;
+        let validated_junk = verify_and_select_v3(
+            &tr_junk,
+            &built_junk.bytes[idx_start_j..idx_start_j + built_junk.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        let plan = plan_v3_extraction(None, junk_fd.as_raw_fd(), None, &validated_junk, true)
+            .expect("clamped fallback plan should succeed without cgroup limits");
+        assert!(
+            plan.zstd_max_window < MAX_ZSTD_WINDOW,
+            "v3 fallback plan must not grant MAX_ZSTD_WINDOW on None, got {}",
+            plan.zstd_max_window
+        );
+
+        // Live-memfd tightening on uninspected Format v3 Zstd block fails closed with live headroom error.
+        let v3_live_tight = CgroupLimits {
+            version: 2,
+            memory_limit: Some(128 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(128 * 1024 * 1024),
+            live_memfd_ceiling: Some(64 * 1024 * 1024),
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+        assert_eq!(
+            plan_v3_extraction(
+                Some(v3_live_tight),
+                junk_fd.as_raw_fd(),
+                None,
+                &validated_junk,
+                true,
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds live cgroup headroom"
+        );
+
+        // Borderline static ceiling (68 MiB + 16 KiB) admits compute_extraction_zstd_max_window
+        // alone, yet fails full Format v3 worker admission (64 MiB headroom + 4 MiB + 2 KiB zstd +
+        // 32 KiB copy allowance > 68 MiB + 16 KiB), so it must report the static cgroup ceiling error.
+        let v3_static_borderline = CgroupLimits {
+            memory_limit: Some(68 * 1024 * 1024 + 16 * 1024),
+            effective_memory_limit: Some(68 * 1024 * 1024 + 16 * 1024),
+            live_memfd_ceiling: Some(64 * 1024 * 1024),
+            ..v3_live_tight
+        };
+        assert_eq!(
+            plan_v3_extraction(
+                Some(v3_static_borderline),
+                junk_fd.as_raw_fd(),
+                None,
+                &validated_junk,
+                true,
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds cgroup ceiling"
+        );
+
+        // Positive control: 8 leading skippable frames + valid Zstd frame succeeds cleanly.
+        let mut skip8 = Vec::new();
+        for _ in 0..microfat_stub_core::codec_bounds::ZSTD_MAX_SKIPPABLE_FRAMES {
+            skip8.extend_from_slice(
+                &microfat_stub_core::codec_bounds::ZSTD_SKIPPABLE_BASE.to_le_bytes(),
+            );
+            skip8.extend_from_slice(&0u32.to_le_bytes());
+        }
+        skip8.extend_from_slice(&valid_frame);
+        let built_ok = build_synthetic_v3_zstd_block_container(&skip8, 16);
+        let ok_path = dir.join("skip8.fat");
+        fs::write(&ok_path, &built_ok.bytes).unwrap();
+        let ok_c = bytes_to_cstr(ok_path.as_os_str().as_bytes()).unwrap();
+        let ok_fd = open_nul_readonly(&ok_c).unwrap();
+        let tr_ok = microfat_stub_core::format::TrailerInfo {
+            index_offset: built_ok.index_offset,
+            index_size: built_ok.index_len,
+            expected_index_sha256: built_ok.index_sha,
+        };
+        let idx_start_ok = built_ok.index_offset as usize;
+        let validated_ok = verify_and_select_v3(
+            &tr_ok,
+            &built_ok.bytes[idx_start_ok..idx_start_ok + built_ok.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        let ok_plan =
+            plan_v3_extraction(None, ok_fd.as_raw_fd(), None, &validated_ok, true).unwrap();
+        assert_eq!(ok_plan.zstd_max_window, MIN_ZSTD_WINDOW);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

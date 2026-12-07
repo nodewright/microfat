@@ -38,8 +38,9 @@ func extractVariantWithDict(
 
 	hasher := sha256.New()
 	mw := io.MultiWriter(w, hasher)
-	secReader := io.NewSectionReader(r, entry.Offset, entry.CompressedSize)
-	if err := codec.DecompressWithOptionalDict(c, mw, secReader, entry.UncompressedSize, dictBytes); err != nil {
+	if err := codec.DecompressSectionWithOptionalDict(
+		c, mw, r, entry.Offset, entry.CompressedSize, entry.UncompressedSize, dictBytes,
+	); err != nil {
 		return fmt.Errorf("decompressing variant %s: %w", entry.Level, err)
 	}
 
