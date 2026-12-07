@@ -116,6 +116,44 @@ func TestEnvironmentAndProcess(t *testing.T) {
 	require.False(t, onlyExitStatus(fmt.Errorf("wrapped: %w", &exec.ExitError{})))
 }
 
+func TestCleanEnvironmentNeverReturnsNil(t *testing.T) {
+	cases := []struct {
+		name  string
+		input []string
+	}{
+		{name: "nil input", input: nil},
+		{name: "empty input", input: []string{}},
+		{
+			name: "all blocked vars",
+			input: []string{
+				"MICROFAT_CACHE_DIR=/tmp/evil",
+				"MICROFAT_EXEC_MODE=cache",
+				"GOGC=off",
+				"GOMEMLIMIT=1GiB",
+				"GOMAXPROCS=1",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cleaned := CleanEnvironment(tc.input)
+			require.NotNil(t, cleaned, "CleanEnvironment must return non-nil []string{} so exec.Cmd does not inherit os.Environ()")
+			require.Empty(t, cleaned)
+		})
+	}
+
+	// Verify end-to-end that passing CleanEnvironment of all-blocked vars to ExecuteProcess
+	// does not leak ambient parent MICROFAT_* variables to the child process.
+	t.Setenv("MICROFAT_TEST_ENV_LEAK", "leaked")
+	res, err := ExecuteProcess(t.Context(), process.Spec{
+		Path: "/bin/sh",
+		Args: []string{"-c", `test -z "${MICROFAT_TEST_ENV_LEAK:-}"`},
+		Env:  CleanEnvironment([]string{"MICROFAT_TEST_ENV_LEAK=leaked", "GOGC=off"}),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 0, res.ExitCode, "child process inherited ambient MICROFAT_TEST_ENV_LEAK from parent environment")
+}
+
 func makeArchive(t *testing.T, options Options, entries []*tar.Header) {
 	t.Helper()
 	file, err := os.Create(filepath.Join(options.Dist, "microfat_"+options.Version+"_linux_"+options.Arch+".tar.gz"))
