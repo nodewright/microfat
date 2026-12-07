@@ -208,15 +208,37 @@ func TestResolveVerifiedExecutableNativeAndNonLinux(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		xdg := filepath.Join(dir, "xdg")
-		require.NoError(t, os.MkdirAll(filepath.Join(xdg, "microfat"), 0o700))
+		cacheDir := filepath.Join(xdg, "microfat")
+		require.NoError(t, os.MkdirAll(cacheDir, 0o700))
+		insecureDir := filepath.Join(dir, "insecure")
+		require.NoError(t, os.MkdirAll(insecureDir, 0o755))
+		require.NoError(t, os.Chmod(insecureDir, 0o777))
+
+		validDigest := strings.Repeat("a", exeSHA256HexLen)
+		upperDigest := strings.Repeat("A", exeSHA256HexLen)
+
 		deps := defaultResolverDeps()
 		deps.lookupEnv = testResolverEnv(map[string]string{
-			"MICROFAT_CACHE_DIR": "/",
-			"XDG_CACHE_HOME":     xdg,
+			testCacheDirKey:  "/",
+			"XDG_CACHE_HOME": "  " + xdg + "  ",
 		})
 		assert.False(t, isInsideCacheExeTarget("/usr/bin/other", deps))
-		assert.True(t, isInsideCacheExeTarget(filepath.Join(xdg, "microfat", "abcd"+exeDeletedSuffix), deps))
+		assert.False(t, isInsideCacheExeTarget(filepath.Join("/", validDigest), deps))
+		assert.False(t, isInsideCacheExeTarget(filepath.Join(cacheDir, "abcd"+exeDeletedSuffix), deps))
+		assert.False(t, isInsideCacheExeTarget(filepath.Join(cacheDir, upperDigest), deps))
+		assert.False(t, isInsideCacheExeTarget(filepath.Join(cacheDir, "nested", validDigest), deps))
+		assert.True(t, isInsideCacheExeTarget(filepath.Join(cacheDir, validDigest+exeDeletedSuffix), deps))
 		assert.Equal(t, filepath.Join(xdg, "missing"), evalAncestorSymlinks(filepath.Join(xdg, "missing"), filepath.EvalSymlinks))
+
+		deps.lookupEnv = testResolverEnv(map[string]string{
+			testCacheDirKey: insecureDir,
+		})
+		assert.False(t, isInsideCacheExeTarget(filepath.Join(insecureDir, validDigest), deps))
+
+		deps.lookupEnv = testResolverEnv(map[string]string{
+			testCacheDirKey: dir,
+		})
+		assert.False(t, isInsideCacheExeTarget(filepath.Join(dir, "bin", "microfat"), deps))
 	})
 
 	t.Run("NativeSameFileMismatchFailsClosed", func(t *testing.T) {
@@ -296,19 +318,44 @@ func TestResolveVerifiedExecutableNativeAndNonLinux(t *testing.T) {
 		require.Error(t, err)
 	})
 
-	t.Run("CacheRootEdgeCases", func(t *testing.T) {
+	t.Run("CacheDirSecurityValidation", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		xdg := filepath.Join(dir, "xdg")
-		require.NoError(t, os.MkdirAll(filepath.Join(xdg, "microfat"), 0o700))
-		deps := defaultResolverDeps()
-		deps.lookupEnv = testResolverEnv(map[string]string{
-			"MICROFAT_CACHE_DIR": "/",
-			"XDG_CACHE_HOME":     xdg,
-		})
-		assert.False(t, isInsideCacheExeTarget("/usr/bin/other", deps))
-		assert.True(t, isInsideCacheExeTarget(filepath.Join(xdg, "microfat", "abcd"+exeDeletedSuffix), deps))
-		assert.Equal(t, filepath.Join(xdg, "missing"), evalAncestorSymlinks(filepath.Join(xdg, "missing"), filepath.EvalSymlinks))
+		euid := os.Geteuid()
+
+		validDir := filepath.Join(dir, "private-cache")
+		require.NoError(t, os.MkdirAll(validDir, 0o700))
+		assert.True(t, defaultValidateCacheDirSecurity(validDir, euid))
+
+		// Root, empty, and missing paths must be rejected.
+		assert.False(t, defaultValidateCacheDirSecurity(string(filepath.Separator), euid))
+		assert.False(t, defaultValidateCacheDirSecurity("", euid))
+		assert.False(t, defaultValidateCacheDirSecurity(filepath.Join(dir, "does-not-exist"), euid))
+
+		// Leaf symlink and non-directory regular file must be rejected.
+		leafLink := filepath.Join(dir, "cache-symlink")
+		require.NoError(t, os.Symlink(validDir, leafLink))
+		assert.False(t, defaultValidateCacheDirSecurity(leafLink, euid))
+
+		regFile := filepath.Join(dir, "not-a-dir")
+		require.NoError(t, os.WriteFile(regFile, []byte("x"), 0o600))
+		assert.False(t, defaultValidateCacheDirSecurity(regFile, euid))
+
+		// Group/world-writable directory must be rejected.
+		writableDir := filepath.Join(dir, "writable")
+		require.NoError(t, os.MkdirAll(writableDir, 0o700))
+		require.NoError(t, os.Chmod(writableDir, 0o777))
+		assert.False(t, defaultValidateCacheDirSecurity(writableDir, euid))
+
+		// Special mode bits (sticky/setgid/setuid) must be rejected.
+		stickyDir := filepath.Join(dir, "sticky")
+		require.NoError(t, os.MkdirAll(stickyDir, 0o700))
+		require.NoError(t, os.Chmod(stickyDir, 0o700|os.ModeSticky))
+		assert.False(t, defaultValidateCacheDirSecurity(stickyDir, euid))
+
+		// Foreign UID and negative euid must be rejected.
+		assert.False(t, defaultValidateCacheDirSecurity(validDir, euid+1))
+		assert.False(t, defaultValidateCacheDirSecurity(validDir, -1))
 	})
 
 	t.Run("ReadlinkErrorFallsBackAndNonRegularFails", func(t *testing.T) {
@@ -390,7 +437,7 @@ func TestResolveVerifiedExecutableDispatchedOrigins(t *testing.T) {
 					testSelectedVariantKey: "v3",
 					testSelectedSizeKey:    payloadSizeStr,
 					testDigestKey:          payloadHex,
-					"MICROFAT_CACHE_DIR":   cacheRoot,
+					testCacheDirKey:        cacheRoot,
 				}
 				for k, v := range tc.extraEnv {
 					env[k] = v
@@ -810,7 +857,7 @@ func TestResolveVerifiedExecutableFormatV3(t *testing.T) {
 					testSelectedVariantKey: "v3",
 					testSelectedSizeKey:    payloadSizeStr,
 					testDigestKey:          strings.ToUpper(payloadHex),
-					"MICROFAT_CACHE_DIR":   cacheRoot,
+					testCacheDirKey:        cacheRoot,
 				})
 
 				got, err := resolveVerifiedExecutableWithDeps(deps)

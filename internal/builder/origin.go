@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nodewright/microfat/internal/cache"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/install"
@@ -28,10 +29,10 @@ var (
 )
 
 func defaultResolveCacheDir() string {
-	if envDir := os.Getenv(format.EnvCacheDir); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv(format.EnvCacheDir)); envDir != "" {
 		return envDir
 	}
-	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		return filepath.Join(xdg, "microfat")
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -109,12 +110,32 @@ func isMemfdTarget(target string) bool {
 	return true
 }
 
+const (
+	exeDeletedSuffix      = " (deleted)"
+	canonicalSHA256HexLen = 64
+)
+
+var validateCacheDirSecurityFunc = format.ValidateCacheDirectorySecurity
+
+func isCanonicalLowerHexSHA256(name string) bool {
+	if len(name) != canonicalSHA256HexLen {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func getCandidateCacheRoots() []string {
 	var roots []string
-	if envDir := os.Getenv(format.EnvCacheDir); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv(format.EnvCacheDir)); envDir != "" {
 		roots = append(roots, envDir)
 	}
-	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		roots = append(roots, filepath.Join(xdg, "microfat"))
 	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 		roots = append(roots, filepath.Join(home, ".cache", "microfat"))
@@ -124,42 +145,59 @@ func getCandidateCacheRoots() []string {
 }
 
 func evalAncestorSymlinks(p string) string {
-	if eval, err := evalSymlinksFunc(p); err == nil && eval != "" {
+	cleanTarget := strings.TrimSuffix(p, exeDeletedSuffix)
+	if eval, err := evalSymlinksFunc(cleanTarget); err == nil && eval != "" {
 		return eval
 	}
-	dir := filepath.Dir(p)
+	dir := filepath.Dir(cleanTarget)
 	if evalDir, err := evalSymlinksFunc(dir); err == nil && evalDir != "" {
-		return filepath.Join(evalDir, filepath.Base(p))
+		return filepath.Join(evalDir, filepath.Base(cleanTarget))
 	}
-	return p
+	return cleanTarget
 }
 
 func isInsideCache(target string) bool {
-	targetAbs, err := filepath.Abs(target)
+	targetAbs, err := filepath.Abs(strings.TrimSuffix(target, exeDeletedSuffix))
 	if err != nil {
 		return false
 	}
 	targetAbs = evalAncestorSymlinks(targetAbs)
+	if !isCanonicalLowerHexSHA256(filepath.Base(targetAbs)) {
+		return false
+	}
 
 	roots := getCandidateCacheRoots()
 	if resolveCacheDirFDFunc != nil {
-		if _, cDir, err := resolveCacheDirFDFunc(""); err == nil && cDir != "" {
-			roots = append([]string{cDir}, roots...)
+		if fd, cDir, err := resolveCacheDirFDFunc(""); err == nil {
+			if fd >= 0 {
+				_ = cache.CloseFD(fd)
+			}
+			if cDir != "" {
+				roots = append([]string{cDir}, roots...)
+			}
 		}
 	}
 
 	for _, root := range roots {
-		rootAbs, err := filepath.Abs(root)
+		rawRootAbs, err := filepath.Abs(root)
 		if err != nil {
 			continue
 		}
-		rootAbs = evalAncestorSymlinks(rootAbs)
+		if rawRootAbs == string(filepath.Separator) {
+			continue
+		}
+		if validateCacheDirSecurityFunc != nil {
+			if secErr := validateCacheDirSecurityFunc(rawRootAbs); secErr != nil {
+				continue
+			}
+		}
+		rootAbs := evalAncestorSymlinks(rawRootAbs)
 
 		rel, err := filepath.Rel(rootAbs, targetAbs)
 		if err != nil {
 			continue
 		}
-		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.ContainsRune(rel, filepath.Separator) {
 			continue
 		}
 		return true

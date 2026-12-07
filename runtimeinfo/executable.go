@@ -93,34 +93,36 @@ const (
 )
 
 type resolverDeps struct {
-	goos         string
-	goarch       string
-	lookupEnv    func(string) (string, bool)
-	osExecutable func() (string, error)
-	evalSymlinks func(string) (string, error)
-	readlinkSelf func() (string, error)
-	statPath     func(string) (os.FileInfo, error)
-	openRegular  func(string) (*os.File, os.FileInfo, error)
-	hashSelfExe  func() (int64, string, error)
-	userHomeDir  func() (string, error)
-	tempDir      func() string
-	geteuid      func() int
+	goos             string
+	goarch           string
+	lookupEnv        func(string) (string, bool)
+	osExecutable     func() (string, error)
+	evalSymlinks     func(string) (string, error)
+	readlinkSelf     func() (string, error)
+	statPath         func(string) (os.FileInfo, error)
+	openRegular      func(string) (*os.File, os.FileInfo, error)
+	hashSelfExe      func() (int64, string, error)
+	userHomeDir      func() (string, error)
+	tempDir          func() string
+	geteuid          func() int
+	validateCacheDir func(string) bool
 }
 
 func defaultResolverDeps() resolverDeps {
 	return resolverDeps{
-		goos:         runtime.GOOS,
-		goarch:       runtime.GOARCH,
-		lookupEnv:    os.LookupEnv,
-		osExecutable: os.Executable,
-		evalSymlinks: filepath.EvalSymlinks,
-		readlinkSelf: func() (string, error) { return os.Readlink("/proc/self/exe") },
-		statPath:     os.Stat,
-		openRegular:  openRegularNonblock,
-		hashSelfExe:  defaultHashSelfExe,
-		userHomeDir:  os.UserHomeDir,
-		tempDir:      os.TempDir,
-		geteuid:      os.Geteuid,
+		goos:             runtime.GOOS,
+		goarch:           runtime.GOARCH,
+		lookupEnv:        os.LookupEnv,
+		osExecutable:     os.Executable,
+		evalSymlinks:     filepath.EvalSymlinks,
+		readlinkSelf:     func() (string, error) { return os.Readlink("/proc/self/exe") },
+		statPath:         os.Stat,
+		openRegular:      openRegularNonblock,
+		hashSelfExe:      defaultHashSelfExe,
+		userHomeDir:      os.UserHomeDir,
+		tempDir:          os.TempDir,
+		geteuid:          os.Geteuid,
+		validateCacheDir: nil,
 	}
 }
 
@@ -358,13 +360,28 @@ func evalAncestorSymlinks(p string, evalSymlinks func(string) (string, error)) s
 	return cleanTarget
 }
 
+func isCanonicalLowerHexSHA256(name string) bool {
+	if len(name) != exeSHA256HexLen {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func candidateCacheRoots(deps resolverDeps) []string {
 	var roots []string
-	if envDir, ok := deps.lookupEnv("MICROFAT_CACHE_DIR"); ok && envDir != "" {
-		roots = append(roots, envDir)
+	if envDir, ok := deps.lookupEnv("MICROFAT_CACHE_DIR"); ok {
+		if trimmed := strings.TrimSpace(envDir); trimmed != "" {
+			roots = append(roots, trimmed)
+		}
 	}
-	if xdg, ok := deps.lookupEnv("XDG_CACHE_HOME"); ok && xdg != "" {
-		roots = append(roots, filepath.Join(xdg, "microfat"))
+	if xdg, ok := deps.lookupEnv("XDG_CACHE_HOME"); ok && strings.TrimSpace(xdg) != "" {
+		roots = append(roots, filepath.Join(strings.TrimSpace(xdg), "microfat"))
 	} else if home, err := deps.userHomeDir(); err == nil && home != "" {
 		roots = append(roots, filepath.Join(home, ".cache", "microfat"))
 	}
@@ -375,26 +392,39 @@ func candidateCacheRoots(deps resolverDeps) []string {
 }
 
 func isInsideCacheExeTarget(target string, deps resolverDeps) bool {
-	targetAbs, err := filepath.Abs(target)
+	targetAbs, err := filepath.Abs(strings.TrimSuffix(target, exeDeletedSuffix))
 	if err != nil {
 		return false
 	}
 	targetAbs = evalAncestorSymlinks(targetAbs, deps.evalSymlinks)
+	if !isCanonicalLowerHexSHA256(filepath.Base(targetAbs)) {
+		return false
+	}
+
+	validateDir := deps.validateCacheDir
+	if validateDir == nil {
+		validateDir = func(dir string) bool {
+			return defaultValidateCacheDirSecurity(dir, deps.geteuid())
+		}
+	}
 
 	for _, root := range candidateCacheRoots(deps) {
-		rootAbs, err := filepath.Abs(root)
+		rawRootAbs, err := filepath.Abs(root)
 		if err != nil {
 			continue
 		}
-		rootAbs = evalAncestorSymlinks(rootAbs, deps.evalSymlinks)
-		if rootAbs == string(filepath.Separator) {
+		if rawRootAbs == string(filepath.Separator) {
 			continue
 		}
+		if !validateDir(rawRootAbs) {
+			continue
+		}
+		rootAbs := evalAncestorSymlinks(rawRootAbs, deps.evalSymlinks)
 		rel, err := filepath.Rel(rootAbs, targetAbs)
 		if err != nil {
 			continue
 		}
-		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.ContainsRune(rel, filepath.Separator) {
 			continue
 		}
 		return true

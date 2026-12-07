@@ -1134,6 +1134,11 @@ func wrapExplicitCacheDirErr(sourceDesc string, err error) error {
 	return fmt.Errorf("%s is insecure: %w", sourceDesc, err)
 }
 
+// ValidateCacheDirectorySecurity verifies that an existing directory satisfies microfat cache security invariants.
+func ValidateCacheDirectorySecurity(dir string) error {
+	return validateCacheDirSecurity(dir)
+}
+
 func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) {
 	if customDir != "" {
 		cleanDir := filepath.Clean(customDir)
@@ -1147,7 +1152,7 @@ func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) 
 		return fd, cleanDir, nil
 	}
 
-	if envDir := os.Getenv(EnvCacheDir); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv(EnvCacheDir)); envDir != "" {
 		cleanDir := filepath.Clean(envDir)
 		if err := prepareCacheDir(cleanDir, materialize); err != nil {
 			return -1, "", fmt.Errorf("creating cache directory from %s (%s): %w", EnvCacheDir, cleanDir, err)
@@ -1160,7 +1165,7 @@ func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) 
 	}
 
 	var candidates []string
-	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		candidates = append(candidates, filepath.Join(xdg, "microfat"))
 	} else if userHomeDirFunc != nil {
 		if home, err := userHomeDirFunc(); err == nil && home != "" {

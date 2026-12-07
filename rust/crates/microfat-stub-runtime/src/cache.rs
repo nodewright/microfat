@@ -377,30 +377,90 @@ fn append_sub_dir(base: &[u8], suffix: &[u8]) -> Vec<u8> {
     out
 }
 
-fn cache_dir_candidates(euid: libc::uid_t) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
-    if let Some(explicit) = getenv_bytes(b"MICROFAT_CACHE_DIR\0") {
+fn normalize_abs_path(raw: &[u8]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for comp in raw.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(comp);
+    }
+    if parts.is_empty() {
+        return alloc::vec![b'/'];
+    }
+    let total_len: usize = parts.iter().map(|p| 1 + p.len()).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for p in parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+fn resolve_relative_to_cwd(rel: &[u8]) -> Result<Vec<u8>, CacheError> {
+    if rel.contains(&0) {
+        return Err(CacheError::Unsafe("cache directory path contains NUL byte"));
+    }
+    let mut cap = 4096usize;
+    loop {
+        let mut buf = alloc::vec![0u8; cap];
+        // SAFETY: `buf` is a writable allocation of length `cap`.
+        let ptr = unsafe { libc::getcwd(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if !ptr.is_null() {
+            let cwd_len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let joined = append_sub_dir(&buf[..cwd_len], rel);
+            return Ok(normalize_abs_path(&joined));
+        }
+        let err = last_errno();
+        if err == libc::ERANGE && cap < 65_536 {
+            cap *= 2;
+            continue;
+        }
+        return Err(CacheError::Os {
+            msg: "cannot resolve working directory for relative cache path",
+            errno: err,
+        });
+    }
+}
+
+fn cache_dir_candidates_from(
+    euid: libc::uid_t,
+    explicit_raw: Option<&[u8]>,
+    xdg_raw: Option<&[u8]>,
+    home_raw: Option<&[u8]>,
+    tmpdir_raw: Option<&[u8]>,
+) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
+    if let Some(explicit) = explicit_raw {
         let trimmed = trim_ascii_bytes(explicit);
         if !trimmed.is_empty() {
-            if !trimmed.starts_with(b"/") {
-                return Err(CacheError::Unsafe("MICROFAT_CACHE_DIR must be absolute"));
+            if trimmed.starts_with(b"/") {
+                return Ok((vec![normalize_abs_path(trimmed)], true));
             }
-            return Ok((vec![trimmed.to_vec()], true));
+            let abs = resolve_relative_to_cwd(trimmed)?;
+            return Ok((vec![abs], true));
         }
     }
 
     let mut candidates = Vec::with_capacity(2);
-    if let Some(xdg) = getenv_bytes(b"XDG_CACHE_HOME\0").map(trim_ascii_bytes) {
+    if let Some(xdg) = xdg_raw.map(trim_ascii_bytes).filter(|s| !s.is_empty()) {
         if xdg.starts_with(b"/") {
-            candidates.push(append_sub_dir(xdg, b"microfat"));
+            candidates.push(normalize_abs_path(&append_sub_dir(xdg, b"microfat")));
+        } else if let Ok(abs) = resolve_relative_to_cwd(xdg) {
+            candidates.push(append_sub_dir(&abs, b"microfat"));
         }
-    } else if let Some(home) = getenv_bytes(b"HOME\0").map(trim_ascii_bytes) {
-        if home.starts_with(b"/") {
-            let dot_cache = append_sub_dir(home, b".cache");
-            candidates.push(append_sub_dir(&dot_cache, b"microfat"));
-        }
+    } else if let Some(home) = home_raw
+        .map(trim_ascii_bytes)
+        .filter(|s| s.starts_with(b"/"))
+    {
+        let dot_cache = append_sub_dir(home, b".cache");
+        candidates.push(normalize_abs_path(&append_sub_dir(&dot_cache, b"microfat")));
     }
 
-    let tmp_root = getenv_bytes(b"TMPDIR\0")
+    let tmp_root = tmpdir_raw
         .map(trim_ascii_bytes)
         .filter(|s| s.starts_with(b"/"))
         .unwrap_or(b"/tmp");
@@ -409,8 +469,18 @@ fn cache_dir_candidates(euid: libc::uid_t) -> Result<(Vec<Vec<u8>>, bool), Cache
     let mut leaf = Vec::with_capacity(10 + uid_dec.len());
     leaf.extend_from_slice(b".microfat-");
     leaf.extend_from_slice(uid_dec);
-    candidates.push(append_sub_dir(tmp_root, &leaf));
+    candidates.push(normalize_abs_path(&append_sub_dir(tmp_root, &leaf)));
     Ok((candidates, false))
+}
+
+fn cache_dir_candidates(euid: libc::uid_t) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
+    cache_dir_candidates_from(
+        euid,
+        getenv_bytes(b"MICROFAT_CACHE_DIR\0"),
+        getenv_bytes(b"XDG_CACHE_HOME\0"),
+        getenv_bytes(b"HOME\0"),
+        getenv_bytes(b"TMPDIR\0"),
+    )
 }
 
 pub fn try_warm_cache(
@@ -1111,5 +1181,77 @@ mod tests {
             preallocate_temp_cache_with(-1, |_| panic!("unexpected"), |_| panic!("unexpected")),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn normalize_abs_path_collapses_dots_slashes_and_parents() {
+        assert_eq!(normalize_abs_path(b"/"), b"/");
+        assert_eq!(normalize_abs_path(b"/a/b/c/"), b"/a/b/c");
+        assert_eq!(normalize_abs_path(b"/a/./b//../c"), b"/a/c");
+        assert_eq!(normalize_abs_path(b"/../../x"), b"/x");
+    }
+
+    #[test]
+    fn cache_dir_candidates_parity_relative_and_empty_xdg() {
+        let cwd = std::env::current_dir().unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let home_bytes = b"/tmp/microfat-home-fixture";
+        let tmp_bytes = b"/tmp/microfat-tmp-fixture";
+
+        // 1. Relative MICROFAT_CACHE_DIR resolves against CWD
+        let (cands, explicit) = cache_dir_candidates_from(
+            euid,
+            Some(b"  project-cache  "),
+            None,
+            Some(home_bytes),
+            Some(tmp_bytes),
+        )
+        .unwrap();
+        assert!(explicit);
+        let expected_rel = normalize_abs_path(&append_sub_dir(
+            cwd.as_os_str().as_bytes(),
+            b"project-cache",
+        ));
+        assert_eq!(cands, vec![expected_rel]);
+
+        // 2. Empty XDG_CACHE_HOME falls back to $HOME/.cache/microfat
+        let (cands_empty_xdg, explicit_empty) =
+            cache_dir_candidates_from(euid, None, Some(b""), Some(home_bytes), Some(tmp_bytes))
+                .unwrap();
+        assert!(!explicit_empty);
+        assert_eq!(
+            cands_empty_xdg.first().map(Vec::as_slice),
+            Some(b"/tmp/microfat-home-fixture/.cache/microfat".as_slice())
+        );
+
+        // 3. Unset XDG_CACHE_HOME matches empty XDG_CACHE_HOME
+        let (cands_unset_xdg, explicit_unset) =
+            cache_dir_candidates_from(euid, None, None, Some(home_bytes), Some(tmp_bytes)).unwrap();
+        assert!(!explicit_unset);
+        assert_eq!(cands_empty_xdg, cands_unset_xdg);
+
+        // 4. Whitespace-only MICROFAT_CACHE_DIR is treated as unset
+        let (cands_ws, explicit_ws) = cache_dir_candidates_from(
+            euid,
+            Some(b"   \t  "),
+            None,
+            Some(home_bytes),
+            Some(tmp_bytes),
+        )
+        .unwrap();
+        assert!(!explicit_ws);
+        assert_eq!(cands_ws, cands_unset_xdg);
+
+        // 5. Absolute MICROFAT_CACHE_DIR with trailing slash is normalized
+        let (cands_abs, explicit_abs) = cache_dir_candidates_from(
+            euid,
+            Some(b"/tmp/microfat-abs-cache/"),
+            None,
+            Some(home_bytes),
+            Some(tmp_bytes),
+        )
+        .unwrap();
+        assert!(explicit_abs);
+        assert_eq!(cands_abs, vec![b"/tmp/microfat-abs-cache".to_vec()]);
     }
 }
