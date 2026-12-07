@@ -69,11 +69,7 @@ func (v Cosign) Verify(ctx context.Context, version, checksums, bundle string) e
 	command := exec.CommandContext(ctx, v.Path, "verify-blob", "--bundle", bundle, "--certificate-identity", Identity(version),
 		"--certificate-oidc-issuer", Issuer, checksums) // #nosec G204 -- verifier bytes independently pinned before execution.
 	command.WaitDelay = time.Second
-	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "COSIGN_") && !strings.HasPrefix(entry, "SIGSTORE_") {
-			command.Env = append(command.Env, entry)
-		}
-	}
+	command.Env = filterVerifierEnv(os.Environ())
 	output := &boundedOutput{}
 	command.Stdout, command.Stderr = output, output
 	if err := command.Run(); err != nil {
@@ -90,6 +86,16 @@ func (v Cosign) Verify(ctx context.Context, version, checksums, bundle string) e
 		return errors.New("release signature verification output exceeded limit")
 	}
 	return nil
+}
+
+func filterVerifierEnv(environ []string) []string {
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, "COSIGN_") && !strings.HasPrefix(entry, "SIGSTORE_") {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }
 
 type boundedOutput struct {

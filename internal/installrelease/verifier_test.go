@@ -167,3 +167,68 @@ func TestVerifyDigest_SymlinkAndDirectoryRejected(t *testing.T) {
 	err = VerifyDigest(dir, digest, limit)
 	require.ErrorContains(t, err, "bounded regular")
 }
+
+func TestFilterVerifierEnvNeverReturnsNil(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		input []string
+		want  []string
+	}{
+		{name: "nil input", input: nil, want: []string{}},
+		{name: "empty input", input: []string{}, want: []string{}},
+		{
+			name:  "only blocked vars",
+			input: []string{"COSIGN_EXPERIMENTAL=1", "SIGSTORE_TRUST_ROOT=/tmp/untrusted"},
+			want:  []string{},
+		},
+		{
+			name:  "mixed vars",
+			input: []string{"PATH=/usr/bin", "COSIGN_KEY=bad", "SIGSTORE_REKOR_URL=bad", "HOME=/tmp"},
+			want:  []string{"PATH=/usr/bin", "HOME=/tmp"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := filterVerifierEnv(tc.input)
+			require.NotNil(t, got)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestVerifierAllBlockedEnvDoesNotInherit(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+
+	script := "test -z \"${SIGSTORE_TRUST_ROOT:-}\" && test -z \"${COSIGN_EXPERIMENTAL:-}\" && " +
+		"test -z \"${COSIGN_TEST_CHILD_VERIFIER:-}\" || exit 1\nexit 0"
+	verifier := pinnedScript(t, script)
+
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestVerifierAllBlockedEnvChild$")
+	// Every variable in this child environment matches the COSIGN_/SIGSTORE_ filter.
+	// Without non-nil command.Env initialization, Cosign.Verify leaves cmd.Env == nil
+	// and os/exec inherits these blocked variables into the verifier subprocess.
+	cmd.Env = []string{
+		"COSIGN_EXPERIMENTAL=1",
+		"COSIGN_TEST_CHILD_VERIFIER=" + verifier.Path,
+		"COSIGN_TEST_CHILD_SHA=" + verifier.SHA256,
+		"SIGSTORE_TRUST_ROOT=/tmp/untrusted-root.json",
+	}
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "child verifier inherited blocked env: %s", string(output))
+}
+
+func TestVerifierAllBlockedEnvChild(t *testing.T) {
+	verifierPath := os.Getenv("COSIGN_TEST_CHILD_VERIFIER")
+	if verifierPath == "" {
+		return
+	}
+	verifier := Cosign{
+		Path:   verifierPath,
+		SHA256: os.Getenv("COSIGN_TEST_CHILD_SHA"),
+	}
+	require.NoError(t, verifier.Verify(t.Context(), "0.5.0", "checksums", "bundle"))
+}

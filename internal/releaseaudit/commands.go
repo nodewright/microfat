@@ -43,7 +43,7 @@ type CommandRecord struct {
 }
 
 func CleanEnvironment(environment []string) []string {
-	var result []string
+	result := make([]string, 0, len(environment))
 	for _, entry := range environment {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "MICROFAT_") || key == "GOGC" || key == "GOMEMLIMIT" || key == "GOMAXPROCS" {
