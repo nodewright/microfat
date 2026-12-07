@@ -235,3 +235,38 @@ func TestPackCLIRejectsManifestConflictsAndBadDictOrCompression(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestSBOMCLISupplierFlagsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cmdSBOM         = "sbom"
+		flagSupplier    = "--supplier"
+		flagSupplierURL = "--supplier-url"
+	)
+
+	work := t.TempDir()
+	fatPath, _, _, _ := packSupplyChainFixture(t, work, format.FormatVersion2)
+
+	var out bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{cmdSBOM, fatPath, flagSupplier, "Acme Corp", flagSupplierURL, "https://acme.example", flagOutput, "-"})
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, out.String(), `"Acme Corp"`)
+	assert.Contains(t, out.String(), `"https://acme.example"`)
+
+	for _, badArgs := range [][]string{
+		{cmdSBOM, fatPath, flagSupplier, strings.Repeat(" ", 3)},
+		{cmdSBOM, fatPath, flagSupplierURL, ""},
+		{cmdSBOM, fatPath, flagSupplierURL, "ftp://acme.example"},
+		{cmdSBOM, fatPath, flagSupplierURL, "not-a-url"},
+	} {
+		cmd := newRootCmd()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(badArgs)
+		require.Error(t, cmd.Execute(), "expected validation failure for %v", badArgs)
+	}
+}

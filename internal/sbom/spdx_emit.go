@@ -14,7 +14,6 @@ import (
 
 const (
 	spdxSpecVersion      = "3.0.1"
-	spdxCreatedBy        = "https://github.com/nodewright/microfat"
 	cdxPropExtType       = "extension_CdxPropertiesExtension"
 	cdxPropEntry         = "extension_CdxPropertyEntry"
 	spdxKeySPDXID        = "spdxId"
@@ -75,12 +74,19 @@ func EmitSPDX(catalog *Catalog) ([]byte, error) {
 
 	toolIDs := emitter.emitTools(catalog.BOM.Metadata.Tools)
 
+	createdBy := baseURI + "#SPDXRef-Creator"
+	if sup := catalog.BOM.Metadata.Supplier; sup != nil && sup.URL != nil && len(*sup.URL) > 0 {
+		if u := strings.TrimSpace((*sup.URL)[0]); u != "" {
+			createdBy = u
+		}
+	}
+
 	creationNode := Object{
 		"@id":         creationID,
 		spdxKeyType:   spdxTypeCreationInfo,
 		"specVersion": spdxSpecVersion,
 		"created":     catalog.BOM.Metadata.Timestamp,
-		"createdBy":   []string{spdxCreatedBy},
+		"createdBy":   []string{createdBy},
 	}
 	if len(toolIDs) > 0 {
 		creationNode["createdUsing"] = toolIDs

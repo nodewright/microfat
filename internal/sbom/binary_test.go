@@ -397,3 +397,251 @@ func TestBinarySBOMMarshalErrors(t *testing.T) {
 		require.ErrorContains(t, err, "injected spdx marshal error")
 	})
 }
+
+func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testing.T) {
+	t.Parallel()
+
+	fixedTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	const (
+		toolName       = "microfat"
+		toolVersion    = "0.5.1"
+		thirdPartyApp  = "payments"
+		thirdPartyFile = "payments.fat"
+		thirdPartyMod  = "github.com/acme/payments"
+		thirdPartyVer  = "v2.0.0"
+		acmeCorp       = "Acme Corp"
+		acmeExampleURL = "https://acme.example"
+	)
+	baseStub := StubInventory{
+		Engine:       "rust-minimal",
+		Impl:         "rust",
+		Profile:      "minimal",
+		SHA256:       digestFor("stub"),
+		CrateVersion: toolVersion,
+	}
+
+	t.Run("third_party_does_not_fabricate_nodewright_attribution", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        thirdPartyFile,
+			AppName:         thirdPartyApp,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("third-party-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("third-party-v1"),
+				HasBuildInfo: true,
+				MainModule:   thirdPartyMod,
+				MainVersion:  thirdPartyVer,
+			}},
+		}
+		meta := GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime}
+
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+		cat, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+
+		assert.Nil(t, cat.BOM.Metadata.Supplier, "third-party SBOM must not stamp nodewright as document supplier")
+		assert.Nil(t, cat.BOM.Metadata.Authors, "third-party SBOM must not stamp nodewright as document author")
+		root := cat.Components[cat.Root]
+		assert.Nil(t, root.Supplier, "third-party root must not stamp nodewright as supplier")
+		assert.Nil(t, root.ExternalReferences, "third-party root must not stamp microfat URL as website")
+		assert.Nil(t, cat.Components["variant-v1"].Supplier, "third-party variant must not stamp nodewright")
+		require.NotNil(t, cat.Components["stub"].Supplier)
+		assert.Equal(t, DefaultSupplierName, cat.Components["stub"].Supplier.Name)
+
+		spdxBytes, err := GenerateBinarySPDX(artifact, meta)
+		require.NoError(t, err)
+		graph, err := ReadSPDX(spdxBytes)
+		require.NoError(t, err)
+		createdBy, ok := graph.Creation["createdBy"].([]any)
+		require.True(t, ok)
+		require.Len(t, createdBy, 1)
+		assert.Contains(t, createdBy[0], "#SPDXRef-Creator")
+		assert.NotContains(t, createdBy[0], DefaultSupplierURL)
+		recovered, err := graph.Catalog()
+		require.NoError(t, err)
+		assert.Nil(t, recovered.Components[recovered.Root].Supplier)
+		assert.Nil(t, recovered.Components["variant-v1"].Supplier)
+		require.NotNil(t, recovered.Components["stub"].Supplier)
+		assert.Equal(t, DefaultSupplierName, recovered.Components["stub"].Supplier.Name)
+	})
+
+	t.Run("first_party_microfat_preserves_nodewright_attribution", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        toolName,
+			AppName:         toolName,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("first-party-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("first-party-v1"),
+				HasBuildInfo: true,
+				MainModule:   "github.com/nodewright/microfat",
+				MainVersion:  "v0.5.1",
+			}},
+		}
+		meta := GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime}
+
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+		cat, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+
+		require.NotNil(t, cat.BOM.Metadata.Supplier)
+		assert.Equal(t, DefaultSupplierName, cat.BOM.Metadata.Supplier.Name)
+		require.NotNil(t, cat.Components[cat.Root].Supplier)
+		assert.Equal(t, DefaultSupplierName, cat.Components[cat.Root].Supplier.Name)
+		require.NotNil(t, cat.Components[cat.Root].ExternalReferences)
+		assert.Equal(t, DefaultSupplierURL, (*cat.Components[cat.Root].ExternalReferences)[0].URL)
+		require.NotNil(t, cat.Components["variant-v1"].Supplier)
+		assert.Equal(t, DefaultSupplierName, cat.Components["variant-v1"].Supplier.Name)
+	})
+
+	t.Run("explicit_supplier_flags_apply_to_third_party_while_stub_stays_first_party", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        thirdPartyFile,
+			AppName:         thirdPartyApp,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("explicit-supplier-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("explicit-supplier-v1"),
+				HasBuildInfo: true,
+				MainModule:   thirdPartyMod,
+				MainVersion:  thirdPartyVer,
+			}},
+		}
+		meta := GeneratorMetadata{
+			ToolName:     toolName,
+			Version:      toolVersion,
+			Created:      fixedTime,
+			SupplierName: acmeCorp,
+			SupplierURL:  acmeExampleURL,
+		}
+
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+		cat, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+
+		require.NotNil(t, cat.BOM.Metadata.Supplier)
+		assert.Equal(t, acmeCorp, cat.BOM.Metadata.Supplier.Name)
+		require.NotNil(t, cat.Components[cat.Root].Supplier)
+		assert.Equal(t, acmeCorp, cat.Components[cat.Root].Supplier.Name)
+		require.NotNil(t, cat.Components[cat.Root].ExternalReferences)
+		assert.Equal(t, acmeExampleURL, (*cat.Components[cat.Root].ExternalReferences)[0].URL)
+		require.NotNil(t, cat.Components["variant-v1"].Supplier)
+		assert.Equal(t, acmeCorp, cat.Components["variant-v1"].Supplier.Name)
+		require.NotNil(t, cat.Components["stub"].Supplier)
+		assert.Equal(t, DefaultSupplierName, cat.Components["stub"].Supplier.Name)
+
+		spdxBytes, err := GenerateBinarySPDX(artifact, meta)
+		require.NoError(t, err)
+		graph, err := ReadSPDX(spdxBytes)
+		require.NoError(t, err)
+		assert.Equal(t, []any{acmeExampleURL}, graph.Creation["createdBy"])
+	})
+
+	t.Run("explicit_supplier_name_only_and_url_only", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        thirdPartyFile,
+			AppName:         thirdPartyApp,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("supplier-partial-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("supplier-partial-v1"),
+				HasBuildInfo: true,
+				MainModule:   thirdPartyMod,
+				MainVersion:  thirdPartyVer,
+			}},
+		}
+
+		// Name only without URL must not fall back to nodewright/microfat in SPDX createdBy.
+		nameOnlyMeta := GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime, SupplierName: acmeCorp}
+		spdxNameOnly, err := GenerateBinarySPDX(artifact, nameOnlyMeta)
+		require.NoError(t, err)
+		nameOnlyGraph, err := ReadSPDX(spdxNameOnly)
+		require.NoError(t, err)
+		createdBy, ok := nameOnlyGraph.Creation["createdBy"].([]any)
+		require.True(t, ok)
+		require.Len(t, createdBy, 1)
+		assert.Contains(t, createdBy[0], "#SPDXRef-Creator")
+		assert.NotContains(t, createdBy[0], DefaultSupplierURL)
+
+		// URL only without Name defaults supplier Name to the trimmed URL.
+		urlOnlyMeta := GeneratorMetadata{
+			ToolName: toolName, Version: toolVersion, Created: fixedTime, SupplierURL: " " + acmeExampleURL + " ",
+		}
+		cdxURLOnly, err := GenerateBinaryCycloneDX(artifact, urlOnlyMeta)
+		require.NoError(t, err)
+		catURLOnly, err := ReadCycloneDX(cdxURLOnly)
+		require.NoError(t, err)
+		require.NotNil(t, catURLOnly.BOM.Metadata.Supplier)
+		assert.Equal(t, acmeExampleURL, catURLOnly.BOM.Metadata.Supplier.Name)
+		require.NotNil(t, catURLOnly.BOM.Metadata.Supplier.URL)
+		assert.Equal(t, []string{acmeExampleURL}, *catURLOnly.BOM.Metadata.Supplier.URL)
+	})
+
+	t.Run("non_release_tr03183_rejects_blank_present_supplier_names", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        thirdPartyFile,
+			AppName:         thirdPartyApp,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("blank-supplier-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("blank-supplier-v1"),
+				HasBuildInfo: true,
+				MainModule:   thirdPartyMod,
+				MainVersion:  thirdPartyVer,
+			}},
+		}
+		meta := GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime}
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+
+		// 1. Blank Metadata.Supplier.Name
+		catMeta, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+		catMeta.BOM.Metadata.Supplier = &cdx.OrganizationalEntity{Name: "   "}
+		require.ErrorContains(t, ValidateTR03183(catMeta, false), "non-empty document supplier name")
+
+		// 2. Blank Root.Supplier.Name
+		catRoot, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+		rootComp := catRoot.Components[catRoot.Root]
+		rootComp.Supplier = &cdx.OrganizationalEntity{Name: "   "}
+		catRoot.Components[catRoot.Root] = rootComp
+		require.ErrorContains(t, ValidateTR03183(catRoot, false), "non-empty root supplier name")
+
+		// 3. Blank variant component Supplier.Name
+		catComp, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+		varComp := catComp.Components["variant-v1"]
+		varComp.Supplier = &cdx.OrganizationalEntity{Name: "   "}
+		catComp.Components["variant-v1"] = varComp
+		require.ErrorContains(t, ValidateTR03183(catComp, false), "non-empty supplier name for component variant-v1")
+	})
+}

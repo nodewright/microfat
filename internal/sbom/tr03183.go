@@ -87,7 +87,7 @@ func ValidateTR03183(c *Catalog, requireReleaseCompleteness bool) error {
 	if strings.TrimSpace(c.BOM.SerialNumber) == "" {
 		return fmt.Errorf("BSI TR-03183-2 requires a unique document identifier")
 	}
-	if err := validateTR03183Metadata(c.BOM.Metadata); err != nil {
+	if err := validateTR03183Metadata(c.BOM.Metadata, requireReleaseCompleteness); err != nil {
 		return err
 	}
 	root, ok := c.Components[c.Root]
@@ -108,23 +108,27 @@ func ValidateTR03183(c *Catalog, requireReleaseCompleteness bool) error {
 	return nil
 }
 
-func validateTR03183Metadata(meta *cdx.Metadata) error {
+func validateTR03183Metadata(meta *cdx.Metadata, requireReleaseCompleteness bool) error {
 	if _, err := time.Parse(time.RFC3339, meta.Timestamp); err != nil {
 		return fmt.Errorf("BSI TR-03183-2 requires RFC 3339 timestamp: %w", err)
-	}
-	if meta.Supplier == nil || strings.TrimSpace(meta.Supplier.Name) == "" ||
-		meta.Supplier.URL == nil || len(*meta.Supplier.URL) == 0 {
-		return fmt.Errorf("BSI TR-03183-2 requires document supplier identity and URL")
-	}
-	if meta.Authors == nil || len(*meta.Authors) == 0 || strings.TrimSpace((*meta.Authors)[0].Name) == "" {
-		return fmt.Errorf("BSI TR-03183-2 requires document author identity")
 	}
 	props, err := Properties(cdx.Component{Properties: meta.Properties})
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(props[CreatorContactProperty]) == "" {
-		return fmt.Errorf("BSI TR-03183-2 requires %s metadata contact URI", CreatorContactProperty)
+	if requireReleaseCompleteness {
+		if meta.Supplier == nil || strings.TrimSpace(meta.Supplier.Name) == "" ||
+			meta.Supplier.URL == nil || len(*meta.Supplier.URL) == 0 {
+			return fmt.Errorf("BSI TR-03183-2 requires document supplier identity and URL")
+		}
+		if meta.Authors == nil || len(*meta.Authors) == 0 || strings.TrimSpace((*meta.Authors)[0].Name) == "" {
+			return fmt.Errorf("BSI TR-03183-2 requires document author identity")
+		}
+		if strings.TrimSpace(props[CreatorContactProperty]) == "" {
+			return fmt.Errorf("BSI TR-03183-2 requires %s metadata contact URI", CreatorContactProperty)
+		}
+	} else if meta.Supplier != nil && strings.TrimSpace(meta.Supplier.Name) == "" {
+		return fmt.Errorf("BSI TR-03183-2 requires non-empty document supplier name when supplier is present")
 	}
 	if meta.Tools == nil || meta.Tools.Components == nil || len(*meta.Tools.Components) == 0 {
 		return fmt.Errorf("BSI TR-03183-2 requires SBOM generator tool identity")
@@ -136,22 +140,24 @@ func validateTR03183Root(c *Catalog, root cdx.Component, requireReleaseCompleten
 	if strings.TrimSpace(root.Name) == "" || !hasValidSHA256(root.Hashes) {
 		return fmt.Errorf("BSI TR-03183-2 requires root component name and SHA-256 hash")
 	}
-	if root.Supplier == nil || strings.TrimSpace(root.Supplier.Name) == "" {
-		return fmt.Errorf("BSI TR-03183-2 requires root supplier identity")
-	}
-	if root.ExternalReferences == nil || len(*root.ExternalReferences) == 0 {
-		return fmt.Errorf("BSI TR-03183-2 requires root external reference URI")
-	}
 	if len(c.Contains[c.Root]) == 0 {
 		return fmt.Errorf("BSI TR-03183-2 requires non-empty root containment relationships")
 	}
 	if requireReleaseCompleteness {
+		if root.Supplier == nil || strings.TrimSpace(root.Supplier.Name) == "" {
+			return fmt.Errorf("BSI TR-03183-2 requires root supplier identity")
+		}
+		if root.ExternalReferences == nil || len(*root.ExternalReferences) == 0 {
+			return fmt.Errorf("BSI TR-03183-2 requires root external reference URI")
+		}
 		if strings.TrimSpace(root.Version) == "" {
 			return fmt.Errorf("BSI TR-03183-2 release SBOM requires root version")
 		}
 		if root.Licenses == nil || len(*root.Licenses) == 0 {
 			return fmt.Errorf("BSI TR-03183-2 release SBOM requires declared root license")
 		}
+	} else if root.Supplier != nil && strings.TrimSpace(root.Supplier.Name) == "" {
+		return fmt.Errorf("BSI TR-03183-2 requires non-empty root supplier name when supplier is present")
 	}
 	return nil
 }
@@ -160,8 +166,12 @@ func validateTR03183Component(c *Catalog, ref string, comp cdx.Component, requir
 	if strings.TrimSpace(comp.Name) == "" {
 		return fmt.Errorf("BSI TR-03183-2 requires non-empty name for %s", ref)
 	}
-	if comp.Supplier == nil || strings.TrimSpace(comp.Supplier.Name) == "" {
+	requireSupplier := requireReleaseCompleteness || ref == "stub" || comp.Type == cdx.ComponentTypeLibrary
+	if requireSupplier && (comp.Supplier == nil || strings.TrimSpace(comp.Supplier.Name) == "") {
 		return fmt.Errorf("BSI TR-03183-2 requires supplier for component %s", ref)
+	}
+	if comp.Supplier != nil && strings.TrimSpace(comp.Supplier.Name) == "" {
+		return fmt.Errorf("BSI TR-03183-2 requires non-empty supplier name for component %s", ref)
 	}
 	switch comp.Type {
 	case cdx.ComponentTypeApplication:

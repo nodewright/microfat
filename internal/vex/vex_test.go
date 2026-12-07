@@ -434,3 +434,150 @@ func TestStatementMatchesSubcomponent(t *testing.T) {
 	assert.True(t, statementMatchesSubcomponent(withoutSubs, "pkg:generic/app@1"))
 	assert.False(t, statementMatchesSubcomponent(withoutSubs, "pkg:golang/stdlib/net/http@go1.27.4"))
 }
+
+func TestMultiSubcomponentDeduplicationAndGovulncheckFixedInNA(t *testing.T) {
+	t.Parallel()
+	const sharedAdvisory = "GO-2026-0101"
+
+	// 1. Two findings with the same advisory ID and distinct PackageURLs against a baseline
+	// covering only one subcomponent must preserve the uncovered subcomponent.
+	baseDoc := validSampleDoc()
+	baseDoc.Statements = []Statement{{
+		ID: DefaultIDPrefix + "sample#" + sharedAdvisory,
+		Vulnerability: Vulnerability{
+			Name: sharedAdvisory,
+		},
+		Products: []Component{{
+			Identifiers: &Identifiers{PURL: "pkg:generic/microfat@0.5.1"},
+			Subcomponents: []Subcomponent{{
+				Identifiers: &Identifiers{PURL: "pkg:golang/foo@v1.0.0"},
+			}},
+		}},
+		Status:          StatusNotAffected,
+		Justification:   JustificationVulnerableCodeNotInExecutePath,
+		ImpactStatement: "foo path is unreachable.",
+	}}
+	baseRaw, err := MarshalDocument(baseDoc)
+	require.NoError(t, err)
+
+	doc, err := Generate(GenerateOptions{
+		BaselineData: baseRaw,
+		Products:     []ProductSpec{{PackageURL: "pkg:generic/microfat@0.5.1"}},
+		Findings: []Finding{
+			{
+				ID:          sharedAdvisory,
+				Source:      SourceGovulncheck,
+				ScanTarget:  "microfat-stub",
+				Package:     "foo",
+				Version:     "v1.0.0",
+				PackageURL:  "pkg:golang/foo@v1.0.0",
+				Description: "shared advisory",
+				Solution:    "Fixed in v1.0.1",
+			},
+			{
+				ID:          sharedAdvisory,
+				Source:      SourceGovulncheck,
+				ScanTarget:  "microfat-stub",
+				Package:     "bar",
+				Version:     "v2.0.0",
+				PackageURL:  "pkg:golang/bar@v2.0.0",
+				Description: "shared advisory",
+				Solution:    "Fixed in v2.0.1",
+			},
+			{
+				ID:         sharedAdvisory,
+				Source:     SourceGovulncheck,
+				ScanTarget: "microfat",
+				Package:    "bar",
+				Version:    "v2.0.0",
+				PackageURL: "pkg:golang/bar@v2.0.0",
+			},
+			{
+				ID:         sharedAdvisory,
+				Source:     SourceGovulncheck,
+				ScanTarget: "microfat",
+				Package:    "bar",
+				Version:    "v2.0.0",
+				PackageURL: "pkg:golang/bar@v2.0.0",
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	var barStmt *Statement
+	for i := range doc.Statements {
+		s := &doc.Statements[i]
+		if s.Vulnerability.Name == sharedAdvisory && s.Status == StatusAffected {
+			barStmt = s
+		}
+	}
+	require.NotNil(t, barStmt, "uncovered subcomponent pkg:golang/bar@v2.0.0 must not be suppressed")
+	require.Len(t, barStmt.Products, 1)
+	require.Len(t, barStmt.Products[0].Subcomponents, 1)
+	assert.Equal(t, "pkg:golang/bar@v2.0.0", barStmt.Products[0].Subcomponents[0].Identifiers.PURL)
+	assert.Contains(t, barStmt.StatusNotes, "microfat-stub, microfat")
+	assert.NotContains(t, barStmt.StatusNotes, "microfat, microfat")
+
+	// 2. Two uncovered subcomponents with the same advisory ID both appear with distinct statement IDs.
+	multiDoc, err := Generate(GenerateOptions{
+		Findings: []Finding{
+			{ID: "GO-2026-0009", Source: SourceGovulncheck, PackageURL: "pkg:golang/a@v1.0.0"},
+			{ID: "GO-2026-0009", Source: SourceGovulncheck, PackageURL: "pkg:golang/b@v1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, multiDoc.Statements, 2)
+	assert.NotEqual(t, multiDoc.Statements[0].ID, multiDoc.Statements[1].ID)
+
+	// 3. govulncheck 'Fixed in: N/A' (any case) maps to empty Solution and status under_investigation.
+	logText := `Vulnerability #1: GO-2026-7777
+    Unfixed advisory in example library
+  More info: https://pkg.go.dev/vuln/GO-2026-7777
+  Module: example.com/unfixed
+    Found in: example.com/unfixed@v0.1.0
+    Fixed in: N/A
+
+Vulnerability #2: GO-2026-7778
+    Lowercase n/a fixed field
+  Module: example.com/unfixed2
+    Found in: example.com/unfixed2@v0.2.0
+    Fixed in: n/a
+`
+	parsedFindings, err := ParseGovulncheckLog("microfat", []byte(logText))
+	require.NoError(t, err)
+	require.Len(t, parsedFindings, 2)
+	assert.Empty(t, parsedFindings[0].Solution)
+	assert.Empty(t, parsedFindings[1].Solution)
+
+	naDoc, err := Generate(GenerateOptions{Findings: parsedFindings})
+	require.NoError(t, err)
+	require.Len(t, naDoc.Statements, 2)
+	for _, stmt := range naDoc.Statements {
+		assert.Equal(t, StatusUnderInvestigation, stmt.Status)
+		assert.Empty(t, stmt.ActionStatement)
+	}
+
+	// 4. Merging duplicate (ID, PURL) findings backfills empty Description, Package, and Version.
+	merged := mergeFindings([]Finding{
+		{
+			ID:         "GO-2026-8888",
+			Source:     SourceGovulncheck,
+			ScanTarget: "microfat",
+			PackageURL: "pkg:golang/example.com/lib@v1.2.3",
+		},
+		{
+			ID:          "GO-2026-8888",
+			Source:      SourceGovulncheck,
+			ScanTarget:  "microfat-stub",
+			Description: "backfilled advisory summary",
+			Package:     "example.com/lib",
+			Version:     "v1.2.3",
+			PackageURL:  "pkg:golang/example.com/lib@v1.2.3",
+		},
+	})
+	require.Len(t, merged, 1)
+	assert.Equal(t, "backfilled advisory summary", merged[0].Description)
+	assert.Equal(t, "example.com/lib", merged[0].Package)
+	assert.Equal(t, "v1.2.3", merged[0].Version)
+	assert.Equal(t, "microfat, microfat-stub", merged[0].ScanTarget)
+}

@@ -103,7 +103,7 @@ func applyGovulnLine(current *Finding, line string) bool {
 			current.Version = ver
 		}
 	case strings.HasPrefix(line, "Fixed in:"):
-		if fixed := strings.TrimSpace(strings.TrimPrefix(line, "Fixed in:")); fixed != "" {
+		if fixed := strings.TrimSpace(strings.TrimPrefix(line, "Fixed in:")); fixed != "" && !strings.EqualFold(fixed, "N/A") {
 			current.Solution = "Fixed in " + fixed
 		}
 	case isGovulnDetailLine(line):

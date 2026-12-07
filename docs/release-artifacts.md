@@ -115,6 +115,21 @@ The [v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance) identifies
 signed-candidate and hosted qualification, SLSA/OpenVEX verification, archive audit, and the independently
 reviewed public installer/tap results.
 
+### Repeatable archive-member size check for release notes
+
+Before citing binary or launcher member sizes in release notes, measure them directly from the authenticated
+final release tarballs (rather than earlier pre-tag qualification runs) by checking `checksums.txt` and listing
+the uncompressed archive members on both architectures:
+
+```bash
+version="<X.Y.Z>"
+for arch in amd64 arm64; do
+  archive="microfat_${version}_linux_${arch}.tar.gz"
+  awk -v file="${archive}" '$2 == file' checksums.txt | sha256sum --check - || exit 1
+  tar -tvzf "${archive}" microfat-stub-minimal microfat-stub
+done
+```
+
 The [v0.4.1 acceptance record](releases/v0.4.1.md#release-acceptance),
 [v0.4.0 acceptance record](releases/v0.4.0.md#release-acceptance),
 [v0.3.1 acceptance record](releases/v0.3.1.md#release-acceptance) and
