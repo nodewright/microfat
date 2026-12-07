@@ -2872,3 +2872,49 @@ func TestBinaryIndex_ValidationAndBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveCacheDirFD_TrimsWhitespaceEnvVars(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	work := filepath.Join(root, "work")
+	require.NoError(t, os.MkdirAll(home, 0o700))
+	require.NoError(t, os.MkdirAll(work, 0o700))
+
+	origHome := userHomeDirFunc
+	t.Cleanup(func() { userHomeDirFunc = origHome })
+	userHomeDirFunc = func() (string, error) { return home, nil }
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(work))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Run("WhitespacePaddedRelativeMicrofatCacheDir", func(t *testing.T) {
+		t.Setenv(EnvCacheDir, "  project-cache  ")
+		t.Setenv("XDG_CACHE_HOME", "")
+
+		fd, resolved, rErr := ResolveCacheDirFD("")
+		require.NoError(t, rErr)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		require.Equal(t, "project-cache", resolved)
+		_, statErr := os.Stat(filepath.Join(work, "project-cache"))
+		require.NoError(t, statErr)
+		require.NoError(t, ValidateCacheDirectorySecurity(filepath.Join(work, "project-cache")))
+		_, wsErr := os.Stat(filepath.Join(work, "  project-cache  "))
+		require.ErrorIs(t, wsErr, os.ErrNotExist)
+	})
+
+	t.Run("WhitespaceOnlyEnvVarsFallBackToHomeCache", func(t *testing.T) {
+		t.Setenv(EnvCacheDir, "   \t  ")
+		t.Setenv("XDG_CACHE_HOME", "   ")
+
+		fd, resolved, rErr := ResolveCacheDirFD("")
+		require.NoError(t, rErr)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		require.Equal(t, filepath.Join(home, ".cache", "microfat"), resolved)
+		_, wsErr := os.Stat(filepath.Join(work, "   \t  "))
+		require.ErrorIs(t, wsErr, os.ErrNotExist)
+		_, xdgWsErr := os.Stat(filepath.Join(work, "   "))
+		require.ErrorIs(t, xdgWsErr, os.ErrNotExist)
+	})
+}

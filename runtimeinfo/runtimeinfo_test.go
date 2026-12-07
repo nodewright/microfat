@@ -21,6 +21,7 @@ const (
 	testGCProfileKey       = "MICROFAT_CGROUP_GC_PROFILE"
 	testLinuxOS            = "linux"
 	testOrigExeKey         = "MICROFAT_ORIGINAL_EXE"
+	testCacheDirKey        = "MICROFAT_CACHE_DIR"
 	testDispatchModeKey    = "MICROFAT_DISPATCH_MODE"
 	testSelectedVariantKey = "MICROFAT_SELECTED_VARIANT"
 	testSelectedSizeKey    = "MICROFAT_SELECTED_SIZE"

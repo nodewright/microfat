@@ -582,17 +582,18 @@ func TestResolveInstallationDirectory_DispatchedModes(t *testing.T) {
 
 	t.Run("DispatchedExecution_CacheMode", func(t *testing.T) {
 		cacheDir := filepath.Join(tmpDir, "cache-dispatch-dir")
-		_ = os.MkdirAll(cacheDir, 0o755)
-		resolveCacheDirFDFunc = func(string) (int, string, error) {
-			return -1, cacheDir, nil
-		}
-		readlinkProcSelfExe = func() (string, error) {
-			return filepath.Join(cacheDir, "dispatched_payload"), nil
-		}
+		_ = os.MkdirAll(cacheDir, 0o700)
 		v1Path := createDummyELF(t, tmpDir, "app_v1_cache", testArchAMD64)
 		v1Bytes, _ := os.ReadFile(v1Path)
 		v1Hash := sha256.Sum256(v1Bytes)
 		v1Digest := hex.EncodeToString(v1Hash[:])
+
+		resolveCacheDirFDFunc = func(string) (int, string, error) {
+			return -1, cacheDir, nil
+		}
+		readlinkProcSelfExe = func() (string, error) {
+			return filepath.Join(cacheDir, v1Digest), nil
+		}
 
 		stubPath := createDummyELF(t, tmpDir, "stub_cache.elf", testArchAMD64)
 		fatPath := filepath.Join(cacheDir, "app-fat")

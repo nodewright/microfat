@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/nodewright/microfat/internal/format"
@@ -77,7 +78,15 @@ func TestIsMemfdTarget(t *testing.T) {
 func TestIsInsideCache_ComponentComparison(t *testing.T) {
 	tempDir := t.TempDir()
 	cacheDir := filepath.Join(tempDir, "cache", "microfat")
-	require.NoError(t, os.MkdirAll(cacheDir, 0o755))
+	require.NoError(t, os.MkdirAll(cacheDir, 0o700))
+
+	insecureDir := filepath.Join(tempDir, "insecure_cache")
+	require.NoError(t, os.MkdirAll(insecureDir, 0o755))
+	require.NoError(t, os.Chmod(insecureDir, 0o777))
+
+	validDigest := strings.Repeat("a", canonicalSHA256HexLen)
+	upperDigest := strings.Repeat("A", canonicalSHA256HexLen)
+	shortDigest := strings.Repeat("a", canonicalSHA256HexLen-1)
 
 	origResolveCache := resolveCacheDirFDFunc
 	t.Cleanup(func() {
@@ -93,19 +102,39 @@ func TestIsInsideCache_ComponentComparison(t *testing.T) {
 		expected bool
 	}{
 		{
-			name:     "ValidDirectChild",
+			name:     "ValidDirectSHA256Child",
+			target:   filepath.Join(cacheDir, validDigest),
+			expected: true,
+		},
+		{
+			name:     "ValidDirectSHA256ChildDeleted",
+			target:   filepath.Join(cacheDir, validDigest+exeDeletedSuffix),
+			expected: true,
+		},
+		{
+			name:     "Negative_NonDigestBasename",
 			target:   filepath.Join(cacheDir, "microfat"),
-			expected: true,
+			expected: false,
 		},
 		{
-			name:     "ValidNestedChild",
-			target:   filepath.Join(cacheDir, "sub", "payload"),
-			expected: true,
+			name:     "Negative_UppercaseDigest",
+			target:   filepath.Join(cacheDir, upperDigest),
+			expected: false,
 		},
 		{
-			name:     "ValidChildStartingWithTwoDots",
+			name:     "Negative_ShortDigest",
+			target:   filepath.Join(cacheDir, shortDigest),
+			expected: false,
+		},
+		{
+			name:     "Negative_NestedSHA256Child",
+			target:   filepath.Join(cacheDir, "sub", validDigest),
+			expected: false,
+		},
+		{
+			name:     "Negative_ChildStartingWithTwoDots",
 			target:   filepath.Join(cacheDir, "..foo"),
-			expected: true,
+			expected: false,
 		},
 		{
 			name:     "Negative_CacheRootItself",
@@ -114,7 +143,7 @@ func TestIsInsideCache_ComponentComparison(t *testing.T) {
 		},
 		{
 			name:     "Negative_SiblingPrefixDir",
-			target:   filepath.Join(tempDir, "cache", "microfat-tools", "microfat"),
+			target:   filepath.Join(tempDir, "cache", "microfat-tools", validDigest),
 			expected: false,
 		},
 		{
@@ -135,30 +164,143 @@ func TestIsInsideCache_ComponentComparison(t *testing.T) {
 			assert.Equal(t, tc.expected, isInsideCache(tc.target))
 		})
 	}
+
+	t.Run("Negative_RootFilesystemOverride", func(t *testing.T) {
+		t.Setenv(format.EnvCacheDir, string(filepath.Separator))
+		resolveCacheDirFDFunc = func(string) (int, string, error) {
+			return -1, string(filepath.Separator), nil
+		}
+		assert.False(t, isInsideCache(filepath.Join(string(filepath.Separator), validDigest)))
+		assert.False(t, isInsideCache("/usr/local/bin/microfat"))
+	})
+
+	t.Run("Negative_InsecureWritableCacheDir", func(t *testing.T) {
+		t.Setenv(format.EnvCacheDir, insecureDir)
+		resolveCacheDirFDFunc = func(string) (int, string, error) {
+			return -1, insecureDir, nil
+		}
+		assert.False(t, isInsideCache(filepath.Join(insecureDir, validDigest)))
+	})
+
+	t.Run("ClosesReturnedCacheDirFD", func(t *testing.T) {
+		t.Setenv(format.EnvCacheDir, cacheDir)
+		var openedFD int
+		resolveCacheDirFDFunc = func(string) (int, string, error) {
+			fd, err := format.OpenAndValidateCacheDirFD(cacheDir, false)
+			require.NoError(t, err)
+			openedFD = fd
+			return fd, cacheDir, nil
+		}
+		assert.True(t, isInsideCache(filepath.Join(cacheDir, validDigest)))
+		require.GreaterOrEqual(t, openedFD, 0)
+	})
 }
 
 func TestIsInsideCache_SymlinkedAndRelativeRoots(t *testing.T) {
 	tempDir := t.TempDir()
-	realCache := filepath.Join(tempDir, "real_cache")
-	symlinkCache := filepath.Join(tempDir, "symlink_cache")
-	require.NoError(t, os.MkdirAll(realCache, 0o755))
-	require.NoError(t, os.Symlink(realCache, symlinkCache))
+	realParent := filepath.Join(tempDir, "real_parent")
+	realCache := filepath.Join(realParent, "cache")
+	symlinkParent := filepath.Join(tempDir, "symlink_parent")
+	symlinkCacheLeaf := filepath.Join(tempDir, "symlink_cache_leaf")
+	require.NoError(t, os.MkdirAll(realCache, 0o700))
+	require.NoError(t, os.Symlink(realParent, symlinkParent))
+	require.NoError(t, os.Symlink(realCache, symlinkCacheLeaf))
+
+	validDigest := strings.Repeat("b", canonicalSHA256HexLen)
 
 	origResolveCache := resolveCacheDirFDFunc
 	t.Cleanup(func() {
 		resolveCacheDirFDFunc = origResolveCache
 	})
+
+	// Ancestor symlink leading to a private real directory is accepted.
+	ancestorViaSymlink := filepath.Join(symlinkParent, "cache")
 	resolveCacheDirFDFunc = func(string) (int, string, error) {
-		return -1, symlinkCache, nil
+		return -1, ancestorViaSymlink, nil
 	}
+	assert.True(t, isInsideCache(filepath.Join(realCache, validDigest)))
+	assert.True(t, isInsideCache(filepath.Join(ancestorViaSymlink, validDigest)))
 
-	// Target inside realCache should be recognized because symlinks are evaluated
-	targetInReal := filepath.Join(realCache, "payload")
-	assert.True(t, isInsideCache(targetInReal))
+	// Leaf symlink cache root violates ValidateCacheDirectorySecurity and must be rejected.
+	t.Setenv(format.EnvCacheDir, "  "+symlinkCacheLeaf+"  ")
+	resolveCacheDirFDFunc = func(string) (int, string, error) {
+		return -1, symlinkCacheLeaf, nil
+	}
+	assert.False(t, isInsideCache(filepath.Join(realCache, validDigest)))
+	assert.False(t, isInsideCache(filepath.Join(symlinkCacheLeaf, validDigest)))
 
-	// Target inside symlinkCache should also be recognized
-	targetInSym := filepath.Join(symlinkCache, "payload")
-	assert.True(t, isInsideCache(targetInSym))
+	// Whitespace-padded relative MICROFAT_CACHE_DIR matches CWD resolution.
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(realParent))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Setenv(format.EnvCacheDir, "  cache  ")
+	resolveCacheDirFDFunc = func(string) (int, string, error) {
+		return -1, defaultResolveCacheDir(), nil
+	}
+	assert.True(t, isInsideCache(filepath.Join(realCache, validDigest)))
+
+	// Whitespace-padded XDG_CACHE_HOME resolves via defaultResolveCacheDir when MICROFAT_CACHE_DIR is unset.
+	t.Setenv(format.EnvCacheDir, "")
+	t.Setenv("XDG_CACHE_HOME", "  "+realParent+"  ")
+	assert.Equal(t, filepath.Join(realParent, "microfat"), defaultResolveCacheDir())
+}
+
+func TestResolveInstallationDirectory_UnmanagedAmbientCacheDirRedirectionBlocked(t *testing.T) {
+	tmpDir := setupOriginMocks(t)
+
+	nativeBinDir := filepath.Join(tmpDir, "bin")
+	require.NoError(t, os.MkdirAll(nativeBinDir, 0o700))
+	nativeExe := filepath.Join(nativeBinDir, "microfat")
+	nativeBytes := append([]byte("NATIVE_MICROFAT_ELF_BYTES_"), make([]byte, 256)...)
+	require.NoError(t, os.WriteFile(nativeExe, nativeBytes, 0o700))
+	nativeHash := sha256.Sum256(nativeBytes)
+	nativeDigest := hex.EncodeToString(nativeHash[:])
+
+	attackerDir := filepath.Join(tmpDir, "attacker")
+	require.NoError(t, os.MkdirAll(attackerDir, 0o700))
+	stubPath := createDummyELF(t, attackerDir, StubBinaryMinimal, runtime.GOARCH)
+	baseLevel := "v1"
+	if runtime.GOARCH == "arm64" {
+		baseLevel = "v8.0"
+	}
+	fakeFat := filepath.Join(attackerDir, "fake.fat")
+	packOpts := pack.DefaultOptions()
+	packOpts.StubPath = stubPath
+	packOpts.OutputPath = fakeFat
+	packOpts.AppName = "fake"
+	packOpts.TargetArch = runtime.GOARCH
+	packOpts.Variants = map[string]string{baseLevel: nativeExe}
+	packOpts.SkipELFValidation = true
+	_, err := pack.Pack(packOpts)
+	require.NoError(t, err)
+
+	osExecutableFunc = func() (string, error) { return nativeExe, nil }
+	readlinkProcSelfExe = func() (string, error) { return nativeExe, nil }
+	readAndHashSelfExe = func() (int64, string, error) { return int64(len(nativeBytes)), nativeDigest, nil }
+	resolveCacheDirFDFunc = func(string) (int, string, error) { return -1, defaultResolveCacheDir(), nil }
+
+	for _, tc := range []struct {
+		name     string
+		cacheDir string
+	}{
+		{name: "RootFilesystem", cacheDir: string(filepath.Separator)},
+		{name: "AncestorTempDir", cacheDir: tmpDir},
+		{name: "SamePrivateDirNonDigestName", cacheDir: nativeBinDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(format.EnvCacheDir, tc.cacheDir)
+			t.Setenv(format.EnvDispatchMode, format.ExecModeCache)
+			t.Setenv(format.EnvSelectedVariant, baseLevel)
+			t.Setenv(format.EnvSelectedSize, strconv.FormatInt(int64(len(nativeBytes)), 10))
+			t.Setenv(format.EnvSelectedSHA256, nativeDigest)
+			t.Setenv(format.EnvOriginalExe, fakeFat)
+
+			dir, resolveErr := ResolveInstallationDirectory()
+			require.NoError(t, resolveErr)
+			assert.Equal(t, nativeBinDir, dir, "ambient MICROFAT_CACHE_DIR must not redirect unmanaged native executable")
+		})
+	}
 }
 
 func TestResolveInstallationDirectory_FalsePositivePathsPreservedAsNative(t *testing.T) {

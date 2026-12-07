@@ -78,8 +78,9 @@ func TestManagedCompanionsBindToOldGeneration(t *testing.T) {
 			}
 			if mode == format.ExecModeCache {
 				cache := filepath.Join(root, "cache")
+				require.NoError(t, os.MkdirAll(cache, 0o700))
 				t.Setenv(format.EnvCacheDir, cache)
-				readlinkProcSelfExe = func() (string, error) { return filepath.Join(cache, "payload"), nil }
+				readlinkProcSelfExe = func() (string, error) { return filepath.Join(cache, digest), nil }
 			}
 			for _, profile := range []string{StubProfileFull, StubProfileMinimal} {
 				resolved, err := ResolveStubWithOptions(ResolveStubOptions{CLIProfile: profile, TargetArch: runtime.GOARCH})
