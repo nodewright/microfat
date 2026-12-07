@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,8 +21,10 @@ const sbomFileMode = 0o644
 
 func newSbomCmd() *cobra.Command {
 	var (
-		rawFormat  string
-		outputPath string
+		rawFormat    string
+		outputPath   string
+		supplierName string
+		supplierURL  string
 	)
 
 	cmd := &cobra.Command{
@@ -39,6 +42,14 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 			}
 			if cmd.Flags().Changed("output") && strings.TrimSpace(outputPath) == "" {
 				return errors.New("destination output path (-o <path|->) cannot be empty")
+			}
+			if cmd.Flags().Changed("supplier") && strings.TrimSpace(supplierName) == "" {
+				return errors.New("flag --supplier cannot be empty")
+			}
+			if cmd.Flags().Changed("supplier-url") {
+				if err := validateSBOMSupplierURL(supplierURL); err != nil {
+					return err
+				}
 			}
 
 			created, err := resolveSBOMCreatedTime()
@@ -78,10 +89,12 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 				commit = ""
 			}
 			meta := sbom.GeneratorMetadata{
-				ToolName: "microfat",
-				Version:  version.Version,
-				Commit:   commit,
-				Created:  created,
+				ToolName:     "microfat",
+				Version:      version.Version,
+				Commit:       commit,
+				Created:      created,
+				SupplierName: strings.TrimSpace(supplierName),
+				SupplierURL:  strings.TrimSpace(supplierURL),
 			}
 
 			payload, err := renderBinarySBOM(formatName, artifact, meta)
@@ -109,7 +122,23 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 		"SBOM output format: cyclonedx-json or spdx-json")
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "-",
 		"Destination file path or '-' for stdout")
+	cmd.Flags().StringVar(&supplierName, "supplier", "",
+		"Explicit supplier organization name for the packaged application")
+	cmd.Flags().StringVar(&supplierURL, "supplier-url", "",
+		"Explicit supplier website URL (http or https) for the packaged application")
 	return cmd
+}
+
+func validateSBOMSupplierURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("flag --supplier-url cannot be empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return fmt.Errorf("invalid --supplier-url %q: expected an http or https URL with host", raw)
+	}
+	return nil
 }
 
 func renderBinarySBOM(formatName string, artifact sbom.BinaryArtifact, meta sbom.GeneratorMetadata) ([]byte, error) {

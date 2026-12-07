@@ -94,10 +94,12 @@ type BinaryArtifact struct {
 
 // GeneratorMetadata identifies the CLI build emitting the standalone binary SBOM.
 type GeneratorMetadata struct {
-	ToolName string
-	Version  string
-	Commit   string
-	Created  time.Time
+	ToolName     string
+	Version      string
+	Commit       string
+	Created      time.Time
+	SupplierName string
+	SupplierURL  string
 }
 
 // GenerateBinaryCycloneDX generates and self-validates a CycloneDX 1.7 SBOM combining
@@ -146,14 +148,30 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 		rootProps = append(rootProps, cdx.Property{Name: "microfat:release_version", Value: rootVersion})
 	}
 
+	firstParty := isFirstPartyMicrofatArtifact(artifact)
+	explicitSupplier := buildExplicitSupplier(meta.SupplierName, meta.SupplierURL)
+
+	var rootSupplier *cdx.OrganizationalEntity
+	var rootExtRefs *[]cdx.ExternalReference
+	switch {
+	case explicitSupplier != nil:
+		rootSupplier = explicitSupplier
+		if trimmedURL := strings.TrimSpace(meta.SupplierURL); trimmedURL != "" {
+			rootExtRefs = &[]cdx.ExternalReference{{Type: cdx.ERTypeWebsite, URL: trimmedURL}}
+		}
+	case firstParty:
+		rootSupplier = FirstPartySupplier()
+		rootExtRefs = &[]cdx.ExternalReference{{Type: cdx.ERTypeWebsite, URL: DefaultSupplierURL}}
+	}
+
 	root := cdx.Component{
 		BOMRef:             "fat-binary",
 		Type:               cdx.ComponentTypeFile,
 		Name:               rootName,
 		Version:            rootVersion,
 		Hashes:             sha256HashList(artifact.BinarySHA256),
-		Supplier:           FirstPartySupplier(),
-		ExternalReferences: &[]cdx.ExternalReference{{Type: cdx.ERTypeWebsite, URL: DefaultSupplierURL}},
+		Supplier:           rootSupplier,
+		ExternalReferences: rootExtRefs,
 		Properties:         &rootProps,
 	}
 
@@ -166,7 +184,7 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 	dependencies = append(dependencies, stubDep)
 
 	for _, v := range artifact.Variants {
-		vComp, vDep, err := buildVariantComponent(artifact, v, modules)
+		vComp, vDep, err := buildVariantComponent(artifact, v, modules, explicitSupplier)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -177,7 +195,7 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 
 	bom := cdx.NewBOM()
 	bom.SerialNumber = binarySerialUUID(artifact.BinarySHA256, meta)
-	bom.Metadata = buildBinaryMetadata(meta, root)
+	bom.Metadata = buildBinaryMetadata(meta, root, firstParty, explicitSupplier)
 	topComponents := sortedBinaryComponents(modules)
 	bom.Components = &topComponents
 	bom.Dependencies = &dependencies
@@ -245,7 +263,50 @@ func inferUniformAppVersion(variants []VariantInventory) string {
 	return ver
 }
 
-func buildBinaryMetadata(meta GeneratorMetadata, root cdx.Component) *cdx.Metadata {
+func isFirstPartyMicrofatModule(mod string) bool {
+	return mod == "github.com/nodewright/microfat" ||
+		strings.HasPrefix(mod, "github.com/nodewright/microfat/") ||
+		mod == "github.com/EpicBlackWolfZ/microfat" ||
+		strings.HasPrefix(mod, "github.com/EpicBlackWolfZ/microfat/")
+}
+
+func isFirstPartyMicrofatArtifact(artifact BinaryArtifact) bool {
+	hasFirstParty := false
+	for _, v := range artifact.Variants {
+		if v.MainModule == "" {
+			continue
+		}
+		if !isFirstPartyMicrofatModule(v.MainModule) {
+			return false
+		}
+		hasFirstParty = true
+	}
+	return hasFirstParty
+}
+
+func buildExplicitSupplier(name, rawURL string) *cdx.OrganizationalEntity {
+	trimmedName := strings.TrimSpace(name)
+	trimmedURL := strings.TrimSpace(rawURL)
+	if trimmedName == "" && trimmedURL == "" {
+		return nil
+	}
+	entity := &cdx.OrganizationalEntity{Name: trimmedName}
+	if trimmedURL != "" {
+		urls := []string{trimmedURL}
+		entity.URL = &urls
+		if entity.Name == "" {
+			entity.Name = trimmedURL
+		}
+	}
+	return entity
+}
+
+func buildBinaryMetadata(
+	meta GeneratorMetadata,
+	root cdx.Component,
+	firstParty bool,
+	explicitSupplier *cdx.OrganizationalEntity,
+) *cdx.Metadata {
 	toolName := meta.ToolName
 	if toolName == "" {
 		toolName = "microfat"
@@ -268,8 +329,10 @@ func buildBinaryMetadata(meta GeneratorMetadata, root cdx.Component) *cdx.Metada
 	tools := []cdx.Component{tool}
 	props := appendKeyValueProps(nil,
 		"microfat:inventory:source", "verified fat binary bytes, ELF stub provenance, and embedded Go buildinfo",
-		CreatorContactProperty, DefaultSecurityContactURL,
 	)
+	if firstParty && explicitSupplier == nil {
+		props = append(props, cdx.Property{Name: CreatorContactProperty, Value: DefaultSecurityContactURL})
+	}
 	if meta.Commit != "" && meta.Commit != "none" {
 		props = append(props, cdx.Property{Name: "microfat:generator:commit", Value: meta.Commit})
 	}
@@ -277,14 +340,20 @@ func buildBinaryMetadata(meta GeneratorMetadata, root cdx.Component) *cdx.Metada
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
-	return &cdx.Metadata{
+	out := &cdx.Metadata{
 		Timestamp:  created.UTC().Format(time.RFC3339),
-		Authors:    MetadataAuthors(),
 		Component:  &root,
-		Supplier:   MetadataSupplier(),
 		Tools:      &cdx.ToolsChoice{Components: &tools},
 		Properties: &props,
 	}
+	switch {
+	case explicitSupplier != nil:
+		out.Supplier = explicitSupplier
+	case firstParty:
+		out.Authors = MetadataAuthors()
+		out.Supplier = MetadataSupplier()
+	}
+	return out
 }
 
 func buildStubComponent(stub StubInventory, libs map[string]cdx.Component) (cdx.Component, cdx.Dependency) {
@@ -354,6 +423,7 @@ func buildVariantComponent(
 	artifact BinaryArtifact,
 	v VariantInventory,
 	libs map[string]cdx.Component,
+	explicitSupplier *cdx.OrganizationalEntity,
 ) (cdx.Component, cdx.Dependency, error) {
 	name := "variant-" + v.Level
 	if artifact.AppName != "" {
@@ -384,12 +454,20 @@ func buildVariantComponent(
 		props = append(props, cdx.Property{Name: "microfat:build_settings", Value: string(rawSettings)})
 	}
 
+	var supplier *cdx.OrganizationalEntity
+	switch {
+	case explicitSupplier != nil:
+		supplier = explicitSupplier
+	case isFirstPartyMicrofatModule(v.MainModule):
+		supplier = FirstPartySupplier()
+	}
+
 	comp := cdx.Component{
 		BOMRef:     "variant-" + sanitizeSPDXFragment(v.Level),
 		Type:       cdx.ComponentTypeApplication,
 		Name:       name,
 		Version:    v.MainVersion,
-		Supplier:   FirstPartySupplier(),
+		Supplier:   supplier,
 		Hashes:     sha256HashList(v.SHA256),
 		Properties: &props,
 	}

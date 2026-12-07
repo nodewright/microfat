@@ -2,6 +2,8 @@ package vex
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -184,11 +186,18 @@ func Generate(opts GenerateOptions) (*Document, error) {
 		statements = append(statements, copied)
 	}
 
-	for _, finding := range mergeFindings(opts.Findings) {
+	mergedFindings := mergeFindings(opts.Findings)
+	idCounts := make(map[string]int, len(mergedFindings))
+	filteredFindings := make([]Finding, 0, len(mergedFindings))
+	for _, finding := range mergedFindings {
 		if baselineCoversFinding(baseStatements, finding) {
 			continue
 		}
-		statements = append(statements, statementFromFinding(docID, ts, finding, extraProducts))
+		idCounts[finding.ID]++
+		filteredFindings = append(filteredFindings, finding)
+	}
+	for _, finding := range filteredFindings {
+		statements = append(statements, statementFromFinding(docID, ts, finding, extraProducts, idCounts[finding.ID] > 1))
 	}
 
 	if len(statements) == 0 {
@@ -336,46 +345,106 @@ func componentKey(c Component) string {
 	return c.ID + "|" + purl + "|" + c.Hashes["sha-256"]
 }
 
+type findingKey struct {
+	id   string
+	purl string
+}
+
+func mergeScanTargets(existing, added string) string {
+	var tokens []string
+	seen := make(map[string]struct{})
+	addTokens := func(raw string) {
+		for tok := range strings.SplitSeq(raw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if _, ok := seen[tok]; ok {
+				continue
+			}
+			seen[tok] = struct{}{}
+			tokens = append(tokens, tok)
+		}
+	}
+	addTokens(existing)
+	addTokens(added)
+	return strings.Join(tokens, ", ")
+}
+
+func mergeFindingFields(base *Finding, extra Finding, prependTarget bool) {
+	if base.Description == "" {
+		base.Description = extra.Description
+	}
+	if base.Reference == "" {
+		base.Reference = extra.Reference
+	}
+	if base.Solution == "" {
+		base.Solution = extra.Solution
+	}
+	if base.Package == "" {
+		base.Package = extra.Package
+		base.Version = extra.Version
+	}
+	if prependTarget {
+		base.ScanTarget = mergeScanTargets(extra.ScanTarget, base.ScanTarget)
+	} else {
+		base.ScanTarget = mergeScanTargets(base.ScanTarget, extra.ScanTarget)
+	}
+	base.Aliases = uniqueSortedStrings(append(base.Aliases, extra.Aliases...))
+}
+
 func mergeFindings(findings []Finding) []Finding {
-	byID := make(map[string]Finding, len(findings))
+	byKey := make(map[findingKey]Finding, len(findings))
+	purlsByID := make(map[string][]string, len(findings))
 	for _, f := range findings {
 		id := strings.TrimSpace(f.ID)
 		if id == "" {
 			continue
 		}
-		prev, ok := byID[id]
+		purl := strings.TrimSpace(f.PackageURL)
+		key := findingKey{id: id, purl: purl}
+		prev, ok := byKey[key]
 		if !ok {
 			prev = f
+			prev.ID = id
+			prev.PackageURL = purl
+			prev.ScanTarget = mergeScanTargets("", f.ScanTarget)
 			prev.Aliases = uniqueSortedStrings(f.Aliases)
-			byID[id] = prev
+			byKey[key] = prev
+			if purl != "" {
+				purlsByID[id] = append(purlsByID[id], purl)
+			}
 			continue
 		}
-		if prev.Description == "" {
-			prev.Description = f.Description
-		}
-		if prev.Reference == "" {
-			prev.Reference = f.Reference
-		}
-		if prev.Solution == "" {
-			prev.Solution = f.Solution
-		}
-		if prev.Package == "" {
-			prev.Package = f.Package
-			prev.Version = f.Version
-			prev.PackageURL = f.PackageURL
-		}
-		if prev.ScanTarget != "" && f.ScanTarget != "" && !strings.Contains(prev.ScanTarget, f.ScanTarget) {
-			prev.ScanTarget += ", " + f.ScanTarget
-		}
-		prev.Aliases = uniqueSortedStrings(append(prev.Aliases, f.Aliases...))
-		byID[id] = prev
+		mergeFindingFields(&prev, f, false)
+		byKey[key] = prev
 	}
-	out := make([]Finding, 0, len(byID))
-	for _, f := range byID {
+	// Coalesce an untyped (empty-PURL) finding into a concrete PURL finding for the same
+	// advisory only when exactly one concrete PURL exists for that advisory ID.
+	for id, purls := range purlsByID {
+		if len(purls) != 1 {
+			continue
+		}
+		emptyKey := findingKey{id: id, purl: ""}
+		emptyFinding, hasEmpty := byKey[emptyKey]
+		if !hasEmpty {
+			continue
+		}
+		concreteKey := findingKey{id: id, purl: purls[0]}
+		concrete := byKey[concreteKey]
+		mergeFindingFields(&concrete, emptyFinding, true)
+		byKey[concreteKey] = concrete
+		delete(byKey, emptyKey)
+	}
+	out := make([]Finding, 0, len(byKey))
+	for _, f := range byKey {
 		out = append(out, f)
 	}
 	slices.SortFunc(out, func(a, b Finding) int {
-		return cmp.Compare(a.ID, b.ID)
+		if n := cmp.Compare(a.ID, b.ID); n != 0 {
+			return n
+		}
+		return cmp.Compare(a.PackageURL, b.PackageURL)
 	})
 	return out
 }
@@ -433,7 +502,7 @@ func statementMatchesSubcomponent(stmt Statement, purl string) bool {
 	return productMatch
 }
 
-func statementFromFinding(docID, ts string, f Finding, extraProducts []Component) Statement {
+func statementFromFinding(docID, ts string, f Finding, extraProducts []Component, disambiguateID bool) Statement {
 	products := mergeComponents(nil, extraProducts)
 	if len(products) == 0 && f.PackageURL != "" {
 		products = []Component{{Identifiers: &Identifiers{PURL: f.PackageURL}}}
@@ -449,8 +518,15 @@ func statementFromFinding(docID, ts string, f Finding, extraProducts []Component
 		notes += " during scan of " + f.ScanTarget
 	}
 
+	stmtID := docID + "#" + f.ID
+	if disambiguateID && f.PackageURL != "" {
+		const purlHashBytes = 4
+		sum := sha256.Sum256([]byte(f.PackageURL))
+		stmtID += "-" + hex.EncodeToString(sum[:purlHashBytes])
+	}
+
 	stmt := Statement{
-		ID: docID + "#" + f.ID,
+		ID: stmtID,
 		Vulnerability: Vulnerability{
 			ID:          f.Reference,
 			Name:        f.ID,
