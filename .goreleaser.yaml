@@ -53,6 +53,9 @@ builds:
       - -X github.com/nodewright/microfat/internal/version.Date={{.CommitDate}}
       - -X github.com/nodewright/microfat/internal/version.BuiltBy=goreleaser
       - -X github.com/nodewright/microfat/internal/version.Vendor=nodewright
+    hooks:
+      post:
+        - cmd: ./scripts/bundle-fat.sh --complete "{{ .Path }}" "{{ .FullCommit }}" "{{ .CommitTimestamp }}"
 
   - id: microfat-arm64-v8.0
     main: ./cmd/microfat
@@ -75,6 +78,9 @@ builds:
       - -X github.com/nodewright/microfat/internal/version.Date={{.CommitDate}}
       - -X github.com/nodewright/microfat/internal/version.BuiltBy=goreleaser
       - -X github.com/nodewright/microfat/internal/version.Vendor=nodewright
+    hooks:
+      post:
+        - cmd: ./scripts/bundle-fat.sh --complete "{{ .Path }}" "{{ .FullCommit }}" "{{ .CommitTimestamp }}"
 
   - id: microfat-arm64-v8.2
     main: ./cmd/microfat
@@ -97,6 +103,9 @@ builds:
       - -X github.com/nodewright/microfat/internal/version.Date={{.CommitDate}}
       - -X github.com/nodewright/microfat/internal/version.BuiltBy=goreleaser
       - -X github.com/nodewright/microfat/internal/version.Vendor=nodewright
+    hooks:
+      post:
+        - cmd: ./scripts/bundle-fat.sh --complete "{{ .Path }}" "{{ .FullCommit }}" "{{ .CommitTimestamp }}"
 
   - id: microfat-arm64-v9.0
     main: ./cmd/microfat
@@ -121,7 +130,7 @@ builds:
       - -X github.com/nodewright/microfat/internal/version.Vendor=nodewright
     hooks:
       post:
-        - cmd: ./scripts/bundle-fat.sh "{{ .FullCommit }}" "{{ .CommitTimestamp }}"
+        - cmd: ./scripts/bundle-fat.sh --complete "{{ .Path }}" "{{ .FullCommit }}" "{{ .CommitTimestamp }}"
 
 archives:
   - id: microfat-installer

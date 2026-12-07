@@ -342,12 +342,14 @@ type ADR0014MetricDelta struct {
 
 // ADR0014Decision records the evidence-based recommendation for Format v3 default status.
 type ADR0014Decision struct {
-	Recommendation string               `json:"recommendation"`
-	Basis          string               `json:"basis"`
-	V3OOMKills     int                  `json:"v3_oom_kills"`
-	V2OOMKills     int                  `json:"v2_oom_kills"`
-	Deltas         []ADR0014MetricDelta `json:"deltas"`
-	Rationale      []string             `json:"rationale"`
+	Recommendation     string               `json:"recommendation"`
+	Basis              string               `json:"basis"`
+	V3OOMKills         int                  `json:"v3_oom_kills"`
+	V2OOMKills         int                  `json:"v2_oom_kills"`
+	V3EnvelopeFailures int                  `json:"v3_envelope_failures,omitempty"`
+	V2EnvelopeFailures int                  `json:"v2_envelope_failures,omitempty"`
+	Deltas             []ADR0014MetricDelta `json:"deltas"`
+	Rationale          []string             `json:"rationale"`
 }
 
 // EnvironmentInfo captures host execution context.

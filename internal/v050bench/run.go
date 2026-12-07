@@ -154,7 +154,7 @@ func runWithDeps(ctx context.Context, cfg Config, deps runDeps) (*Report, error)
 	if err != nil {
 		return nil, err
 	}
-	decision := SummarizeADR0014(comparisons, envelopes)
+	decision := SummarizeADR0014ForRevision(cfg.Revision, comparisons, envelopes)
 
 	rep := &Report{
 		SchemaVersion: SchemaVersion,
@@ -436,14 +436,28 @@ func packArgs(arm Arm, stub, outPath string, levels []string, variants map[strin
 }
 
 func executionEnv(execMode, cacheDir string) []string {
-	env := cleanBaseEnv()
-	env = append(env,
+	return setEnvPairs(cleanBaseEnv(),
 		"MICROFAT_EXEC_MODE="+execMode,
 		"MICROFAT_CACHE_DIR="+cacheDir,
 		"XDG_CACHE_HOME="+cacheDir,
 		"TMPDIR="+cacheDir,
 	)
-	return env
+}
+
+func setEnvPairs(env []string, pairs ...string) []string {
+	out := slices.Clone(env)
+	for _, pair := range pairs {
+		key, _, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		prefix := key + "="
+		out = slices.DeleteFunc(out, func(entry string) bool {
+			return strings.HasPrefix(entry, prefix)
+		})
+		out = append(out, pair)
+	}
+	return out
 }
 
 func cleanBaseEnv() []string {
@@ -475,14 +489,13 @@ func rustCrateName(profile string) string {
 }
 
 func variantBuildEnv(arch, level string) []string {
-	env := cleanBaseEnv()
-	env = append(env, "CGO_ENABLED=0", "GOOS="+goosLinux, "GOARCH="+arch)
+	pairs := []string{"CGO_ENABLED=0", "GOOS=" + goosLinux, "GOARCH=" + arch}
 	if arch == archARM64 {
-		env = append(env, "GOARM64="+level)
+		pairs = append(pairs, "GOARM64="+level)
 	} else {
-		env = append(env, "GOAMD64="+level)
+		pairs = append(pairs, "GOAMD64="+level)
 	}
-	return env
+	return setEnvPairs(cleanBaseEnv(), pairs...)
 }
 
 func inspectArtifact(path, armID string, stubBytes int64, nativeOnly bool) (ArtifactMeta, error) {
@@ -527,11 +540,10 @@ func logStep(w io.Writer, msgFmt string, args ...any) {
 }
 
 func rustToolchainEnv(env []string) []string {
-	out := slices.Clone(env)
 	if rustVer := microfat.ToolPin("RUST_VERSION"); rustVer != "" {
-		out = append(out, "RUSTUP_TOOLCHAIN="+rustVer)
+		return setEnvPairs(env, "RUSTUP_TOOLCHAIN="+rustVer)
 	}
-	return out
+	return slices.Clone(env)
 }
 
 func gitRevParse(ctx context.Context, goOrGitDir string) (string, error) {

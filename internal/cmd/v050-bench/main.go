@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/nodewright/microfat/benchmarks/system"
 	"github.com/nodewright/microfat/internal/v050bench"
@@ -90,6 +92,9 @@ func runMain(
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
 
 	formats, err := parseIntCSV(formatsRaw)
 	if err != nil {
@@ -120,7 +125,10 @@ func runMain(
 		cfg.BaseRevision = baseRev
 	}
 
-	rep, err := collect(context.Background(), cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rep, err := collect(ctx, cfg)
 	if err != nil {
 		return err
 	}

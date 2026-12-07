@@ -508,7 +508,7 @@ func TestDocsPagesWorkflowContract(t *testing.T) {
 	require.True(t, ok, "docs-pages.yml must define deploy job")
 	assert.Positive(t, deploy.Timeout)
 	assert.Equal(t, []string{buildJobName}, needs(t, deploy))
-	assert.Equal(t, "github.event_name == 'push' || github.event_name == 'workflow_dispatch'", deploy.If)
+	assert.Equal(t, "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')", deploy.If)
 	assert.Equal(t, map[string]string{
 		"pages":    permissionWrite,
 		"id-token": permissionWrite,
@@ -538,4 +538,46 @@ func TestWorkflowsDoNotUseRetiredUbuntu24Runners(t *testing.T) {
 			assert.NotContains(t, string(data), "ubuntu-24.04", "%s must use ubuntu-26.04 runners", base)
 		})
 	}
+}
+
+func TestBenchmarksAndReleaseHardeningContracts(t *testing.T) {
+	t.Parallel()
+
+	bench := readWorkflow(t, "benchmarks.yml")
+	pp, ok := bench.Jobs["parallel-pack"]
+	require.True(t, ok, "benchmarks.yml must define parallel-pack job")
+	var hasToolchain, hasRust bool
+	for _, step := range pp.Steps {
+		if step.Uses == "./.github/actions/toolchain-config" {
+			hasToolchain = true
+		}
+		if step.Uses == "./.github/actions/setup-rust" {
+			hasRust = true
+		}
+	}
+	assert.True(t, hasToolchain, "benchmarks.yml parallel-pack must run ./.github/actions/toolchain-config")
+	assert.True(t, hasRust, "benchmarks.yml parallel-pack must install pinned Rust toolchain")
+
+	rel := readWorkflow(t, "release.yml")
+	for jobName, job := range rel.Jobs {
+		for _, step := range job.Steps {
+			if strings.HasPrefix(step.Uses, "actions/checkout@") {
+				assert.Equal(t, false, step.With["persist-credentials"],
+					"release.yml job %s checkout must set persist-credentials: false", jobName)
+			}
+		}
+	}
+	rustJob, ok := rel.Jobs["rust"]
+	require.True(t, ok, "release.yml must define rust job")
+	var hasQEMUSetup, hasQEMURequired bool
+	for _, step := range rustJob.Steps {
+		if strings.Contains(step.Run, "scripts/acquire-qemu.sh") {
+			hasQEMUSetup = true
+		}
+		if strings.Contains(step.Run, "MICROFAT_RUST_AARCH64_QEMU_REQUIRED=1") {
+			hasQEMURequired = true
+		}
+	}
+	assert.True(t, hasQEMUSetup, "release.yml rust job must acquire authenticated QEMU")
+	assert.True(t, hasQEMURequired, "release.yml rust job must enforce MICROFAT_RUST_AARCH64_QEMU_REQUIRED=1")
 }
