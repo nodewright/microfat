@@ -531,15 +531,32 @@ func TestReadBuildInfoBoundedAndNoteBudgets(t *testing.T) {
 	require.NotNil(t, prov, "trailing small MICROFAT note must still be parsed when intervening note exceeds remaining budget")
 	assert.Equal(t, StubEngineRustFull, prov.Engine())
 
-	// NewELFFileBounded rejects nil, non-ELF, and SHF_COMPRESSED .shstrtab ELF images before debug/elf.NewFile.
+	// NewELFFileBounded & ReadBuildInfoBounded handle I/O errors, valid ELF, ELF32 truncated section headers,
+	// and .shstrtab offset overflow cleanly.
 	_, err = NewELFFileBounded(nil)
 	require.ErrorContains(t, err, "nil ELF reader")
 	_, err = NewELFFileBounded(bytes.NewReader([]byte("not-elf")))
 	require.ErrorContains(t, err, "not an ELF binary")
 	_, err = NewELFFileBounded(bytes.NewReader(compELF64))
 	require.ErrorContains(t, err, "compressed ELF .shstrtab")
+	_, err = NewELFFileBounded(errReaderAt{err: io.ErrClosedPipe})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	_, err = ReadBuildInfoBounded(errReaderAt{err: io.ErrClosedPipe})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	ef, err := NewELFFileBounded(bytes.NewReader(skipBigELF))
+	require.NoError(t, err)
+	require.NoError(t, ef.Close())
 
-	// 5. Index.StubEndOffset covers nil, V2 dict/variant min, and invalid sizes.
+	trunc32Sh := buildELF32WithShstrtab(0, 16, 2, 0)[:elf32EhdrSize]
+	_, err = ReadBuildInfoBounded(bytes.NewReader(trunc32Sh))
+	require.ErrorContains(t, err, "reading ELF .shstrtab header")
+
+	overflowSh := buildELF64WithShstrtab(0, 16, 2, 0)
+	binary.LittleEndian.PutUint64(overflowSh[elf64ShoffOffset:elf64ShoffOffset+8], elf64MaxOffset)
+	_, err = ReadBuildInfoBounded(bytes.NewReader(overflowSh))
+	require.ErrorContains(t, err, "offset overflow")
+
+	// 5. Index.StubEndOffset covers nil, V2 dict/variant min, invalid offsets, and V3 bounds.
 	var nilIdx *Index
 	_, err = nilIdx.StubEndOffset(100)
 	require.Error(t, err)
@@ -552,4 +569,31 @@ func TestReadBuildInfoBoundedAndNoteBudgets(t *testing.T) {
 	stubEnd, err := v2Idx.StubEndOffset(500)
 	require.NoError(t, err)
 	assert.Equal(t, int64(120), stubEnd)
+
+	v2VarMinIdx := &Index{
+		Version:  FormatVersion2,
+		Variants: []VariantEntry{{Offset: 80}},
+	}
+	stubEnd, err = v2VarMinIdx.StubEndOffset(500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(80), stubEnd)
+
+	_, err = (&Index{Version: FormatVersion2, Variants: []VariantEntry{{Offset: 0}}}).StubEndOffset(500)
+	require.ErrorContains(t, err, "invalid stub offset")
+
+	v3Idx := &Index{
+		Version: FormatVersion3,
+		V3: &V3Index{
+			Blocks: []V3BlockMeta{{Offset: 256, CompressedSize: 64, RawSize: 64}},
+		},
+	}
+	stubEnd, err = v3Idx.StubEndOffset(500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(256), stubEnd)
+	_, err = v3Idx.StubEndOffset(100)
+	require.ErrorIs(t, err, ErrInvalidV3Index)
 }
+
+type errReaderAt struct{ err error }
+
+func (e errReaderAt) ReadAt([]byte, int64) (int, error) { return 0, e.err }

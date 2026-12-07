@@ -2244,6 +2244,19 @@ func TestPostMergeCLIFlagAndStubEngineHardening(t *testing.T) {
 	})
 	require.NoError(t, directCrossCodec.Execute())
 
+	// Direct pack rejects an explicitly invalid per-variant compression spec before stub/pack work.
+	invalidVarComp := newPackCmd()
+	invalidVarComp.SetOut(io.Discard)
+	invalidVarComp.SetErr(io.Discard)
+	invalidVarComp.SetArgs([]string{
+		"--stub", dummyStub,
+		"--skip-elf-validation",
+		"-v", "v1=" + dummyVar,
+		flagVariantCompression, "v1=lz4:standard",
+		"-o", filepath.Join(t.TempDir(), "bad-var.fat"),
+	})
+	require.ErrorContains(t, invalidVarComp.Execute(), "invalid --variant-compression")
+
 	// 3. detectBoundedStubEngine ignores a decoy PT_NOTE placed at stubEnd inside a variant payload.
 	stub := make([]byte, 64)
 	copy(stub[0:4], "\x7fELF")

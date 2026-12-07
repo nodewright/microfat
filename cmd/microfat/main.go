@@ -834,15 +834,6 @@ func runDirectPack(
 	if err := codec.ValidateCompression(flags.Profile, flags.Compression, flags.CompressionLevel); err != nil {
 		return fmt.Errorf("invalid compression options: %w", err)
 	}
-	for lvl, vc := range flags.VariantCompression {
-		vp, va, vl := codec.MergeCompressionOverrides(
-			flags.Profile, flags.Compression, flags.CompressionLevel,
-			vc.Profile, vc.Compression, vc.Level,
-		)
-		if err := codec.ValidateCompression(vp, va, vl); err != nil {
-			return fmt.Errorf("invalid compression options for variant %s: %w", lvl, err)
-		}
-	}
 	actualStubPath, err := builder.ResolveStubWithOptions(builder.ResolveStubOptions{
 		CLIStub:    flags.StubPath,
 		CLIProfile: flags.StubProfile,
