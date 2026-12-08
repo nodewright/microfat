@@ -601,6 +601,94 @@ fn write_verified_chunk(
     Ok(())
 }
 
+fn decompress_zstd_streaming_into_slice(
+    src_fd: libc::c_int,
+    variant: &SelectedVariant<'_>,
+    dst: &mut [u8],
+    dict_bytes: Option<&[u8]>,
+    max_window: u64,
+    sha_hasher: &mut FastSha256,
+) -> Result<usize, &'static str> {
+    let mut dec = make_zstd_push_decoder(dict_bytes, dst.len(), max_window)?;
+    let mut in_buf = vec![0u8; IO_BUF_SIZE];
+    let mut remaining = variant.compressed_size;
+    let mut offset = variant.offset;
+    let mut out_pos = 0usize;
+    let mut overflow_probe = [0u8; 1];
+
+    loop {
+        if remaining == 0 {
+            loop {
+                let probing = out_pos >= dst.len();
+                let p = if probing {
+                    let p = dec.decode(&[], &mut overflow_probe).map_err(zstd_err_msg)?;
+                    if p.produced > 0 {
+                        return Err("decompressed payload exceeds declared UncompressedSize");
+                    }
+                    p
+                } else {
+                    dec.decode(&[], &mut dst[out_pos..]).map_err(zstd_err_msg)?
+                };
+                if p.produced > 0 {
+                    sha_hasher.update(&dst[out_pos..out_pos + p.produced]);
+                    out_pos += p.produced;
+                }
+                if p.status != ZstdStatus::NeedsOutput {
+                    break;
+                }
+                if probing || p.produced == 0 {
+                    return Err("decompressed payload exceeds declared UncompressedSize");
+                }
+            }
+            dec.finish().map_err(zstd_err_msg)?;
+            return Ok(out_pos);
+        }
+
+        let to_read = cmp::min(in_buf.len() as u64, remaining) as usize;
+        pread_exact(src_fd, &mut in_buf[..to_read], offset)
+            .map_err(|_| "failed reading zstd payload chunk")?;
+        offset = offset.saturating_add(to_read as u64);
+        remaining -= to_read as u64;
+
+        let mut in_pos = 0usize;
+        loop {
+            let probing = out_pos >= dst.len();
+            let p = if probing {
+                let p = dec
+                    .decode(&in_buf[in_pos..to_read], &mut overflow_probe)
+                    .map_err(zstd_err_msg)?;
+                if p.produced > 0 {
+                    return Err("decompressed payload exceeds declared UncompressedSize");
+                }
+                p
+            } else {
+                dec.decode(&in_buf[in_pos..to_read], &mut dst[out_pos..])
+                    .map_err(zstd_err_msg)?
+            };
+            in_pos += p.consumed;
+            if p.produced > 0 {
+                sha_hasher.update(&dst[out_pos..out_pos + p.produced]);
+                out_pos += p.produced;
+            }
+            match p.status {
+                ZstdStatus::NeedsOutput => {
+                    if probing || p.produced == 0 {
+                        return Err("decompressed payload exceeds declared UncompressedSize");
+                    }
+                }
+                ZstdStatus::NeedsInput | ZstdStatus::Finished => {
+                    if in_pos >= to_read {
+                        break;
+                    }
+                    if p.consumed == 0 && p.produced == 0 {
+                        return Err("zstd decompression stalled");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn decompress_zstd_streaming_fd(
     src_fd: libc::c_int,
     variant: &SelectedVariant<'_>,
@@ -764,10 +852,14 @@ pub fn extract_variant_to_fd_with_mmap(
                 (Compression::Zstd, Some(src)) => {
                     decompress_zstd_slice(src, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
                 }
-                (Compression::Zstd, None) => {
-                    let raw = read_variant_bytes(src_fd, variant)?;
-                    decompress_zstd_slice(&raw, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
-                }
+                (Compression::Zstd, None) => decompress_zstd_streaming_into_slice(
+                    src_fd,
+                    variant,
+                    dst,
+                    dict_bytes,
+                    zstd_max_window,
+                    &mut sha_hasher,
+                )?,
             };
             // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE`.
             drop(dst_map);
@@ -1021,18 +1113,48 @@ pub fn check_extraction_budget(
                     if let (Some(lim), Some(eff)) =
                         (limits, limits.and_then(|l| l.effective_memory_limit))
                     {
-                        if for_memfd
-                            && lim.live_memfd_tightened()
-                            && compute_extraction_zstd_max_window(
+                        if for_memfd && lim.live_memfd_tightened() {
+                            if let Ok(eff_win) = compute_extraction_zstd_max_window(
                                 inspected_win,
                                 Some(eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)),
                                 payload_i64,
                                 dict_i64,
                                 payload_i64,
-                            )
-                            .is_ok()
-                        {
-                            return Err("estimated extraction memory exceeds live cgroup headroom");
+                            ) {
+                                let bounded_eff_win = if inspected_win.is_none() {
+                                    let payload_bound =
+                                        payload_i64.max(MIN_ZSTD_WINDOW as i64) as u64;
+                                    cmp::min(cmp::min(eff_win, FALLBACK_MAX_WINDOW), payload_bound)
+                                        .max(MIN_ZSTD_WINDOW)
+                                } else {
+                                    eff_win
+                                };
+                                if let Some(eff_mem) =
+                                    i64::try_from(bounded_eff_win.max(MIN_ZSTD_WINDOW))
+                                        .ok()
+                                        .and_then(|win_i64| {
+                                            zstd_decoder_memory(
+                                                win_i64,
+                                                DEFAULT_ZSTD_MAX_WINDOW,
+                                                DEFAULT_ZSTD_OVERHEAD_BYTES,
+                                                DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+                                            )
+                                        })
+                                {
+                                    if extraction_memory(
+                                        payload_i64,
+                                        dict_i64,
+                                        eff_mem,
+                                        DEFAULT_MIN_HEADROOM_BYTES,
+                                    )
+                                    .is_some_and(|est| est <= eff)
+                                    {
+                                        return Err(
+                                            "estimated extraction memory exceeds live cgroup headroom",
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     return Err(if inspected_win.is_some() {
@@ -1670,6 +1792,86 @@ mod tests {
             Ok(None)
         );
 
+        // Unmapped Zstd with allow_mmap_dst=true streams across multiple IO_BUF_SIZE (256 KiB) chunks into mmap dst.
+        let zstd_raw = b"microfat unmapped zstd streaming check!".repeat(8000);
+        let zstd_comp = zstd_compress_raw_uncompressed_frame(&zstd_raw);
+        let zstd_src_path = dir.join("unmapped_zstd.bin");
+        fs::write(&zstd_src_path, &zstd_comp).unwrap();
+        let zstd_src_c = bytes_to_cstr(zstd_src_path.as_os_str().as_bytes()).unwrap();
+        let zstd_src_fd = open_nul_readonly(&zstd_src_c).unwrap();
+        let zstd_dst_path = dir.join("unmapped_zstd.out");
+        let zstd_dst_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&zstd_dst_path)
+            .unwrap();
+        zstd_dst_file.set_len(zstd_raw.len() as u64).unwrap();
+        let zstd_var = SelectedVariant {
+            level: b"v1",
+            rank: 1,
+            offset: 0,
+            compressed_size: zstd_comp.len() as u64,
+            uncompressed_size: zstd_raw.len() as u64,
+            compression: Compression::Zstd,
+            sha256: FastSha256::digest(&zstd_raw),
+        };
+        extract_variant_to_fd_with_mmap(
+            zstd_src_fd.as_raw_fd(),
+            None,
+            &zstd_var,
+            None,
+            MAX_ZSTD_WINDOW,
+            std::os::unix::io::AsRawFd::as_raw_fd(&zstd_dst_file),
+            true,
+        )
+        .expect("unmapped Zstd with allow_mmap_dst=true must stream cleanly");
+        assert_eq!(fs::read(&zstd_dst_path).unwrap(), zstd_raw);
+
+        // Borderline static ceiling: 64 MiB headroom + 8 MiB payload + 4 MiB zstd overhead + 1024 B
+        // yields dec_budget = 4 MiB + 1024 -> usable = 512 < MIN_ZSTD_WINDOW. Must report static cgroup error,
+        // NOT live headroom error, even when live_memfd_ceiling is lower.
+        let borderline_static = CgroupLimits {
+            memory_limit: Some(76 * 1024 * 1024 + 1024),
+            effective_memory_limit: Some(76 * 1024 * 1024 + 1024),
+            live_memfd_ceiling: Some(74 * 1024 * 1024),
+            ..tight
+        };
+        assert_eq!(
+            check_extraction_budget(
+                Some(borderline_static),
+                junk_fd.as_raw_fd(),
+                None,
+                &junk_var,
+                None,
+                true,
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds cgroup ceiling"
+        );
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn zstd_compress_raw_uncompressed_frame(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Zstd magic (LE) + Single_Segment_Flag (0x20) + 4-byte FCS (0x80) = 0xA0.
+        out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        out.push(0xA0);
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let take = cmp::min(64 * 1024, raw.len() - pos);
+            let is_last = pos + take == raw.len();
+            // Raw block header: last(1) | type=0(2) | size(21)
+            let hdr = ((take as u32) << 3) | u32::from(is_last);
+            out.push((hdr & 0xFF) as u8);
+            out.push(((hdr >> 8) & 0xFF) as u8);
+            out.push(((hdr >> 16) & 0xFF) as u8);
+            out.extend_from_slice(&raw[pos..pos + take]);
+            pos += take;
+        }
+        out
     }
 }

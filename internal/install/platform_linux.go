@@ -21,6 +21,14 @@ func fileUID(info os.FileInfo) int {
 	return -1
 }
 
+func validateLookupSymlink(info os.FileInfo) error {
+	uid := fileUID(info)
+	if uid < 0 || (uid != 0 && uid != os.Geteuid()) {
+		return ErrOwnership
+	}
+	return nil
+}
+
 func readFlags() int  { return os.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK }
 func writeFlags() int { return os.O_WRONLY | os.O_CREATE | os.O_EXCL | unix.O_NOFOLLOW }
 

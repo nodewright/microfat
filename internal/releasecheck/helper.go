@@ -3,7 +3,6 @@ package releasecheck
 import (
 	"bytes"
 	"crypto/sha256"
-	"debug/buildinfo"
 	"debug/elf"
 	"fmt"
 	"io"
@@ -86,11 +85,11 @@ func helperFacts(data []byte, name, arch string) (*ArchiveFacts, error) {
 	if format.IsFatBinary(reader, int64(len(data))) {
 		return nil, fmt.Errorf("installer helper must be a native ELF")
 	}
-	bi, err := buildinfo.Read(reader)
+	bi, err := format.ReadBuildInfoBounded(reader)
 	if err != nil {
 		return nil, err
 	}
-	header, err := elf.NewFile(reader)
+	header, err := format.NewELFFileBounded(reader)
 	if err != nil {
 		return nil, err
 	}

@@ -190,6 +190,12 @@ struct RuntimeCandidatePlan {
     env_gogc: EnvValueState,
 }
 
+fn lookup_ambient<'a>(ambient: &[&'a [u8]], key: &[u8]) -> Option<&'a [u8]> {
+    ambient
+        .iter()
+        .find_map(|e| e.strip_prefix(key).and_then(|rest| rest.strip_prefix(b"=")))
+}
+
 fn initial_env_state(ambient: &[&[u8]], key: &[u8]) -> (EnvValueState, Option<Vec<u8>>) {
     for &raw in ambient {
         if env_key_of(raw) == key {
@@ -264,11 +270,11 @@ fn build_candidate_plan(
         quota_us: 0,
         period_us: 0,
     });
-    let gc_profile = parse_gc_profile(getenv_bytes(b"MICROFAT_GC_PROFILE\0"));
+    let gc_profile = parse_gc_profile(lookup_ambient(ambient, b"MICROFAT_GC_PROFILE"));
     if gc_profile != GcProfile::Default {
         plan.gc_profile = gc_profile.as_str();
     }
-    let ratio_bps = getenv_bytes(b"MICROFAT_MEM_RATIO\0")
+    let ratio_bps = lookup_ambient(ambient, b"MICROFAT_MEM_RATIO")
         .and_then(parse_ratio_bps)
         .unwrap_or_else(|| profile_default_ratio_bps(gc_profile));
     plan.applied_ratio_bps = ratio_bps;
@@ -305,12 +311,13 @@ fn build_candidate_plan(
         }
     }
 
-    let eff_batch_limit = inherited_mem
-        .as_deref()
-        .and_then(parse_runtime_memory_limit)
-        .or(computed_gomemlimit);
-    let live_heap = getenv_bytes(b"MICROFAT_LIVE_HEAP_ESTIMATE\0").and_then(parse_byte_size_i64);
-    match resolve_profile_gogc(gc_profile, computed_gomemlimit, eff_batch_limit, live_heap) {
+    let effective_runtime_mem_limit = match inherited_mem.as_deref() {
+        Some(raw) => parse_runtime_memory_limit(raw),
+        None => computed_gomemlimit,
+    };
+    let live_heap =
+        lookup_ambient(ambient, b"MICROFAT_LIVE_HEAP_ESTIMATE").and_then(parse_byte_size_i64);
+    match resolve_profile_gogc(gc_profile, effective_runtime_mem_limit, live_heap) {
         GogcOutcome::Value(g) => {
             let mut tmp = Vec::with_capacity(12);
             push_u64(&mut tmp, g as u64);
@@ -991,5 +998,46 @@ mod tests {
         let empty_err =
             parse_info_json(b"--microfat:info=", &[]).expect_err("empty info format must fail");
         assert!(empty_err.contains("invalid --microfat:info format"));
+    }
+
+    #[test]
+    fn build_candidate_plan_honors_explicit_gomemlimit_off_under_batch_etl() {
+        let lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(1024 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(1024 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let plan_off = build_candidate_plan(
+            &[b"GOMEMLIMIT=off", b"MICROFAT_GC_PROFILE=batch_etl"],
+            0,
+            Some(lim),
+            true,
+            "cache",
+            "enabled",
+            CpuPolicy::Native,
+        );
+        assert!(plan_off.gogc.is_empty());
+        assert!(!plan_off.gogc_skipped_reason.is_empty());
+        assert!(!plan_off.env_gogc.present);
+
+        let plan_adaptive = build_candidate_plan(
+            &[
+                b"GOMEMLIMIT=512MiB",
+                b"MICROFAT_GC_PROFILE=adaptive",
+                b"MICROFAT_LIVE_HEAP_ESTIMATE=300MiB",
+            ],
+            0,
+            Some(lim),
+            true,
+            "cache",
+            "enabled",
+            CpuPolicy::Native,
+        );
+        assert_eq!(plan_adaptive.gogc, b"71");
+        assert_eq!(plan_adaptive.env_gogc.value, b"71");
     }
 }

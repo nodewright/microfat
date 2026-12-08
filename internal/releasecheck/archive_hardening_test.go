@@ -171,3 +171,53 @@ func TestValidateHelperRejectsSymlink(t *testing.T) {
 	_, err := ValidateArtifact(link)
 	require.Error(t, err)
 }
+
+func TestExtractFileFromArchiveRejectsTruncatedHugeHeaderWithoutOverAllocation(t *testing.T) {
+	t.Parallel()
+
+	// Construct a tiny raw tar header claiming a 200 MiB file followed immediately by EOF,
+	// wrapped in gzip. Streaming io.ReadAll(io.LimitReader(tr, hdr.Size)) fails cleanly
+	// without pre-allocating 200 MiB.
+	var rawTar bytes.Buffer
+	tw := tar.NewWriter(&rawTar)
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     ReleaseProjectName,
+		Typeflag: tar.TypeReg,
+		Mode:     0o755,
+		Size:     200 * 1024 * 1024,
+	}))
+	// Intentionally omit payload & tar trailer (truncated right after 512-byte header).
+	archivePath := filepath.Join(t.TempDir(), "truncated-huge.tar.gz")
+	f, err := os.Create(archivePath)
+	require.NoError(t, err)
+	gz := gzip.NewWriter(f)
+	_, err = gz.Write(rawTar.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	require.NoError(t, f.Close())
+
+	dest := filepath.Join(t.TempDir(), "out")
+	err = ExtractFileFromArchive(archivePath, ReleaseProjectName, dest)
+	require.Error(t, err)
+	require.NoFileExists(t, dest)
+}
+
+func TestReadBoundedTarEntryValidation(t *testing.T) {
+	t.Parallel()
+
+	_, err := readBoundedTarEntry(bytes.NewReader(nil), &tar.Header{Typeflag: tar.TypeSymlink, Size: 0}, "microfat")
+	require.ErrorContains(t, err, "not a regular file")
+
+	_, err = readBoundedTarEntry(bytes.NewReader(nil), &tar.Header{Typeflag: tar.TypeReg, Size: -5}, "microfat")
+	require.ErrorContains(t, err, "negative size")
+
+	_, err = readBoundedTarEntry(bytes.NewReader(nil), &tar.Header{Typeflag: tar.TypeReg, Size: maxSingleFileBytes + 1}, "microfat")
+	require.ErrorContains(t, err, "exceeds size limit")
+
+	_, err = readBoundedTarEntry(bytes.NewReader([]byte("short")), &tar.Header{Typeflag: tar.TypeReg, Size: 16}, "microfat")
+	require.ErrorContains(t, err, "unexpected EOF")
+
+	got, err := readBoundedTarEntry(bytes.NewReader([]byte("exact")), &tar.Header{Typeflag: tar.TypeReg, Size: 5}, "microfat")
+	require.NoError(t, err)
+	assert.Equal(t, []byte("exact"), got)
+}

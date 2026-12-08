@@ -718,3 +718,42 @@ func TestValidateCompressionAndValidateLevel(t *testing.T) {
 	require.ErrorIs(t, codec.ValidateLevel(nil, ""), codec.ErrUnsupportedCodec)
 	require.NoError(t, codec.ValidateLevel(dummyValidationCodec{}, "anything"))
 }
+
+func TestMergeCompressionOverrides(t *testing.T) {
+	t.Parallel()
+
+	// Cross-codec portable level ("best") survives zstd -> lz4.
+	p, a, l := codec.MergeCompressionOverrides("size", "zstd", "best", "", "lz4", "")
+	require.Equal(t, "size", p)
+	require.Equal(t, "lz4", a)
+	require.Equal(t, "best", l)
+
+	// Zstd-only level ("standard") cleared on zstd -> lz4 (including via --profile latency or inline base).
+	p, a, l = codec.MergeCompressionOverrides("size", "", "standard", "latency", "", "")
+	require.Equal(t, "latency", p)
+	require.Empty(t, a)
+	require.Empty(t, l)
+
+	p, a, l = codec.MergeCompressionOverrides("", "zstd:standard", "", "", "lz4", "")
+	require.Empty(t, p)
+	require.Equal(t, "lz4", a)
+	require.Empty(t, l)
+
+	// Any inherited level cleared when switching to none.
+	p, a, l = codec.MergeCompressionOverrides("size", "zstd", "best", "", "none", "")
+	require.Equal(t, "size", p)
+	require.Equal(t, "none", a)
+	require.Empty(t, l)
+
+	// Same resolved codec preserves inherited level.
+	p, a, l = codec.MergeCompressionOverrides("balanced", "", "best", "", "zstd", "")
+	require.Equal(t, "balanced", p)
+	require.Equal(t, "zstd", a)
+	require.Equal(t, "best", l)
+
+	// Explicit invalid override level is preserved for ValidateCompression to reject.
+	p, a, l = codec.MergeCompressionOverrides("size", "zstd", "standard", "", "lz4:standard", "")
+	require.Equal(t, "size", p)
+	require.Equal(t, "lz4:standard", a)
+	require.Equal(t, "standard", l)
+}

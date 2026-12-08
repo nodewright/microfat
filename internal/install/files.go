@@ -51,6 +51,116 @@ func ValidateStagingParent(name string) error {
 	return validateAncestors(name, false)
 }
 
+const maxLookupSymlinkHops = 40
+
+// ResolveTrustedExecutablePath walks an absolute executable path from "/" component by
+// component, validating every traversed directory with the same ownership/permission policy
+// as ValidateStagingParent and every symlink hop (including usrmerge directory symlinks such
+// as /bin -> usr/bin and leaf executable symlinks) with trusted-owner verification. It returns
+// the canonical symlink-free path to the executable.
+func ResolveTrustedExecutablePath(name string) (string, error) {
+	return resolveTrustedLookupPath(name, false)
+}
+
+// ValidateExecutableLookupDir walks an absolute directory path from "/" component by component,
+// permitting trusted-owner directory symlinks (such as usrmerge /bin -> usr/bin) while
+// validating every intermediate directory, symlink hop, and the final resolved directory.
+func ValidateExecutableLookupDir(name string) error {
+	_, err := resolveTrustedLookupPath(name, true)
+	return err
+}
+
+func resolveTrustedLookupPath(name string, expectDir bool) (string, error) {
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name {
+		return "", errors.New("lookup path must be a clean absolute path")
+	}
+	sep := string(filepath.Separator)
+	rootStat, err := os.Lstat(sep)
+	if err != nil {
+		return "", err
+	}
+	if err := validateInfo(rootStat, true, false); err != nil {
+		return "", fmt.Errorf("unsafe directory %q: %w", sep, err)
+	}
+
+	parts := splitLookupComponents(name)
+	cur := sep
+	hops := 0
+	var leafInfo os.FileInfo
+
+	for len(parts) > 0 {
+		comp := parts[0]
+		parts = parts[1:]
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			cur = filepath.Dir(cur)
+			leafInfo = nil
+			continue
+		}
+
+		next := filepath.Join(cur, comp)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err := validateLookupSymlink(info); err != nil {
+				return "", fmt.Errorf("unsafe symlink %q: %w", next, err)
+			}
+			hops++
+			if hops > maxLookupSymlinkHops {
+				return "", fmt.Errorf("too many symlink hops resolving %q", name)
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			targetParts := splitLookupComponents(target)
+			if strings.HasSuffix(target, sep) && target != sep {
+				targetParts = append(targetParts, ".")
+			}
+			if filepath.IsAbs(target) {
+				cur = sep
+			}
+			leafInfo = nil
+			parts = append(targetParts, parts...)
+			continue
+		}
+		if len(parts) > 0 || expectDir {
+			if err := validateInfo(info, true, false); err != nil {
+				return "", fmt.Errorf("unsafe directory %q: %w", next, err)
+			}
+			leafInfo = nil
+		} else {
+			if err := validateInfo(info, false, false); err != nil {
+				return "", fmt.Errorf("unsafe executable %q: %w", next, err)
+			}
+			if info.Mode().Perm()&0o111 == 0 {
+				return "", fmt.Errorf("unsafe executable %q: not executable", next)
+			}
+			leafInfo = info
+		}
+		cur = next
+	}
+	if !expectDir && leafInfo == nil {
+		return "", fmt.Errorf("unsafe executable %q: path resolves to directory", name)
+	}
+	return filepath.Clean(cur), nil
+}
+
+func splitLookupComponents(p string) []string {
+	raw := strings.Split(p, string(filepath.Separator))
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
 // ValidateVerifierExecutable prevents a different UID from replacing a pinned
 // executable between its digest check and execution. It does not authenticate bytes.
 func ValidateVerifierExecutable(name string) error {

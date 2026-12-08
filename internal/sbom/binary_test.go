@@ -267,19 +267,39 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 	assert.Equal(t, "microfat-binary", anonCat.Components[anonCat.Root].Name)
 	assert.Equal(t, "variant-v8.0", anonCat.Components["variant-v8.0"].Name)
 
-	// Self-validation error path in generateBinaryCycloneDXCatalog
-	origValidate := readGeneratedCycloneDX
-	readGeneratedCycloneDX = func([]byte) (*Catalog, error) {
-		return nil, errors.New("injected cdx validation error")
-	}
-	_, err = GenerateBinaryCycloneDX(anonArtifact, meta)
-	readGeneratedCycloneDX = origValidate
-	require.ErrorContains(t, err, "self-validating generated CycloneDX 1.7 SBOM")
-
-	// assignSPDXIDs duplicate sanitized fragments + empty fragment
-	mapped := assignSPDXIDs("urn:microfat:spdx:test", []string{"", "v8.0", "v8+0", "v8/0"})
+	// assignSPDXIDs duplicate sanitized fragments, empty fragment, reserved DOCUMENT/Creator IDs,
+	// and pre-suffixed collision pairs must emit globally unique SPDX IDs.
+	refs := []string{"", "v8.0", "v8+0", "v8/0", "v8-0-1", "DOCUMENT", "DOCUMENT-1", "Creator", "Creator-1"}
+	mapped := assignSPDXIDs("urn:microfat:spdx:test", refs)
 	assert.Equal(t, "urn:microfat:spdx:test#SPDXRef-component", mapped[""])
-	assert.Len(t, mapped, 4)
+	assert.NotEqual(t, "urn:microfat:spdx:test#SPDXRef-DOCUMENT", mapped["DOCUMENT"])
+	assert.NotEqual(t, "urn:microfat:spdx:test#SPDXRef-Creator", mapped["Creator"])
+	uniqueVals := map[string]struct{}{}
+	for _, id := range mapped {
+		assert.NotContains(t, uniqueVals, id, "assignSPDXIDs must never emit duplicate SPDX IDs")
+		uniqueVals[id] = struct{}{}
+	}
+	assert.Len(t, uniqueVals, len(refs))
+
+	// EmitSPDX avoids collisions when component bom-refs match reserved/emitted internal ID patterns.
+	collisionCat, err := ReadCycloneDX(fixture(t, "archive.cdx.json"))
+	require.NoError(t, err)
+	for _, ref := range []string{"DOCUMENT", "DOCUMENT-1", "Creator", "Creator-1", "DOCUMENT-microfat-tool-1"} {
+		collisionCat.Components[ref] = cdx.Component{BOMRef: ref, Type: cdx.ComponentTypeLibrary, Name: ref, Version: "1.0.0"}
+	}
+	collisionSPDX, err := EmitSPDX(collisionCat)
+	require.NoError(t, err)
+	_, err = ReadSPDX(collisionSPDX)
+	require.NoError(t, err)
+
+	// binarySerialUUID length-prefixes supplier fields to avoid delimiter collision.
+	uuidA := binarySerialUUID(digestFor("s"), GeneratorMetadata{
+		SupplierName: "a\nb", SupplierURL: "c",
+	})
+	uuidB := binarySerialUUID(digestFor("s"), GeneratorMetadata{
+		SupplierName: "a", SupplierURL: "b\nc",
+	})
+	assert.NotEqual(t, uuidA, uuidB)
 }
 
 func TestBinarySBOMAndEmitSPDXErrorPaths(t *testing.T) {
@@ -396,6 +416,18 @@ func TestBinarySBOMMarshalErrors(t *testing.T) {
 		require.ErrorContains(t, err, "marshaling SPDX 3.0.1 document")
 		require.ErrorContains(t, err, "injected spdx marshal error")
 	})
+
+	t.Run("cyclonedx_self_validation_error", func(t *testing.T) {
+		orig := readGeneratedCycloneDX
+		t.Cleanup(func() { readGeneratedCycloneDX = orig })
+		readGeneratedCycloneDX = func([]byte) (*Catalog, error) {
+			return nil, errors.New("injected cdx validation error")
+		}
+
+		_, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.ErrorContains(t, err, "self-validating generated CycloneDX 1.7 SBOM")
+		require.ErrorContains(t, err, "injected cdx validation error")
+	})
 }
 
 func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testing.T) {
@@ -461,8 +493,13 @@ func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testi
 		createdBy, ok := graph.Creation["createdBy"].([]any)
 		require.True(t, ok)
 		require.Len(t, createdBy, 1)
-		assert.Contains(t, createdBy[0], "#SPDXRef-Creator")
-		assert.NotContains(t, createdBy[0], DefaultSupplierURL)
+		creatorID, ok := createdBy[0].(string)
+		require.True(t, ok)
+		assert.Contains(t, creatorID, "#SPDXRef-Creator")
+		assert.NotContains(t, creatorID, DefaultSupplierURL)
+		creatorNode := graph.Nodes[creatorID]
+		require.NotNil(t, creatorNode, "local #SPDXRef-Creator fragment must resolve to an Agent node in @graph")
+		assert.Equal(t, "Agent", creatorNode["type"])
 		recovered, err := graph.Catalog()
 		require.NoError(t, err)
 		assert.Nil(t, recovered.Components[recovered.Root].Supplier)
@@ -583,8 +620,25 @@ func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testi
 		createdBy, ok := nameOnlyGraph.Creation["createdBy"].([]any)
 		require.True(t, ok)
 		require.Len(t, createdBy, 1)
-		assert.Contains(t, createdBy[0], "#SPDXRef-Creator")
-		assert.NotContains(t, createdBy[0], DefaultSupplierURL)
+		creatorID, ok := createdBy[0].(string)
+		require.True(t, ok)
+		assert.Contains(t, creatorID, "#SPDXRef-Creator")
+		assert.NotContains(t, creatorID, DefaultSupplierURL)
+		creatorNode := nameOnlyGraph.Nodes[creatorID]
+		require.NotNil(t, creatorNode, "supplier-name-only #SPDXRef-Creator must resolve to an Organization node")
+		assert.Equal(t, "Organization", creatorNode["type"])
+		assert.Equal(t, acmeCorp, creatorNode["name"])
+
+		// Distinct supplier metadata must produce a distinct deterministic serialNumber.
+		noSupCDX, err := GenerateBinaryCycloneDX(artifact, GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime})
+		require.NoError(t, err)
+		noSupCat, err := ReadCycloneDX(noSupCDX)
+		require.NoError(t, err)
+		nameOnlyCDX, err := GenerateBinaryCycloneDX(artifact, nameOnlyMeta)
+		require.NoError(t, err)
+		nameOnlyCat, err := ReadCycloneDX(nameOnlyCDX)
+		require.NoError(t, err)
+		assert.NotEqual(t, noSupCat.BOM.SerialNumber, nameOnlyCat.BOM.SerialNumber)
 
 		// URL only without Name defaults supplier Name to the trimmed URL.
 		urlOnlyMeta := GeneratorMetadata{
@@ -643,5 +697,41 @@ func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testi
 		varComp.Supplier = &cdx.OrganizationalEntity{Name: "   "}
 		catComp.Components["variant-v1"] = varComp
 		require.ErrorContains(t, ValidateTR03183(catComp, false), "non-empty supplier name for component variant-v1")
+	})
+
+	t.Run("mixed_first_party_and_unattributed_variant_not_stamped_first_party", func(t *testing.T) {
+		t.Parallel()
+		artifact := BinaryArtifact{
+			FileName:        "mixed.fat",
+			AppName:         "mixed",
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("mixed-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{
+				{
+					Level:        "v1",
+					SHA256:       digestFor("mixed-v1"),
+					HasBuildInfo: true,
+					MainModule:   "github.com/nodewright/microfat",
+					MainVersion:  "v0.5.1",
+				},
+				{
+					Level:        "v2",
+					SHA256:       digestFor("mixed-v2"),
+					HasBuildInfo: false,
+					MainModule:   "",
+				},
+			},
+		}
+		meta := GeneratorMetadata{ToolName: toolName, Version: toolVersion, Created: fixedTime}
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+		cat, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+		assert.Nil(t, cat.BOM.Metadata.Supplier, "mixed first-party + unattributed binary must not claim first-party root supplier")
+		assert.Nil(t, cat.Components[cat.Root].Supplier)
+		assert.False(t, isFirstPartyMicrofatArtifact(BinaryArtifact{}))
 	})
 }

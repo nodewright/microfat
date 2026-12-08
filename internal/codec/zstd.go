@@ -390,7 +390,8 @@ func (e *ZstdBlockEncoder) Close() error {
 
 // ZstdBlockDecoder reuses one single-threaded low-memory zstd.Decoder with optional pre-parsed dictionary.
 type ZstdBlockDecoder struct {
-	dec *zstd.Decoder
+	dec              *zstd.Decoder
+	currentMaxWindow uint64
 }
 
 // NewZstdBlockDecoder initializes a reusable single-threaded block decoder enforcing maxWindow.
@@ -415,18 +416,42 @@ func NewZstdBlockDecoder(dict []byte, maxWindow uint64) (*ZstdBlockDecoder, erro
 	if err != nil {
 		return nil, fmt.Errorf("%w: initializing zstd block decoder: %w", ErrDecompressionFailed, err)
 	}
-	return &ZstdBlockDecoder{dec: dec}, nil
+	return &ZstdBlockDecoder{dec: dec, currentMaxWindow: effectiveWindow}, nil
 }
 
 // Decode decompresses a bounded zstd block stream from r into w, enforcing exact uncompressedSize.
 func (d *ZstdBlockDecoder) Decode(w io.Writer, r io.Reader, uncompressedSize int64) error {
+	if d == nil || d.dec == nil {
+		return fmt.Errorf("%w: zstd block decoder is nil or closed", ErrDecompressionFailed)
+	}
+	return d.DecodeWithWindow(w, r, uncompressedSize, d.currentMaxWindow)
+}
+
+// DecodeWithWindow decompresses a bounded zstd block stream from r into w while enforcing
+// per-block maxWindow without recreating the decoder or re-parsing its dictionary.
+func (d *ZstdBlockDecoder) DecodeWithWindow(w io.Writer, r io.Reader, uncompressedSize int64, maxWindow uint64) error {
+	if d == nil || d.dec == nil {
+		return fmt.Errorf("%w: zstd block decoder is nil or closed", ErrDecompressionFailed)
+	}
 	if uncompressedSize < 0 {
 		return fmt.Errorf("%w: invalid negative uncompressed size %d", ErrSizeMismatch, uncompressedSize)
 	}
 	if uncompressedSize > DefaultMaxPayloadSize {
 		return fmt.Errorf("%w: uncompressed size %d exceeds safety limit %d", ErrSizeMismatch, uncompressedSize, DefaultMaxPayloadSize)
 	}
-	if err := d.dec.Reset(r); err != nil {
+	if maxWindow == 0 {
+		maxWindow = DefaultDecoderMaxWindow
+	}
+	if maxWindow > DefaultDecoderMaxWindow {
+		return fmt.Errorf("%w: requested window cap %d exceeds limit %d", ErrWindowSizeExceeded, maxWindow, DefaultDecoderMaxWindow)
+	}
+	effectiveWindow := max(maxWindow, zstd.MinWindowSize)
+	if effectiveWindow != d.currentMaxWindow {
+		if err := d.dec.ResetWithOptions(r, zstd.WithDecoderMaxWindow(effectiveWindow)); err != nil {
+			return fmt.Errorf("%w: resetting zstd block decoder window: %w", ErrDecompressionFailed, err)
+		}
+		d.currentMaxWindow = effectiveWindow
+	} else if err := d.dec.Reset(r); err != nil {
 		return fmt.Errorf("%w: resetting zstd block decoder: %w", ErrDecompressionFailed, err)
 	}
 	bw := newBoundedWriter(w, uncompressedSize)

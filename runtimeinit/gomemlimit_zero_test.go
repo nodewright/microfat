@@ -52,10 +52,24 @@ func TestApplyTuningPlan_RetainedExhaustionCallsSetMemoryLimitZero(t *testing.T)
 
 	var logBuf bytes.Buffer
 	stderrWriter = &logBuf
-	logResult(&config{}, res)
+	logResult(&config{}, res, plan.GOMEMLIMITStr)
 	var telem Telemetry
 	jsonLine := strings.TrimPrefix(strings.TrimSpace(logBuf.String()), "[microfat] ")
 	require.NoError(t, json.Unmarshal([]byte(jsonLine), &telem))
 	assert.Equal(t, "0B", telem.GOMEMLIMIT)
 	assert.True(t, telem.MemLimitApplied)
+
+	// Dry-run mode with 0B planned budget must also emit "gomemlimit": "0B" in JSON telemetry.
+	logBuf.Reset()
+	dryRes := Result{DryRun: true}
+	applyTuningPlan(plan, ProfileDefault, 0, true, &dryRes)
+	assert.False(t, dryRes.MemLimitApplied)
+	assert.Equal(t, int64(0), dryRes.GOMEMLIMIT)
+	logResult(&config{dryRun: true}, dryRes, plan.GOMEMLIMITStr)
+	var dryTelem Telemetry
+	dryJSON := strings.TrimPrefix(strings.TrimSpace(logBuf.String()), "[microfat] ")
+	require.NoError(t, json.Unmarshal([]byte(dryJSON), &dryTelem))
+	assert.Equal(t, "0B", dryTelem.GOMEMLIMIT)
+	assert.True(t, dryTelem.DryRun)
+	assert.False(t, dryTelem.MemLimitApplied)
 }

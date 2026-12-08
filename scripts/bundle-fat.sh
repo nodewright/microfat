@@ -17,7 +17,7 @@ resolve_variant() {
 
 COMPLETE_PATH=''
 if [[ "${1:-}" == '--complete' ]]; then
-    if [[ "$#" -lt 2 ]]; then
+    if [[ "$#" -lt 2 || -z "${2}" ]]; then
         echo 'ERROR: --complete requires ARTIFACT_PATH [COMMIT] [EPOCH]' >&2
         exit 2
     fi

@@ -958,9 +958,11 @@ func TestSummarizeADR0014RevisionFilteringAndEnvelopeFailures(t *testing.T) {
 	t.Run("legacy_v041_oom_kills_excluded_from_v2_tally", func(t *testing.T) {
 		t.Parallel()
 		siblingRevF2ID := ArmID(RevisionCurrent+"-rc1", format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+		siblingFixF2ID := ArmID(RevisionCurrent+"-fix1", format.FormatVersion2, ProfileMinimal, CodecZstd, false)
 		envelopes := []EnvelopeObservation{
 			{ArmID: legacyF2ID, OOMKills: 3, ExitCode: 137},
 			{ArmID: siblingRevF2ID, OOMKills: 2, ExitCode: 137},
+			{ArmID: siblingFixF2ID, OOMKills: 4, ExitCode: 137},
 			{ArmID: f2ID, OOMKills: 0, ExitCode: 0},
 			{ArmID: f3ID, OOMKills: 1, ExitCode: 137},
 		}
@@ -970,6 +972,36 @@ func TestSummarizeADR0014RevisionFilteringAndEnvelopeFailures(t *testing.T) {
 		assert.Equal(t, 0, dec.V2EnvelopeFailures)
 		assert.Equal(t, 1, dec.V3EnvelopeFailures)
 		assert.Equal(t, DecisionOptIn, dec.Recommendation)
+	})
+
+	t.Run("revision_name_containing_f3_still_classifies_f2_correctly", func(t *testing.T) {
+		t.Parallel()
+		const rev = "exp-f3-rc1"
+		revF2 := ArmID(rev, format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+		revF3 := ArmID(rev, format.FormatVersion3, ProfileMinimal, CodecZstd, false)
+		siblingV3Prefix := ArmID(RevisionCurrent+"-f3", format.FormatVersion2, ProfileMinimal, CodecZstd, false)
+		envelopes := []EnvelopeObservation{
+			{ArmID: revF2, OOMKills: 2, ExitCode: 137},
+			{ArmID: revF3, OOMKills: 0, ExitCode: 0},
+			{ArmID: siblingV3Prefix, OOMKills: 9, ExitCode: 137},
+		}
+		dec := SummarizeADR0014ForRevision(rev, comps, envelopes)
+		assert.Equal(t, 2, dec.V2OOMKills)
+		assert.Equal(t, 1, dec.V2EnvelopeFailures)
+		assert.Equal(t, 0, dec.V3OOMKills)
+		assert.Equal(t, 0, dec.V3EnvelopeFailures)
+
+		// Unfiltered (revision == "") uses the last format token so "exp-f3-rc1-f2-..." still classifies as V2.
+		unfiltered := SummarizeADR0014ForRevision("", comps, envelopes[:2])
+		assert.Equal(t, 2, unfiltered.V2OOMKills)
+		assert.Equal(t, 0, unfiltered.V3OOMKills)
+
+		// Sibling revision "v0.5.0-f3" must NOT match target revision "v0.5.0".
+		filtered := SummarizeADR0014ForRevision(RevisionCurrent, comps, []EnvelopeObservation{
+			{ArmID: siblingV3Prefix, OOMKills: 9, ExitCode: 137},
+		})
+		assert.Equal(t, 0, filtered.V2OOMKills)
+		assert.Equal(t, 0, filtered.V3OOMKills)
 	})
 
 	t.Run("preemptive_budget_refusal_blocks_default_candidate", func(t *testing.T) {

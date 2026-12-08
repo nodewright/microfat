@@ -598,6 +598,14 @@ pub fn resolve_existing_cache_dir_for_verify(
     euid: libc::uid_t,
 ) -> Result<(OwnedFd, Vec<u8>), CacheError> {
     let (candidates, explicit) = cache_dir_candidates(euid)?;
+    resolve_existing_cache_dir_from_candidates(candidates, explicit, euid)
+}
+
+fn resolve_existing_cache_dir_from_candidates(
+    candidates: Vec<Vec<u8>>,
+    explicit: bool,
+    euid: libc::uid_t,
+) -> Result<(OwnedFd, Vec<u8>), CacheError> {
     if explicit {
         let dir = candidates.into_iter().next().unwrap_or_default();
         return match open_secure_cache_dir(&dir, euid, false)? {
@@ -605,14 +613,15 @@ pub fn resolve_existing_cache_dir_for_verify(
             None => Err(CacheError::Unsafe("cache directory does not exist")),
         };
     }
+    let mut last_err = CacheError::Unsafe("unable to resolve existing cache directory");
     for dir in candidates {
-        if let Some(fd) = open_secure_cache_dir(&dir, euid, false)? {
-            return Ok((fd, dir));
+        match open_secure_cache_dir(&dir, euid, false) {
+            Ok(Some(fd)) => return Ok((fd, dir)),
+            Ok(None) => {}
+            Err(e) => last_err = e,
         }
     }
-    Err(CacheError::Unsafe(
-        "unable to resolve existing cache directory",
-    ))
+    Err(last_err)
 }
 
 pub fn resolve_or_create_cache_dir_with_path(
@@ -1253,5 +1262,39 @@ mod tests {
         .unwrap();
         assert!(explicit_abs);
         assert_eq!(cands_abs, vec![b"/tmp/microfat-abs-cache".to_vec()]);
+    }
+
+    #[test]
+    fn resolve_existing_cache_dir_falls_through_insecure_primary_candidate() {
+        let euid = unsafe { libc::geteuid() };
+        let base = make_temp_dir("verify-fallback");
+        let insecure = base.join("insecure");
+        let secure = base.join("secure");
+        fs::create_dir_all(&insecure).unwrap();
+        fs::set_permissions(&insecure, Permissions::from_mode(0o777)).unwrap();
+        fs::create_dir_all(&secure).unwrap();
+        fs::set_permissions(&secure, Permissions::from_mode(0o700)).unwrap();
+
+        let (fd, chosen) = resolve_existing_cache_dir_from_candidates(
+            vec![
+                insecure.as_os_str().as_bytes().to_vec(),
+                secure.as_os_str().as_bytes().to_vec(),
+            ],
+            false,
+            euid,
+        )
+        .expect("automatic discovery must fall through insecure primary candidate");
+        drop(fd);
+        assert_eq!(chosen, secure.as_os_str().as_bytes());
+
+        // Explicit mode still fails closed on the insecure directory.
+        assert!(resolve_existing_cache_dir_from_candidates(
+            vec![insecure.as_os_str().as_bytes().to_vec()],
+            true,
+            euid,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

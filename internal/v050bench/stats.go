@@ -408,22 +408,27 @@ func SummarizeADR0014(comparisons []PairedComparison, envelopes []EnvelopeObserv
 }
 
 func tallyRevisionEnvelopes(revision string, envelopes []EnvelopeObservation, decision *ADR0014Decision) {
-	revPrefix := ""
-	if revision != "" {
-		revPrefix = revision + "-f"
-	}
 	for _, env := range envelopes {
-		if revPrefix != "" && !strings.HasPrefix(env.ArmID, revPrefix) {
+		idx3 := strings.LastIndex(env.ArmID, "-f3-")
+		idx2 := strings.LastIndex(env.ArmID, "-f2-")
+		if idx3 < 0 && idx2 < 0 {
+			continue
+		}
+		isV3 := idx3 > idx2
+		splitIdx := idx2
+		if isV3 {
+			splitIdx = idx3
+		}
+		if revision != "" && env.ArmID[:splitIdx] != revision {
 			continue
 		}
 		failed := env.ExitCode != 0 || env.Error != ""
-		switch {
-		case strings.Contains(env.ArmID, "-f3-"):
+		if isV3 {
 			decision.V3OOMKills += int(env.OOMKills)
 			if failed {
 				decision.V3EnvelopeFailures++
 			}
-		case strings.Contains(env.ArmID, "-f2-"):
+		} else {
 			decision.V2OOMKills += int(env.OOMKills)
 			if failed {
 				decision.V2EnvelopeFailures++

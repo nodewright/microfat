@@ -69,7 +69,7 @@ go install github.com/nodewright/microfat/cmd/microfat@latest
 microfat detect                      # Detect host microarchitecture level (v1..v4 / v8.0..v9.5)
 microfat doctor --json               # Audit CPU, memfd_create, cache dir, and cgroup v1/v2 limits
 
-# Default universal pack: Format v2 + minimal Rust stub (~215-223 KiB)
+# Default universal pack: Format v2 + minimal Rust stub (~217-225 KiB)
 microfat pack --name myapp -v v1=bin/app_v1 -v v3=bin/app_v3 -v v4=bin/app_v4 -o bin/myapp
 
 # Opt-in full stub (--microfat:info/trim/optimize/prewarm) & Format v3 parallel block deduplication

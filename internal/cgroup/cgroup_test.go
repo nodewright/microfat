@@ -858,6 +858,20 @@ func TestCalculateAdaptiveGOGC(t *testing.T) {
 			expected:    0,
 			expectValid: false,
 		},
+		{
+			name:        "Exact Half Tie Matches Rust Integer Rounding",
+			headroom:    301 << 20,
+			liveHeap:    200 << 20,
+			expected:    51,
+			expectValid: true,
+		},
+		{
+			name:        "Below Min Clamps To AdaptiveMinGOGC",
+			headroom:    201 << 20,
+			liveHeap:    200 << 20,
+			expected:    AdaptiveMinGOGC,
+			expectValid: true,
+		},
 	}
 
 	for _, tt := range tests {

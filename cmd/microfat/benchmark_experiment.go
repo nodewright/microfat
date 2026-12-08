@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/nodewright/microfat"
@@ -112,6 +113,9 @@ func newExperimentGateCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{Use: "gate --input <bundle>", Short: "Evaluate coarse base/head regression policy", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("calibration") && strings.TrimSpace(calibrationPath) == "" {
+				return errors.New("flag --calibration cannot be empty")
+			}
 			if calibrationPath != "" && (cmd.Flags().Changed("startup-calibrated") || cmd.Flags().Changed("startup-floor-ns")) {
 				return errors.New("--calibration cannot be combined with --startup-calibrated or --startup-floor-ns")
 			}

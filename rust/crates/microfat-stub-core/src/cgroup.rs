@@ -482,21 +482,58 @@ mod parsers_and_policy {
 
     pub fn resolve_profile_gogc(
         profile: GcProfile,
-        computed_gomemlimit: Option<i64>,
-        effective_mem_limit_for_batch: Option<i64>,
+        effective_mem_limit: Option<i64>,
         live_heap_bytes: Option<i64>,
     ) -> GogcOutcome {
         match profile {
             GcProfile::LatencyCritical => GogcOutcome::Value(75),
             GcProfile::MemoryConstrained => GogcOutcome::Value(40),
-            GcProfile::BatchEtl => match effective_mem_limit_for_batch {
+            GcProfile::BatchEtl => match effective_mem_limit {
                 Some(lim) if lim > 0 && lim < i64::MAX => GogcOutcome::Off,
                 _ => GogcOutcome::SkippedBatchNoLimit,
             },
-            GcProfile::Adaptive => match (computed_gomemlimit, live_heap_bytes) {
-                (Some(avail), Some(live)) if avail > 0 && live > 0 => {
-                    let gogc = (avail - live).saturating_mul(100) / live;
-                    GogcOutcome::Value(gogc.clamp(10, 100))
+            GcProfile::Adaptive => match (effective_mem_limit, live_heap_bytes) {
+                (Some(avail), Some(live)) if avail > 0 && avail < i64::MAX && live > 0 => {
+                    if avail <= live {
+                        GogcOutcome::Value(10)
+                    } else {
+                        let diff = (avail - live) as u64;
+                        let live_u = live as u64;
+                        if diff >= live_u {
+                            GogcOutcome::Value(100)
+                        } else {
+                            // Exact pure-u64 long multiplication/division of (100 * diff) / live_u
+                            // rounded half away from zero (matches Go math.Round(((avail/live)-1)*100)).
+                            // Avoids u128 division (__udivti3), which drags rust_eh_personality into
+                            // no_std aarch64-unknown-linux-musl stubs.
+                            let mut q = 0u64;
+                            let mut rem = 0u64;
+                            let mut cur_q = 0u64;
+                            let mut cur_r = diff;
+                            let mut mult = 100u64;
+                            while mult > 0 {
+                                if (mult & 1) != 0 {
+                                    q += cur_q;
+                                    rem += cur_r;
+                                    if rem >= live_u {
+                                        rem -= live_u;
+                                        q += 1;
+                                    }
+                                }
+                                cur_q *= 2;
+                                cur_r += cur_r;
+                                if cur_r >= live_u {
+                                    cur_r -= live_u;
+                                    cur_q += 1;
+                                }
+                                mult >>= 1;
+                            }
+                            if rem >= live_u - rem {
+                                q += 1;
+                            }
+                            GogcOutcome::Value((q as i64).clamp(10, 100))
+                        }
+                    }
                 }
                 _ => GogcOutcome::Unset,
             },
@@ -1064,31 +1101,48 @@ mod tests {
             Some(384 * 1024 * 1024)
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::LatencyCritical, None, None, None),
+            resolve_profile_gogc(GcProfile::LatencyCritical, None, None),
             GogcOutcome::Value(75)
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::BatchEtl, None, None, None),
+            resolve_profile_gogc(GcProfile::BatchEtl, None, None),
             GogcOutcome::SkippedBatchNoLimit
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::BatchEtl, None, Some(384 * 1024 * 1024), None),
+            resolve_profile_gogc(GcProfile::BatchEtl, Some(384 * 1024 * 1024), None),
             GogcOutcome::Off
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::Adaptive, Some(300), Some(300), Some(100)),
+            resolve_profile_gogc(GcProfile::Adaptive, Some(300), Some(100)),
             GogcOutcome::Value(100)
         );
+        // Adaptive rounding parity with Go math.Round(((512 / 300) - 1) * 100) == 71 and half-up tie 50.5 -> 51.
         assert_eq!(
-            resolve_profile_gogc(GcProfile::Adaptive, None, None, Some(100)),
+            resolve_profile_gogc(GcProfile::Adaptive, Some(512), Some(300)),
+            GogcOutcome::Value(71)
+        );
+        assert_eq!(
+            resolve_profile_gogc(GcProfile::Adaptive, Some(301), Some(200)),
+            GogcOutcome::Value(51)
+        );
+        assert_eq!(
+            resolve_profile_gogc(GcProfile::Adaptive, Some(100), Some(200)),
+            GogcOutcome::Value(10)
+        );
+        assert_eq!(
+            resolve_profile_gogc(GcProfile::Adaptive, Some(i64::MAX), Some(100)),
             GogcOutcome::Unset
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::Default, None, None, None),
+            resolve_profile_gogc(GcProfile::Adaptive, None, Some(100)),
             GogcOutcome::Unset
         );
         assert_eq!(
-            resolve_profile_gogc(GcProfile::MemoryConstrained, None, None, None),
+            resolve_profile_gogc(GcProfile::Default, None, None),
+            GogcOutcome::Unset
+        );
+        assert_eq!(
+            resolve_profile_gogc(GcProfile::MemoryConstrained, None, None),
             GogcOutcome::Value(40)
         );
     }

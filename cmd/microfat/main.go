@@ -245,7 +245,7 @@ func newInspectCmd() *cobra.Command {
 			}
 
 			diag := idx.Diagnostics()
-			stubEngine := format.DetectStubEngineFromReader(f)
+			stubEngine := detectBoundedStubEngine(f, idx, stat.Size())
 			if jsonOutput {
 				out := struct {
 					*format.Index
@@ -352,7 +352,7 @@ func newVerifyCmd() *cobra.Command {
 					AppName:                idx.AppName,
 					Valid:                  true,
 					ContainerFormat:        diag.ContainerFormat,
-					StubEngine:             format.DetectStubEngineFromReader(f),
+					StubEngine:             detectBoundedStubEngine(f, idx, stat.Size()),
 					TotalBlockCount:        diag.TotalBlockCount,
 					UniqueBlockCount:       diag.UniqueBlockCount,
 					DeduplicatedBlockCount: diag.DeduplicatedBlockCount,
@@ -462,7 +462,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 			if err != nil {
 				return err
 			}
-			targetLevel = policyRes.SelectedVariant
+			selectedLevel := policyRes.SelectedVariant
 
 			intent := lifecycle.IntentReplaceSource
 			destPath := srcPath
@@ -492,7 +492,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 				Transform: func(staged *os.File) error {
 					var trimErr error
 					newIdx, trimErr = pack.TrimBinaryWithOptions(
-						f, stat.Size(), targetLevel, staged, pack.TrimOptions{CreatedUnix: epoch},
+						f, stat.Size(), selectedLevel, staged, pack.TrimOptions{CreatedUnix: epoch},
 					)
 					return trimErr
 				},
@@ -507,9 +507,9 @@ when unset, trim preserves the source binary's creation timestamp.`,
 				newSize = newStat.Size()
 			}
 
-			fmt.Printf("Successfully trimmed '%s' to variant '%s':\n", destPath, targetLevel)
+			fmt.Printf("Successfully trimmed '%s' to variant '%s':\n", destPath, selectedLevel)
 			fmt.Printf("  • Size: %d bytes -> %d bytes\n", stat.Size(), newSize)
-			fmt.Printf("  • Variants: %d embedded (%s)\n", len(newIdx.Variants), targetLevel)
+			fmt.Printf("  • Variants: %d embedded (%s)\n", len(newIdx.Variants), selectedLevel)
 			if policyRes.PolicyApplied != "" {
 				fmt.Printf("  • Policy: %s (%s)\n", policyRes.PolicyApplied, policyRes.OverrideReason)
 			}
@@ -709,18 +709,10 @@ func resolveTrimTargetLevel(
 }
 
 func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
-	if flags.Profile != "" {
-		opts.Profile = flags.Profile
-	}
-	if flags.Compression != "" {
-		opts.Compression = flags.Compression
-		if _, inlineLevel := codec.ParseCompressionSpec(flags.Compression); inlineLevel != "" {
-			opts.CompressionLevel = inlineLevel
-		}
-	}
-	if flags.CompressionLevel != "" {
-		opts.CompressionLevel = flags.CompressionLevel
-	}
+	opts.Profile, opts.Compression, opts.CompressionLevel = codec.MergeCompressionOverrides(
+		opts.Profile, opts.Compression, opts.CompressionLevel,
+		flags.Profile, flags.Compression, flags.CompressionLevel,
+	)
 	if flags.EnableDict {
 		opts.EnableDict = flags.EnableDict
 	}
@@ -736,6 +728,9 @@ func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
 }
 
 func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) error {
+	if cmd.Flags().Changed("output") && strings.TrimSpace(flags.OutputPath) == "" {
+		return errors.New("flag --output cannot be empty")
+	}
 	if err := validateEmptyStubFlags(cmd, flags); err != nil {
 		return err
 	}
@@ -967,14 +962,18 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 				_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
 					"[microfat] Warning: ELF platform, architecture and declared ABI validation explicitly skipped via --skip-elf-validation")
 			}
-			if flags.ManifestPath == "" && len(args) > 0 {
-				flags.ManifestPath = args[0]
+			if cmd.Flags().Changed("manifest") && strings.TrimSpace(flags.ManifestPath) == "" {
+				return errors.New("flag --manifest cannot be empty")
 			}
-			if flags.ManifestPath == "" {
+			manifestPath := flags.ManifestPath
+			if manifestPath == "" && len(args) > 0 {
+				manifestPath = args[0]
+			}
+			if strings.TrimSpace(manifestPath) == "" {
 				return errors.New("manifest file path is required (use --manifest <file> or specify as first argument)")
 			}
 
-			m, err := builder.LoadManifest(flags.ManifestPath)
+			m, err := builder.LoadManifest(manifestPath)
 			if err != nil {
 				return err
 			}
@@ -1027,4 +1026,15 @@ func formatVersionName(version int) string {
 	default:
 		return "unknown"
 	}
+}
+
+func detectBoundedStubEngine(r io.ReaderAt, idx *format.Index, totalSize int64) string {
+	if r == nil {
+		return format.StubEngineUnknown
+	}
+	stubEnd, err := idx.StubEndOffset(totalSize)
+	if err != nil {
+		return format.StubEngineUnknown
+	}
+	return format.DetectStubEngineFromReader(io.NewSectionReader(r, 0, stubEnd))
 }

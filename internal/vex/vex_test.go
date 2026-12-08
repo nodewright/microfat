@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testFooPURL = "pkg:golang/foo@v1.0.0"
+
 func validSampleDoc() *Document {
 	return &Document{
 		Context:   ContextV020,
@@ -450,7 +452,7 @@ func TestMultiSubcomponentDeduplicationAndGovulncheckFixedInNA(t *testing.T) {
 		Products: []Component{{
 			Identifiers: &Identifiers{PURL: "pkg:generic/microfat@0.5.1"},
 			Subcomponents: []Subcomponent{{
-				Identifiers: &Identifiers{PURL: "pkg:golang/foo@v1.0.0"},
+				Identifiers: &Identifiers{PURL: testFooPURL},
 			}},
 		}},
 		Status:          StatusNotAffected,
@@ -470,7 +472,7 @@ func TestMultiSubcomponentDeduplicationAndGovulncheckFixedInNA(t *testing.T) {
 				ScanTarget:  "microfat-stub",
 				Package:     "foo",
 				Version:     "v1.0.0",
-				PackageURL:  "pkg:golang/foo@v1.0.0",
+				PackageURL:  testFooPURL,
 				Description: "shared advisory",
 				Solution:    "Fixed in v1.0.1",
 			},
@@ -580,4 +582,188 @@ Vulnerability #2: GO-2026-7778
 	assert.Equal(t, "example.com/lib", merged[0].Package)
 	assert.Equal(t, "v1.2.3", merged[0].Version)
 	assert.Equal(t, "microfat, microfat-stub", merged[0].ScanTarget)
+}
+
+func TestPostMergeOpenVEXHardening(t *testing.T) {
+	t.Parallel()
+
+	const (
+		docID       = "https://github.com/nodewright/microfat/vex/v0.5.1"
+		advID       = "GO-2026-0101"
+		productPURL = "pkg:generic/microfat@v0.5.1"
+	)
+	marshalBaseline := func(t *testing.T, stmts []Statement) []byte {
+		t.Helper()
+		base := validSampleDoc()
+		base.ID = docID
+		base.Statements = stmts
+		raw, err := MarshalDocument(base)
+		require.NoError(t, err)
+		return raw
+	}
+
+	// 1. Subcomponent-scoped baseline must NOT suppress an untyped finding even when a covered
+	// concrete PURL finding for the same advisory ID is also present in opts.Findings.
+	t.Run("untyped_finding_survives_when_concrete_purl_is_baseline_covered", func(t *testing.T) {
+		t.Parallel()
+		baseData := marshalBaseline(t, []Statement{{
+			ID:            docID + "#" + advID,
+			Vulnerability: Vulnerability{Name: advID},
+			Status:        StatusNotAffected,
+			Justification: JustificationVulnerableCodeNotPresent,
+			Products: []Component{{
+				ID: productPURL,
+				Subcomponents: []Subcomponent{{
+					Identifiers: &Identifiers{PURL: testFooPURL},
+				}},
+			}},
+		}})
+		doc, err := Generate(GenerateOptions{
+			ID:           docID,
+			BaselineData: baseData,
+			Findings: []Finding{
+				{ID: advID, Source: SourceGovulncheck, ScanTarget: "bin-a", PackageURL: testFooPURL},
+				{ID: advID, Source: SourceGovulncheck, ScanTarget: "bin-b", PackageURL: "", Solution: "Upgrade to v2.0.0"},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, doc.Statements, 2, "untyped bin-b finding must survive and receive a distinct statement @id")
+		seenIDs := map[string]struct{}{}
+		var untypedStmt *Statement
+		for i := range doc.Statements {
+			s := &doc.Statements[i]
+			assert.NotContains(t, seenIDs, s.ID, "statement @id must be unique across baseline and generated statements")
+			seenIDs[s.ID] = struct{}{}
+			if s.Status == StatusAffected {
+				untypedStmt = s
+			}
+		}
+		require.NotNil(t, untypedStmt)
+		assert.Contains(t, untypedStmt.StatusNotes, "bin-b")
+		assert.NotContains(t, untypedStmt.StatusNotes, "bin-a")
+	})
+
+	// 2. CPE-only baseline subcomponent (Identifiers.PURL == "") must never suppress an untyped finding.
+	t.Run("cpe_only_baseline_subcomponent_does_not_suppress_untyped_finding", func(t *testing.T) {
+		t.Parallel()
+		baseData := marshalBaseline(t, []Statement{{
+			ID:            docID + "#CVE-2026-1234",
+			Vulnerability: Vulnerability{Name: "CVE-2026-1234"},
+			Status:        StatusNotAffected,
+			Justification: JustificationVulnerableCodeNotPresent,
+			Products: []Component{{
+				ID: productPURL,
+				Subcomponents: []Subcomponent{{
+					Identifiers: &Identifiers{CPE23: "cpe:2.3:a:vendor:lib:1.0:*:*:*:*:*:*:*"},
+				}},
+			}},
+		}})
+		doc, err := Generate(GenerateOptions{
+			ID:           docID,
+			BaselineData: baseData,
+			Findings: []Finding{
+				{ID: "CVE-2026-1234", Source: SourceCargoAudit, ScanTarget: "stub", PackageURL: ""},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, doc.Statements, 2)
+		assert.NotEqual(t, doc.Statements[0].ID, doc.Statements[1].ID)
+	})
+
+	// 3. Single uncovered finding sharing docID#ID with baseline still disambiguates @id,
+	// and mergeFindingFields backfills Source and preserves ScanTarget input order.
+	t.Run("baseline_id_collision_disambiguates_and_backfills_source", func(t *testing.T) {
+		t.Parallel()
+		baseData := marshalBaseline(t, []Statement{
+			{
+				ID:            docID + "#" + advID,
+				Vulnerability: Vulnerability{Name: advID},
+				Status:        StatusNotAffected,
+				Justification: JustificationVulnerableCodeNotPresent,
+				Products: []Component{{
+					ID: productPURL,
+					Subcomponents: []Subcomponent{{
+						Identifiers: &Identifiers{PURL: testFooPURL},
+					}},
+				}},
+			},
+			{
+				ID:            docID + "#" + advID + "-untyped",
+				Vulnerability: Vulnerability{Name: advID},
+				Status:        StatusUnderInvestigation,
+				Products: []Component{{
+					ID: productPURL,
+					Subcomponents: []Subcomponent{{
+						Identifiers: &Identifiers{PURL: "pkg:golang/other@v1.0.0"},
+					}},
+				}},
+			},
+		})
+		doc, err := Generate(GenerateOptions{
+			ID:           docID,
+			BaselineData: baseData,
+			Findings: []Finding{
+				{ID: advID, Source: "", ScanTarget: "first-target", PackageURL: "pkg:golang/bar@v2.0.0"},
+				{ID: advID, Source: SourceGovulncheck, ScanTarget: "second-target", PackageURL: ""},
+			},
+		})
+		require.NoError(t, err)
+		seenIDs := map[string]struct{}{}
+		var barStmt *Statement
+		for i := range doc.Statements {
+			s := &doc.Statements[i]
+			assert.NotContains(t, seenIDs, s.ID)
+			seenIDs[s.ID] = struct{}{}
+			if s.Status == StatusUnderInvestigation && strings.Contains(s.StatusNotes, "first-target") {
+				barStmt = s
+			}
+		}
+		require.NotNil(t, barStmt)
+		assert.Contains(t, barStmt.StatusNotes, "Detected by govulncheck during scan of first-target, second-target")
+
+		// Verify numeric collision fallback when both baseID and baseID-untyped are already occupied.
+		used := map[string]struct{}{
+			docID + "#" + advID:              {},
+			docID + "#" + advID + "-untyped": {},
+		}
+		assert.Equal(t, docID+"#"+advID+"-untyped-2", uniqueStatementID(docID+"#"+advID, "", false, used))
+	})
+
+	// 4. Merging an untyped finding's alias onto an uncovered concrete finding must not allow a
+	// subcomponent-scoped baseline matching that alias to suppress the untyped finding.
+	t.Run("untyped_finding_alias_does_not_trigger_post_merge_baseline_suppression", func(t *testing.T) {
+		t.Parallel()
+		baseData := marshalBaseline(t, []Statement{{
+			ID:            docID + "#CVE-2026-9999",
+			Vulnerability: Vulnerability{Name: "CVE-2026-9999"},
+			Status:        StatusNotAffected,
+			Justification: JustificationVulnerableCodeNotPresent,
+			Products: []Component{{
+				ID: productPURL,
+				Subcomponents: []Subcomponent{{
+					Identifiers: &Identifiers{PURL: testFooPURL},
+				}},
+			}},
+		}})
+		doc, err := Generate(GenerateOptions{
+			ID:           docID,
+			BaselineData: baseData,
+			Findings: []Finding{
+				{ID: advID, Source: SourceGovulncheck, ScanTarget: "bin-a", PackageURL: testFooPURL},
+				{
+					ID: advID, Source: SourceGovulncheck, ScanTarget: "bin-b",
+					PackageURL: "", Aliases: []string{"CVE-2026-9999"}, Solution: "Upgrade to v2.0.0",
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, doc.Statements, 3, "baseline + concrete bin-a + untyped bin-b must all remain distinct")
+		var sawBinB bool
+		for _, s := range doc.Statements {
+			if s.Status == StatusAffected && strings.Contains(s.StatusNotes, "bin-b") {
+				sawBinB = true
+			}
+		}
+		assert.True(t, sawBinB, "untyped bin-b finding must survive without being suppressed via merged alias")
+	})
 }

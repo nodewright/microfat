@@ -63,28 +63,16 @@ type BuildResult struct {
 }
 
 func resolveEffectiveCompression(m *Manifest, opts BuildOptions) (profile, compression, level string) {
+	var baseProfile, baseAlgo, baseLevel string
 	if m != nil && m.Compression != nil {
-		profile = m.Compression.Profile
-		compression = m.Compression.Algorithm
-		level = m.Compression.Level
+		baseProfile = m.Compression.Profile
+		baseAlgo = m.Compression.Algorithm
+		baseLevel = m.Compression.Level
 	}
-	if opts.Profile != "" {
-		profile = opts.Profile
-	}
-	if opts.Compression != "" {
-		overrideAlgo, inlineLevel := codec.ParseCompressionSpec(opts.Compression)
-		prevAlgo, _ := codec.ParseCompressionSpec(compression)
-		compression = opts.Compression
-		if inlineLevel != "" {
-			level = inlineLevel
-		} else if overrideAlgo != prevAlgo {
-			level = ""
-		}
-	}
-	if opts.CompressionLevel != "" {
-		level = opts.CompressionLevel
-	}
-	return profile, compression, level
+	return codec.MergeCompressionOverrides(
+		baseProfile, baseAlgo, baseLevel,
+		opts.Profile, opts.Compression, opts.CompressionLevel,
+	)
 }
 
 func validateBuildOptions(m *Manifest, opts BuildOptions) error {
@@ -108,6 +96,25 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 	if effProfile != "" || effAlgo != "" || effLevel != "" {
 		if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
 			return fmt.Errorf("invalid compression options: %w", err)
+		}
+	}
+	manifestProfile, manifestAlgo := manifestRootCompression(m)
+	for levelKey, vc := range assembleVariantCompression(
+		manifestProfile, manifestAlgo, effProfile, effAlgo, m.Variants, opts.VariantCompression,
+	) {
+		baseAlgo, baseLevel := effAlgo, effLevel
+		if vc.ClearInheritedLevel {
+			baseLevel = ""
+			if algo, inline := codec.ParseCompressionSpec(baseAlgo); inline != "" {
+				baseAlgo = algo
+			}
+		}
+		vp, va, vl := codec.MergeCompressionOverrides(
+			effProfile, baseAlgo, baseLevel,
+			vc.Profile, vc.Compression, vc.Level,
+		)
+		if err := codec.ValidateCompression(vp, va, vl); err != nil {
+			return fmt.Errorf("invalid compression options for variant %s: %w", levelKey, err)
 		}
 	}
 	return nil
@@ -553,7 +560,10 @@ func assemblePackOptions(
 		packOpts.DictSize = opts.DictSize
 	}
 
-	packOpts.VariantCompression = assembleVariantCompression(m.Variants, opts.VariantCompression)
+	manifestProfile, manifestAlgo := manifestRootCompression(m)
+	packOpts.VariantCompression = assembleVariantCompression(
+		manifestProfile, manifestAlgo, effProfile, effCompression, m.Variants, opts.VariantCompression,
+	)
 
 	if opts.WarnFunc != nil {
 		packOpts.WarnFunc = opts.WarnFunc
@@ -584,7 +594,16 @@ func assemblePackOptions(
 	return packOpts
 }
 
+func manifestRootCompression(m *Manifest) (profile, algo string) {
+	if m == nil || m.Compression == nil {
+		return "", ""
+	}
+	return m.Compression.Profile, m.Compression.Algorithm
+}
+
 func assembleVariantCompression(
+	manifestRootProfile, manifestRootAlgo string,
+	effRootProfile, effRootAlgo string,
 	variants []VariantConfig,
 	overrides map[string]pack.VariantCompressionOptions,
 ) map[string]pack.VariantCompressionOptions {
@@ -600,23 +619,60 @@ func assembleVariantCompression(
 	}
 	for level, override := range overrides {
 		level = format.NormalizeVariant(level)
-		compression := merged[level]
-		if override.Profile != "" {
-			compression.Profile = override.Profile
-		}
-		if override.Compression != "" {
-			compression.Compression = override.Compression
-			if _, inlineLevel := codec.ParseCompressionSpec(override.Compression); inlineLevel != "" {
-				compression.Level = inlineLevel
+		base := merged[level]
+		p := firstNonEmpty(override.Profile, base.Profile)
+		a := firstNonEmpty(override.Compression, base.Compression)
+		_, baseInline := codec.ParseCompressionSpec(base.Compression)
+		_, overrideInline := codec.ParseCompressionSpec(override.Compression)
+
+		l := override.Level
+		clearInherited := override.ClearInheritedLevel
+		switch {
+		case l != "":
+			clearInherited = false
+		case overrideInline != "":
+			l = overrideInline
+			clearInherited = false
+		default:
+			l = base.Level
+			if override.Compression != "" && baseInline != "" {
+				// Variant previously overrode root level inline; replacing its algorithm must
+				// not resurrect the root's separate level onto the new codec.
+				clearInherited = true
+			}
+			if l != "" && (override.Profile != "" || override.Compression != "") {
+				prevEff := codec.EffectiveAlgorithm(
+					firstNonEmpty(base.Profile, manifestRootProfile),
+					firstNonEmpty(base.Compression, manifestRootAlgo),
+				)
+				newEff := codec.EffectiveAlgorithm(
+					firstNonEmpty(p, effRootProfile),
+					firstNonEmpty(a, effRootAlgo),
+				)
+				if newEff != prevEff {
+					if c, err := codec.Get(newEff); err != nil || codec.ValidateLevel(c, l) != nil {
+						l = ""
+						clearInherited = true
+					}
+				}
 			}
 		}
-		if override.Level != "" {
-			compression.Level = override.Level
+		merged[level] = pack.VariantCompressionOptions{
+			Profile:             p,
+			Compression:         a,
+			Level:               l,
+			ClearInheritedLevel: clearInherited,
 		}
-		merged[level] = compression
 	}
 	if len(merged) == 0 {
 		return nil
 	}
 	return merged
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

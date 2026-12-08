@@ -327,12 +327,13 @@ fn build_runtime_exec_env_from(
             }
         }
 
-        let eff_batch_limit = ambient_gomemlimit
-            .and_then(parse_runtime_memory_limit)
-            .or(computed_gomemlimit);
+        let effective_runtime_mem_limit = match ambient_gomemlimit {
+            Some(raw) => parse_runtime_memory_limit(raw),
+            None => computed_gomemlimit,
+        };
         let live_heap =
             lookup_ambient(ambient, b"MICROFAT_LIVE_HEAP_ESTIMATE").and_then(parse_byte_size_i64);
-        match resolve_profile_gogc(gc_profile, computed_gomemlimit, eff_batch_limit, live_heap) {
+        match resolve_profile_gogc(gc_profile, effective_runtime_mem_limit, live_heap) {
             GogcOutcome::Value(g) => {
                 let mut g_buf = [0u8; 24];
                 let g_val = format_u64_decimal(g as u64, &mut g_buf).to_vec();
@@ -639,6 +640,110 @@ mod tests {
         assert_eq!(
             env_val_of(&env_preserved, b"GOMEMLIMIT"),
             Some(b"128MiB".as_slice())
+        );
+
+        // 6. Explicit GOMEMLIMIT=off / 0B / "" must NEVER fall back to computed cgroup budget
+        // under batch_etl (no GOGC=off OOM hazard) or adaptive.
+        let finite_lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(1024 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(1024 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        for raw_mem in [
+            b"GOMEMLIMIT=off".as_slice(),
+            b"GOMEMLIMIT=0B",
+            b"GOMEMLIMIT=",
+        ] {
+            let batch_env = build_runtime_exec_env_from(
+                &[raw_mem, b"MICROFAT_GC_PROFILE=batch_etl"],
+                b"/app.fat",
+                HostCaps::Amd64(3),
+                &variant,
+                b"cache",
+                None,
+                None,
+                Some(finite_lim),
+            );
+            assert_eq!(
+                env_val_of(&batch_env, b"GOGC"),
+                None,
+                "batch_etl must not inject GOGC=off when user set {:?}",
+                raw_mem
+            );
+            assert!(env_val_of(&batch_env, b"MICROFAT_CGROUP_GOGC_SKIPPED_REASON").is_some());
+
+            let adaptive_env = build_runtime_exec_env_from(
+                &[
+                    raw_mem,
+                    b"MICROFAT_GC_PROFILE=adaptive",
+                    b"MICROFAT_LIVE_HEAP_ESTIMATE=256MiB",
+                ],
+                b"/app.fat",
+                HostCaps::Amd64(3),
+                &variant,
+                b"cache",
+                None,
+                None,
+                Some(finite_lim),
+            );
+            assert_eq!(
+                env_val_of(&adaptive_env, b"GOGC"),
+                None,
+                "adaptive must not derive GOGC from cgroup budget when user set {:?}",
+                raw_mem
+            );
+        }
+
+        // 7. Explicit finite GOMEMLIMIT governs adaptive GOGC (both with finite and unlimited cgroups).
+        let adaptive_override = build_runtime_exec_env_from(
+            &[
+                b"GOMEMLIMIT=512MiB",
+                b"MICROFAT_GC_PROFILE=adaptive",
+                b"MICROFAT_LIVE_HEAP_ESTIMATE=300MiB",
+            ],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(finite_lim),
+        );
+        assert_eq!(
+            env_val_of(&adaptive_override, b"GOGC"),
+            Some(b"71".as_slice()),
+            "adaptive GOGC must reconcile against explicit GOMEMLIMIT=512MiB, not cgroup 921MiB"
+        );
+        let adaptive_unlimited = build_runtime_exec_env_from(
+            &[
+                b"GOMEMLIMIT=512MiB",
+                b"MICROFAT_GC_PROFILE=adaptive",
+                b"MICROFAT_LIVE_HEAP_ESTIMATE=300MiB",
+            ],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(CgroupLimits {
+                version: 2,
+                memory_limit: None,
+                memory_high: None,
+                effective_memory_limit: None,
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            }),
+        );
+        assert_eq!(
+            env_val_of(&adaptive_unlimited, b"GOGC"),
+            Some(b"71".as_slice()),
+            "adaptive GOGC must work under unlimited cgroup when explicit GOMEMLIMIT is set"
         );
     }
 }

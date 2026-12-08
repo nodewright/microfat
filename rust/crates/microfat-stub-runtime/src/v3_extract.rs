@@ -318,21 +318,76 @@ pub fn plan_v3_extraction(
     let retained_after_headroom =
         finite_ceiling.map(|c| c.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES));
     let lz4_worker_mem = if uses_lz4 { LZ4_DECODER_ALLOWANCE } else { 0 };
+    let v3_fixed_overhead = V3_COPY_BUFFER_ALLOWANCE
+        .saturating_add(lz4_worker_mem)
+        .saturating_add(max_block_raw_size as i64);
     let cpu_cap = limits
         .and_then(|l| compute_gomaxprocs(l.quota_us, l.period_us))
         .map_or_else(online_cpu_count, |q| usize::try_from(q).unwrap_or(1).max(1));
 
+    let inspected_win = if uses_zstd && has_inspected_zstd_win && !has_uninspected_zstd {
+        Some(max_inspected_win)
+    } else {
+        None
+    };
+
+    let v3_fits_ceiling = |ceiling: i64| -> bool {
+        let zstd_mem = if !uses_zstd {
+            0i64
+        } else {
+            let rem_for_zstd = ceiling
+                .saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)
+                .saturating_sub(v3_fixed_overhead);
+            let Ok(win) = compute_extraction_zstd_max_window(
+                inspected_win,
+                Some(rem_for_zstd),
+                max_block_raw_size as i64,
+                dict_i64,
+                payload_i64,
+            ) else {
+                return false;
+            };
+            let Some(mem) = i64::try_from(win.max(MIN_ZSTD_WINDOW))
+                .ok()
+                .and_then(|win_i64| {
+                    zstd_decoder_memory(
+                        win_i64,
+                        DEFAULT_ZSTD_MAX_WINDOW,
+                        DEFAULT_ZSTD_OVERHEAD_BYTES,
+                        DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+                    )
+                })
+            else {
+                return false;
+            };
+            mem
+        };
+        let eff_base = v3_fixed_overhead.saturating_add(zstd_mem);
+        let eff_extra = V3_WORKER_STACK_BYTES
+            .saturating_add(max_block_raw_size as i64)
+            .saturating_add(zstd_mem)
+            .saturating_add(lz4_worker_mem);
+        admit_v3_decode_workers(
+            cpu_cap,
+            unique_blocks,
+            payload_i64,
+            dict_i64,
+            eff_base,
+            eff_extra,
+            DEFAULT_MIN_HEADROOM_BYTES,
+            Some(ceiling),
+        )
+        .is_some()
+    };
+
     let (zstd_max_window, zstd_worker_mem) = if !uses_zstd {
         (MAX_ZSTD_WINDOW, 0i64)
     } else {
-        let inspected_win = if has_inspected_zstd_win && !has_uninspected_zstd {
-            Some(max_inspected_win)
-        } else {
-            None
-        };
+        let retained_for_zstd =
+            retained_after_headroom.map(|r| r.saturating_sub(v3_fixed_overhead));
         let bounded_win = match compute_extraction_zstd_max_window(
             inspected_win,
-            retained_after_headroom,
+            retained_for_zstd,
             max_block_raw_size as i64,
             dict_i64,
             payload_i64,
@@ -350,51 +405,8 @@ pub fn plan_v3_extraction(
                 if let (Some(lim), Some(eff)) =
                     (limits, limits.and_then(|l| l.effective_memory_limit))
                 {
-                    if for_memfd && lim.live_memfd_tightened() {
-                        if let Ok(eff_win) = compute_extraction_zstd_max_window(
-                            inspected_win,
-                            Some(eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)),
-                            max_block_raw_size as i64,
-                            dict_i64,
-                            payload_i64,
-                        ) {
-                            if let Some(eff_zstd_mem) = i64::try_from(eff_win.max(MIN_ZSTD_WINDOW))
-                                .ok()
-                                .and_then(|win_i64| {
-                                    zstd_decoder_memory(
-                                        win_i64,
-                                        DEFAULT_ZSTD_MAX_WINDOW,
-                                        DEFAULT_ZSTD_OVERHEAD_BYTES,
-                                        DEFAULT_ZSTD_MAX_DECODER_MEMORY,
-                                    )
-                                })
-                            {
-                                let eff_base = V3_COPY_BUFFER_ALLOWANCE
-                                    .saturating_add(eff_zstd_mem)
-                                    .saturating_add(lz4_worker_mem)
-                                    .saturating_add(max_block_raw_size as i64);
-                                let eff_extra = V3_WORKER_STACK_BYTES
-                                    .saturating_add(max_block_raw_size as i64)
-                                    .saturating_add(eff_zstd_mem)
-                                    .saturating_add(lz4_worker_mem);
-                                if admit_v3_decode_workers(
-                                    cpu_cap,
-                                    unique_blocks,
-                                    payload_i64,
-                                    dict_i64,
-                                    eff_base,
-                                    eff_extra,
-                                    DEFAULT_MIN_HEADROOM_BYTES,
-                                    Some(eff),
-                                )
-                                .is_some()
-                                {
-                                    return Err(
-                                        "estimated extraction memory exceeds live cgroup headroom",
-                                    );
-                                }
-                            }
-                        }
+                    if for_memfd && lim.live_memfd_tightened() && v3_fits_ceiling(eff) {
+                        return Err("estimated extraction memory exceeds live cgroup headroom");
                     }
                 }
                 return Err(if inspected_win.is_some() {
@@ -416,10 +428,7 @@ pub fn plan_v3_extraction(
         (bounded_win, mem)
     };
 
-    let base_decoder = V3_COPY_BUFFER_ALLOWANCE
-        .saturating_add(zstd_worker_mem)
-        .saturating_add(lz4_worker_mem)
-        .saturating_add(max_block_raw_size as i64);
+    let base_decoder = v3_fixed_overhead.saturating_add(zstd_worker_mem);
     let extra_worker = V3_WORKER_STACK_BYTES
         .saturating_add(max_block_raw_size as i64)
         .saturating_add(zstd_worker_mem)
@@ -437,21 +446,11 @@ pub fn plan_v3_extraction(
     ) {
         Some(w) => w,
         None => {
-            if for_memfd
-                && limits.is_some_and(|l| l.live_memfd_tightened())
-                && admit_v3_decode_workers(
-                    cpu_cap,
-                    unique_blocks,
-                    payload_i64,
-                    dict_i64,
-                    base_decoder,
-                    extra_worker,
-                    DEFAULT_MIN_HEADROOM_BYTES,
-                    limits.and_then(|l| l.effective_memory_limit),
-                )
-                .is_some()
+            if let (Some(lim), Some(eff)) = (limits, limits.and_then(|l| l.effective_memory_limit))
             {
-                return Err("estimated extraction memory exceeds live cgroup headroom");
+                if for_memfd && lim.live_memfd_tightened() && v3_fits_ceiling(eff) {
+                    return Err("estimated extraction memory exceeds live cgroup headroom");
+                }
             }
             return Err("estimated extraction memory exceeds cgroup ceiling");
         }
@@ -1337,6 +1336,47 @@ mod tests {
         let ok_plan =
             plan_v3_extraction(None, ok_fd.as_raw_fd(), None, &validated_ok, true).unwrap();
         assert_eq!(ok_plan.zstd_max_window, MIN_ZSTD_WINDOW);
+
+        // Tight V3 ceiling with a 64 KiB raw block (> MIN_ZSTD_WINDOW):
+        // 64 MiB headroom + 64 KiB payload + 96 KiB fixed overhead (32 KiB copy + 64 KiB raw block)
+        // + 4 MiB zstd overhead + 4 KiB (2 * 2 KiB window) = 68 MiB + 164 KiB.
+        // Without subtracting fixed worker overhead before fallback window sizing, usable would be
+        // 50 KiB and worker admission would fail; with the fix, usable = 2 KiB and 1 worker is admitted.
+        let built_large_junk =
+            build_synthetic_v3_zstd_block_container(b"not-a-valid-zstd", 64 * 1024);
+        let large_junk_path = dir.join("large_junk.fat");
+        fs::write(&large_junk_path, &built_large_junk.bytes).unwrap();
+        let large_junk_c = bytes_to_cstr(large_junk_path.as_os_str().as_bytes()).unwrap();
+        let large_junk_fd = open_nul_readonly(&large_junk_c).unwrap();
+        let tr_large = microfat_stub_core::format::TrailerInfo {
+            index_offset: built_large_junk.index_offset,
+            index_size: built_large_junk.index_len,
+            expected_index_sha256: built_large_junk.index_sha,
+        };
+        let idx_large = built_large_junk.index_offset as usize;
+        let validated_large_junk = verify_and_select_v3(
+            &tr_large,
+            &built_large_junk.bytes[idx_large..idx_large + built_large_junk.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        let v3_tight_fit = CgroupLimits {
+            memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
+            effective_memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
+            live_memfd_ceiling: Some(68 * 1024 * 1024 + 164 * 1024),
+            ..v3_live_tight
+        };
+        let tight_plan = plan_v3_extraction(
+            Some(v3_tight_fit),
+            large_junk_fd.as_raw_fd(),
+            None,
+            &validated_large_junk,
+            true,
+        )
+        .expect("tight V3 budget after fixed worker overhead should admit 1 worker");
+        assert_eq!(tight_plan.workers, 1);
+        assert_eq!(tight_plan.zstd_max_window, 2048);
 
         let _ = fs::remove_dir_all(&dir);
     }

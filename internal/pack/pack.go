@@ -44,9 +44,10 @@ var (
 
 // VariantCompressionOptions configures compression parameters for a specific variant level.
 type VariantCompressionOptions struct {
-	Profile     string
-	Compression string
-	Level       string
+	Profile             string
+	Compression         string
+	Level               string
+	ClearInheritedLevel bool
 }
 
 // WarnFunc is a callback invoked when non-fatal diagnostic warnings occur during packaging.
@@ -592,19 +593,16 @@ func resolveVariantCompression(opts *Options, lvl string, uncompressedSize int64
 	normLvl := format.NormalizeVariant(lvl)
 	varComp, hasOverride := opts.VariantCompression[normLvl]
 	if hasOverride {
-		if varComp.Profile != "" {
-			profile = varComp.Profile
-		}
-		if varComp.Compression != "" {
-			compAlgo = varComp.Compression
-			// An explicit inline variant level outranks the inherited root level.
-			if _, inlineLevel := codec.ParseCompressionSpec(compAlgo); inlineLevel != "" {
-				compLevel = inlineLevel
+		if varComp.ClearInheritedLevel {
+			compLevel = ""
+			if algo, inline := codec.ParseCompressionSpec(compAlgo); inline != "" {
+				compAlgo = algo
 			}
 		}
-		if varComp.Level != "" {
-			compLevel = varComp.Level
-		}
+		profile, compAlgo, compLevel = codec.MergeCompressionOverrides(
+			profile, compAlgo, compLevel,
+			varComp.Profile, varComp.Compression, varComp.Level,
+		)
 	}
 
 	c, resolvedLevel, err := codec.ResolveCompression(profile, compAlgo, compLevel, uncompressedSize)

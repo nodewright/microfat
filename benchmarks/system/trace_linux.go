@@ -71,11 +71,19 @@ func observeTraceUntil(
 ) ExecDiagnostic {
 	var status unix.WaitStatus
 	var usage unix.Rusage
-	if _, err := calls.wait(pid, &status, 0, &usage); err != nil {
-		result.Reason = err.Error()
-		_ = calls.kill(-pid, unix.SIGKILL)
-		_, _ = calls.wait(pid, &status, 0, nil)
-		return result
+	for {
+		_, err := calls.wait(pid, &status, 0, &usage)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			result.Reason = err.Error()
+			if !errors.Is(err, unix.ECHILD) {
+				terminateTracedChild(pid, &result, calls)
+			}
+			return result
+		}
+		break
 	}
 	if !status.Stopped() {
 		result.Reason = "ptrace child did not stop at executable entry"
@@ -83,15 +91,13 @@ func observeTraceUntil(
 	}
 	if err := calls.options(pid, unix.PTRACE_O_TRACEEXEC|unix.PTRACE_O_EXITKILL); err != nil {
 		result.Reason = err.Error()
-		_ = calls.kill(-pid, unix.SIGKILL)
-		_, _ = calls.wait(pid, &status, 0, nil)
+		terminateTracedChild(pid, &result, calls)
 		return result
 	}
 	result.Events = append(result.Events, execEvent(pid, start, usage))
 	if err := calls.resume(pid, 0); err != nil {
 		result.Reason = err.Error()
-		_ = calls.kill(-pid, unix.SIGKILL)
-		_, _ = calls.wait(pid, &status, 0, nil)
+		terminateTracedChild(pid, &result, calls)
 		return result
 	}
 	return traceLoop(ctx, pid, start, result, calls, expectedExecEvents)
@@ -110,27 +116,44 @@ func execEvent(pid int, start time.Time, usage unix.Rusage) ExecEvent {
 	return ExecEvent{ElapsedNS: time.Since(start).Nanoseconds(), Executable: executable, PeakRSSBytes: peak}
 }
 
-func terminateTracedChild(pid int, result *ExecDiagnostic, calls traceCalls) {
+func reapTracedChild(pid int, calls traceCalls) error {
+	const maxStopRetries = 8
 	var status unix.WaitStatus
-	_ = calls.kill(-pid, unix.SIGKILL)
+	if calls.kill != nil {
+		_ = calls.kill(-pid, unix.SIGKILL)
+		_ = calls.kill(pid, unix.SIGKILL)
+	}
+	stopRetries := 0
 	for {
 		waited, waitErr := calls.wait(pid, &status, 0, nil)
 		if waitErr != nil {
 			if errors.Is(waitErr, unix.EINTR) {
 				continue
 			}
-			if !errors.Is(waitErr, unix.ECHILD) {
-				result.Reason = waitErr.Error()
+			if errors.Is(waitErr, unix.ECHILD) {
+				return nil
 			}
-			return
+			return waitErr
 		}
 		if waited == 0 || !status.Stopped() {
-			return
+			return nil
+		}
+		stopRetries++
+		if stopRetries > maxStopRetries {
+			return errors.New("traced child remained stopped after SIGKILL")
+		}
+		if calls.resume == nil {
+			return errors.New("traced child stopped with no ptrace resume callback")
 		}
 		if err := calls.resume(pid, int(unix.SIGKILL)); err != nil && !errors.Is(err, unix.ESRCH) {
-			result.Reason = err.Error()
-			return
+			return err
 		}
+	}
+}
+
+func terminateTracedChild(pid int, result *ExecDiagnostic, calls traceCalls) {
+	if err := reapTracedChild(pid, calls); err != nil && result.Reason == "" {
+		result.Reason = err.Error()
 	}
 }
 
@@ -148,8 +171,7 @@ func traceLoop(
 		if err != nil {
 			result.Status, result.Reason = "unavailable", err.Error()
 			if !errors.Is(err, unix.ECHILD) {
-				_ = calls.kill(-pid, unix.SIGKILL)
-				_, _ = calls.wait(pid, &status, 0, nil)
+				terminateTracedChild(pid, &result, calls)
 			}
 			return result
 		}
@@ -170,8 +192,7 @@ func traceLoop(
 				}
 				if err := calls.resume(pid, signal); err != nil {
 					result.Status, result.Reason = "unavailable", err.Error()
-					_ = calls.kill(-pid, unix.SIGKILL)
-					_, _ = calls.wait(pid, &status, 0, nil)
+					terminateTracedChild(pid, &result, calls)
 					return result
 				}
 			}

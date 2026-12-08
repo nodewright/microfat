@@ -118,6 +118,14 @@ func TestExperimentGateCalibrationConflictAndIsolation(t *testing.T) {
 	calJSON := `{"schema_version":1,"base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","startup_floor_ns":1000}`
 	require.NoError(t, os.WriteFile(calPath, []byte(calJSON), 0o600))
 
+	// Explicit empty --calibration "" must be rejected rather than silently ignored.
+	const flagCalibration = "--calibration"
+	emptyCalCmd := newExperimentGateCmd()
+	emptyCalCmd.SetOut(io.Discard)
+	emptyCalCmd.SetErr(io.Discard)
+	emptyCalCmd.SetArgs([]string{experimentInputFlag, bundle, flagCalibration, ""})
+	require.ErrorContains(t, emptyCalCmd.Execute(), "flag --calibration cannot be empty")
+
 	// --calibration combined with explicit --startup-calibrated or --startup-floor-ns must fail.
 	for _, extra := range [][]string{
 		{"--startup-calibrated"},
@@ -126,7 +134,7 @@ func TestExperimentGateCalibrationConflictAndIsolation(t *testing.T) {
 		cmd := newExperimentGateCmd()
 		cmd.SetOut(io.Discard)
 		cmd.SetErr(io.Discard)
-		args := append([]string{experimentInputFlag, bundle, "--calibration", calPath}, extra...)
+		args := append([]string{experimentInputFlag, bundle, flagCalibration, calPath}, extra...)
 		cmd.SetArgs(args)
 		err := cmd.Execute()
 		require.Error(t, err)
