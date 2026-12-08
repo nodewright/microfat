@@ -18,7 +18,7 @@ Package microarchitecture-specialized ELF variants (`amd64` v1–v4, `arm64` v8.
 
 ## 30-Second Quick Start
 
-### 1. Install `microfat` (`v0.5.0` Latest Published)
+### 1. Install `microfat` (`v0.5.1` Latest Published)
 
 ```bash
 # Homebrew on Linux (amd64 / arm64)
@@ -26,7 +26,7 @@ brew install --cask nodewright/tap/microfat
 
 # Or verified standalone installer (no Go or preinstalled Cosign required)
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
-  https://raw.githubusercontent.com/nodewright/microfat/v0.5.0/scripts/install.sh | bash -s --
+  https://raw.githubusercontent.com/nodewright/microfat/v0.5.1/scripts/install.sh | bash -s --
 ```
 
 ### 2. Inspect Host CPU & Kernel Readiness
@@ -58,7 +58,7 @@ MICROFAT_LOG=debug ./bin/myapp
   >}}
   {{< hextra/feature-card
     title="How-To Guides"
-    subtitle="Install v0.5.0 via Homebrew or standalone script, tune cgroup GC profiles, verify releases, and troubleshoot dispatch."
+    subtitle="Install v0.5.1 via Homebrew or standalone script, tune cgroup GC profiles, verify releases, and troubleshoot dispatch."
     icon="terminal"
     link="guides/"
   >}}

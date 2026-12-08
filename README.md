@@ -47,7 +47,7 @@ sequenceDiagram
 
 ## 30-Second Quick Start
 
-### Install (`v0.5.0` Latest Published)
+### Install (`v0.5.1` Latest Published)
 
 ```bash
 # Homebrew on Linux (amd64 / arm64)
@@ -55,7 +55,7 @@ brew install --cask nodewright/tap/microfat
 
 # Verified standalone installer (no Go or preinstalled Cosign required)
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
-  https://raw.githubusercontent.com/nodewright/microfat/v0.5.0/scripts/install.sh | bash -s --
+  https://raw.githubusercontent.com/nodewright/microfat/v0.5.1/scripts/install.sh | bash -s --
 
 # Source build via Go toolchain (companion Rust stubs require `task build` from a checkout)
 go install github.com/nodewright/microfat/cmd/microfat@latest
@@ -123,7 +123,7 @@ xychart-beta
 | **Getting Started** | [First Fat Binary Tutorial](docs/tutorials/first-fat-binary.md) · [Container Deployment Tutorial](docs/tutorials/container-deployment.md) · [Linux Installation](docs/installation.md) · [Homebrew Maintenance](docs/homebrew.md) · [Binary Lifecycle Modes](docs/lifecycle-modes.md) |
 | **Architecture & Reference** | [Architecture & Format](docs/architecture.md) · [CLI & Stub Reference](docs/cli-reference.md) · [Runtime Auto-Tuning](docs/runtime-tuning.md) · [`runtimeinfo` Accessor](docs/runtimeinfo.md) · [Advanced Optimizations](docs/advanced-optimizations.md) · [Troubleshooting](docs/troubleshooting.md) |
 | **Security & Compliance** | [Security Policy](SECURITY.md) · [Release Verification](docs/release-verification.md) · [Standards Compliance](docs/security-standards-compliance.md) · [NIST SSDF Attestation](docs/nist-ssdf-self-attestation.md) · [Vulnerability Playbook](docs/vulnerability-response-playbook.md) · [Release Artifacts](docs/release-artifacts.md) · [Accessibility](ACCESSIBILITY.md) |
-| **Benchmarks & Releases** | [v0.5.0 Paired Results](docs/benchmarks/v050-paired-results.md) · [Server Benchmarks](docs/benchmarks/README.md) · [Demo Suite](examples/demo/README.md) · [v0.5.0 Notes (published)](docs/releases/v0.5.0.md) · [v0.4.1 Notes](docs/releases/v0.4.1.md) · [Roadmap](docs/roadmap.md) |
+| **Benchmarks & Releases** | [v0.5.0 Paired Results](docs/benchmarks/v050-paired-results.md) · [Server Benchmarks](docs/benchmarks/README.md) · [Demo Suite](examples/demo/README.md) · [v0.5.1 Notes (published)](docs/releases/v0.5.1.md) · [v0.5.0 Notes](docs/releases/v0.5.0.md) · [Roadmap](docs/roadmap.md) |
 | **Governance & Verification** | [ADRs](docs/adr/README.md) · [Normative SPECs](docs/specs/README.md) · [Formal Verification Ledger](docs/verification/README.md) · [Historical Research](docs/research/README.md) · [Runtime Qualification](docs/runtime-qualification.md) · [Contributing](CONTRIBUTING.md) |
 
 ---

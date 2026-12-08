@@ -3,15 +3,15 @@
 This hands-on tutorial walks through installing `microfat`, inspecting host CPU and kernel capabilities, compiling three Go microarchitecture variants (`GOAMD64` or `GOARM64`), packaging them into a single self-dispatching Linux executable, and testing runtime dispatch and diagnostics.
 
 > [!NOTE]
-> **Published `v0.5.0` Defaults:** Both the published Homebrew cask and verified standalone installer deliver `v0.5.0` (`#![no_std]` static-musl Rust launcher stubs, `--stub-profile=minimal` / `--format-version 2` default, and opt-in `--stub-profile=full` / `--format-version 3`). If you are upgrading from an older `EpicBlackWolfZ/tap` (`<= v0.4.1`) installation, see [Linux Installation](../installation.md).
+> **Published `v0.5.1` Defaults:** Both the published Homebrew cask and verified standalone installer deliver `v0.5.1` (`#![no_std]` static-musl Rust launcher stubs, `--stub-profile=minimal` / `--format-version 2` default, and opt-in `--stub-profile=full` / `--format-version 3`). If you are upgrading from an older `EpicBlackWolfZ/tap` (`<= v0.4.1`) installation, see [Linux Installation](../installation.md).
 
 ---
 
 ## 1. Install `microfat`
 
-Choose either the latest immutable `v0.5.0` release or a local source build from `main`:
+Choose either the latest immutable `v0.5.1` release or a local source build from `main`:
 
-### Option A: Published `v0.5.0` Release (Homebrew or Verified Installer)
+### Option A: Published `v0.5.1` Release (Homebrew or Verified Installer)
 
 ```bash
 # Homebrew on Linux (amd64 / arm64)
@@ -19,7 +19,7 @@ brew install --cask nodewright/tap/microfat
 
 # Or verified standalone installer (no Go or preinstalled Cosign required)
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 \
-  https://raw.githubusercontent.com/nodewright/microfat/v0.5.0/scripts/install.sh | bash -s --
+  https://raw.githubusercontent.com/nodewright/microfat/v0.5.1/scripts/install.sh | bash -s --
 ```
 
 See [Linux Installation](../installation.md) if you are upgrading from an older `EpicBlackWolfZ/tap` Homebrew installation.

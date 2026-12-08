@@ -5,9 +5,10 @@ cask in the shared [nodewright/homebrew-tap](https://github.com/nodewright/homeb
 repository. The Homebrew identifier is `nodewright/tap`; future packages can coexist in the
 same repository. Only `Casks/microfat.rb` belongs to microfat's automatic update path.
 
-The [v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance) tracks the current immutable
+The [v0.5.1 acceptance record](releases/v0.5.1.md#release-acceptance) tracks the current immutable
 release, authenticated recipe generation and separate official public installation checks.
-The [v0.4.1 record](releases/v0.4.1.md#release-acceptance),
+The [v0.5.0 record](releases/v0.5.0.md#release-acceptance),
+[v0.4.1 record](releases/v0.4.1.md#release-acceptance),
 [v0.4.0 record](releases/v0.4.0.md#release-acceptance),
 [v0.3.1 record](releases/v0.3.1.md#release-acceptance) and the first-publication evidence below
 retain historical releases.
@@ -57,7 +58,7 @@ Approval-required runs and event suppression by GITHUB_TOKEN are separate condit
 For a missing run, the tap supports explicit full CI on the recipe branch, for example:
 
 ```bash
-gh workflow run ci.yml --repo nodewright/homebrew-tap --ref chore/microfat-v0.5.0
+gh workflow run ci.yml --repo nodewright/homebrew-tap --ref chore/microfat-v0.5.1
 ```
 
 Require completed checks at the recipe's final head: **Scripts and update policy**, native Homebrew

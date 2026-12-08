@@ -1,13 +1,11 @@
 # Production roadmap
 
-Updated 2026-12-07: `v0.5.0` milestone `#16` is closed; `v0.5.1` is planned across five ordered
-waves ([#703](https://github.com/nodewright/microfat/issues/703),
-[milestone v0.5.1](https://github.com/nodewright/microfat/milestone/17)) covering post-`v0.5.0`
-security hardening, Rust stub/cgroup/cache regressions, Format v2/v3 & CLI fixes, formal-model
-reconciliation, CI/benchmark hygiene, two directly overlapping Go performance wins (`#701`, `#702`),
-and companion `nodewright/homebrew-tap` fixes (`#20`, `#21`).
+Updated 2026-12-08: `v0.5.1` passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
+and advisory scan gates and was published immutable (`473301319`). Independently reviewed public
+archive audits and clean native bootstrap checks passed, the authenticated `v0.5.1` Homebrew recipe
+is merged, and final combined public installer/tap acceptance passed on both native architectures.
 [GitHub Project #1 (`microfat Roadmap & Delivery`)](https://github.com/users/nodewright/projects/1)
-now serves as the unified control plane across `v0.5.1`, `v0.6.0`, `v0.7.0`, `v1.0.0`,
+now serves as the unified control plane across `v0.6.0`, `v0.7.0`, `v1.0.0`,
 `Future / Demand-Driven`, and `Research / Parked`.
 Updated 2026-12-06: v0.5.0 passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
 and advisory scan gates and was published immutable (`470682664`). Independently reviewed public
@@ -24,8 +22,15 @@ GitHub Projects coordinate active multi-wave releases alongside long-horizon pla
 
 ## Current baseline
 
-[v0.5.0](https://github.com/nodewright/microfat/releases/tag/v0.5.0) is the latest published
-release, published on 2026-12-06 at 00:16:02 UTC as immutable release `470682664` from source
+[v0.5.1](https://github.com/nodewright/microfat/releases/tag/v0.5.1) is the latest published
+release, published on 2026-12-08 at 08:05:48 UTC as immutable release `473301319` from source
+`bf7d5e153c063b84f7df7e696912efccaf4302d7`, built with Go 1.27.4 and Rust 1.100.1. Its
+[acceptance record](releases/v0.5.1.md#release-acceptance) separates signed-candidate qualification,
+hosted measurements, SLSA/OpenVEX verification, publication, advisory scan, archive audit, and public
+installer/tap results.
+
+[v0.5.0](https://github.com/nodewright/microfat/releases/tag/v0.5.0) was published on
+2026-12-06 at 00:16:02 UTC as immutable release `470682664` from source
 `605aad16389d4ffd1d836ad80594b7d1c48b5830`, built with Go 1.27.4 and Rust 1.100.1. Its
 [acceptance record](releases/v0.5.0.md#release-acceptance) separates signed-candidate qualification,
 hosted measurements, SLSA/OpenVEX verification, publication, advisory scan, archive audit, and public
@@ -110,7 +115,7 @@ flowchart LR
 | [v0.4.0](releases/v0.4.0.md) | Shipped | Observability, Format v2 migration and evidence-backed cold-cache improvements | Arbitrary latency targets and dedicated-hardware availability |
 | [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
-| [v0.5.1](https://github.com/nodewright/microfat/milestone/17) | Active | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
+| [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
 | [v0.6.0](https://github.com/users/nodewright/projects/1) | Planned | Format v3 decode/pack performance wave, CLI I/O elimination, `zrip-decode` evaluation, and paired native `amd64`/`arm64` re-qualification for `ADR-0014` Format v3 default promotion | Enterprise STIG/FIPS lanes, macOS portability, and parked delta/graph research |
 | [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, `GOFIPS140` compatibility lane, extended continuous fuzzing, DISA STIG host qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Fleet policy/tuner UIs and dedicated-hardware certification |
 | [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance | Uncommitted `Future / Demand-Driven` proposals |
@@ -323,11 +328,13 @@ automation and qualification fixes
 | Wave 4 | OpenVEX `(advisory, PURL)` dedup & `Fixed in: N/A`, third-party `microfat sbom` attribution, Lean/Z3/Verus/Gobra & `install-kani.sh` sync, `v050bench`/trial hygiene & `TraceExec` early-stop, CI/GoReleaser/release/Pages hardening, `v0.5.0` archive-size erratum, and pre-tag Homebrew tap fixes | [#681](https://github.com/nodewright/microfat/issues/681), [#695](https://github.com/nodewright/microfat/issues/695), [#692](https://github.com/nodewright/microfat/issues/692), [#699](https://github.com/nodewright/microfat/issues/699), [#702](https://github.com/nodewright/microfat/issues/702), [#700](https://github.com/nodewright/microfat/issues/700), [#673](https://github.com/nodewright/microfat/issues/673), [`homebrew-tap#20`](https://github.com/nodewright/homebrew-tap/issues/20), [`homebrew-tap#21`](https://github.com/nodewright/homebrew-tap/issues/21) |
 | Wave 5 | Signed draft qualification, SLSA/OpenVEX & archive-member verification, immutable `v0.5.1` publication, and native `amd64`/`arm64` public installer/Homebrew acceptance | [#703](https://github.com/nodewright/microfat/issues/703) |
 
-Exit: Waves 1–4 land via reviewed PRs with `task all`, `task verify-formal`, Rust coverage/Miri,
-`task lint-docs`, `task docs-build`, and `task verify-reproducible` green; companion tap fixes
-merge before tagging; signed draft qualification and combined native `amd64`/`arm64` public
-acceptance pass and are recorded in `docs/releases/v0.5.1.md`. Larger Format v3 stub/packer and
-CLI I/O performance refactors remain cleanly scoped to `v0.6.0`.
+Exit: Waves 1–4 and pre-release audit hardening (`#717`, `#720`) landed via reviewed PRs with
+`task all`, `task verify-formal`, Rust coverage/Miri, `task lint-docs`, `task docs-build`, and
+`task verify-reproducible` green; companion tap fixes (`homebrew-tap#22`, `homebrew-tap#23`)
+merged before tagging; signed draft qualification, immutable `v0.5.1` publication (`473301319`),
+and combined native `amd64`/`arm64` public installer and Homebrew tap acceptance passed and are
+recorded in the [v0.5.1 acceptance record](releases/v0.5.1.md#release-acceptance). Larger Format v3
+stub/packer and CLI I/O performance refactors remain cleanly scoped to `v0.6.0`.
 
 ## v0.6.0: Format v3 performance & default-promotion gate
 

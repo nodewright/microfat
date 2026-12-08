@@ -2,6 +2,65 @@
   "schema_version": 1,
   "runs": [
     {
+      "run_id": "v051-release-47995182858",
+      "title": "v0.5.1 Release Server Suite (run 47995182858)",
+      "suite_kind": "release-server-suite",
+      "release_tag": "v0.5.1",
+      "is_pre_publication": false,
+      "commit": "bf7d5e153c063b84f7df7e696912efccaf4302d7",
+      "base_commit": "605aad16389d4ffd1d836ad80594b7d1c48b5830",
+      "workflow_run_id": "47995182858",
+      "workflow_attempt": "1",
+      "startup_protocol": "helper-spawn-to-ready-line-v2",
+      "workload": "fortio HTTP server (mixed, cpu, memory; standard \u0026 heavy)",
+      "runner_class": "github-hosted (ubuntu26, ubuntu26-arm64)",
+      "kernels": {
+        "amd64": "7.0.0-1020-azure",
+        "arm64": "7.0.0-1020-azure"
+      },
+      "architectures": [
+        "amd64",
+        "arm64"
+      ],
+      "archive_sha256": "01edec6791043eb75dc8c4db17d46a0df095bf189b23dc0c8143f902e687b452",
+      "verdict": "advisory",
+      "files": {
+        "comparisons": "runs/v051-release-47995182858/comparisons.tsv",
+        "provenance": "runs/v051-release-47995182858/provenance.tsv",
+        "summary": "runs/v051-release-47995182858/summary.tsv"
+      },
+      "trend_summary": {
+        "order": 8,
+        "payload_scope": "server-fortio-zstd-full-f2",
+        "by_arch": {
+          "amd64": {
+            "artifact_bytes": 6103596,
+            "stub_bytes": 330432,
+            "native_bytes": 6873351,
+            "cold_memfd_startup_p50_ms": 41.857,
+            "cold_cache_startup_p50_ms": 63.912,
+            "warm_auto_startup_p50_ms": 23.064,
+            "max_rss_mib": 1099.1,
+            "http_p50_ms": 0.093,
+            "http_p99_ms": 0.165,
+            "http_qps": 999.47
+          },
+          "arm64": {
+            "artifact_bytes": 5519354,
+            "stub_bytes": 310456,
+            "native_bytes": 6291719,
+            "cold_memfd_startup_p50_ms": 32.22,
+            "cold_cache_startup_p50_ms": 56.377,
+            "warm_auto_startup_p50_ms": 20.108,
+            "max_rss_mib": 1081.31,
+            "http_p50_ms": 0.099,
+            "http_p99_ms": 0.212,
+            "http_qps": 999.47
+          }
+        }
+      }
+    },
+    {
       "run_id": "v050-release-47570227283",
       "title": "v0.5.0 Release Server Suite (run 47570227283)",
       "suite_kind": "release-server-suite",
