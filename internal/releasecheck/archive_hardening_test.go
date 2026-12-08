@@ -221,3 +221,77 @@ func TestReadBoundedTarEntryValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []byte("exact"), got)
 }
+
+func TestArchiveEntrypointsRejectSymlinkArchiveAndUnsafeRootOrSiblingEntries(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	// 1. Symlink archive file must be rejected by ValidateArchive, ExtractArchiveSafely, and ExtractFileFromArchive.
+	realArchive := filepath.Join(dir, "real.tar.gz")
+	f, err := os.Create(realArchive)
+	require.NoError(t, err)
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "README.md", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2}))
+	_, err = tw.Write([]byte("ok"))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+	require.NoError(t, f.Close())
+
+	linkArchive := filepath.Join(dir, "link.tar.gz")
+	require.NoError(t, os.Symlink(realArchive, linkArchive))
+	contract, err := NewReleaseContract("0.5.0")
+	require.NoError(t, err)
+	_, err = ValidateArchive(linkArchive, ArchAMD64, contract)
+	require.Error(t, err)
+	require.Error(t, ExtractArchiveSafely(linkArchive, t.TempDir()))
+	require.Error(t, ExtractFileFromArchive(linkArchive, "README.md", filepath.Join(t.TempDir(), "out")))
+
+	// 2. Archive containing a symlink named "." or sibling symlink alongside target must fail closed.
+	for _, tc := range []struct {
+		name    string
+		entries []tar.Header
+	}{
+		{
+			name: "SymlinkNamedDot",
+			entries: []tar.Header{
+				{Name: ".", Typeflag: tar.TypeSymlink, Linkname: "/tmp"},
+				{Name: "README.md", Typeflag: tar.TypeReg, Mode: 0o644, Size: 0},
+			},
+		},
+		{
+			name: "RegularFileNamedDot",
+			entries: []tar.Header{
+				{Name: ".", Typeflag: tar.TypeReg, Mode: 0o644, Size: 0},
+			},
+		},
+		{
+			name: "SiblingSymlinkWithValidTarget",
+			entries: []tar.Header{
+				{Name: "README.md", Typeflag: tar.TypeReg, Mode: 0o644, Size: 0},
+				{Name: "evil-link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			archPath := filepath.Join(t.TempDir(), tc.name+".tar.gz")
+			af, cErr := os.Create(archPath)
+			require.NoError(t, cErr)
+			agz := gzip.NewWriter(af)
+			atw := tar.NewWriter(agz)
+			for i := range tc.entries {
+				require.NoError(t, atw.WriteHeader(&tc.entries[i]))
+			}
+			require.NoError(t, atw.Close())
+			require.NoError(t, agz.Close())
+			require.NoError(t, af.Close())
+
+			_, vErr := ValidateArchive(archPath, ArchAMD64, contract)
+			require.Error(t, vErr)
+			require.Error(t, ExtractArchiveSafely(archPath, t.TempDir()))
+			require.Error(t, ExtractFileFromArchive(archPath, "README.md", filepath.Join(t.TempDir(), "out")))
+		})
+	}
+}

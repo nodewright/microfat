@@ -428,7 +428,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 					return errors.New("destination output path cannot be empty")
 				}
 			}
-			if err := validateTrimFlags(cmd, targetLevel, maxLevel); err != nil {
+			if err := validateTrimFlags(cmd, targetLevel, maxLevel, disabledVariants, policyName); err != nil {
 				return err
 			}
 
@@ -650,7 +650,7 @@ func explicitFormatVersion(cmd *cobra.Command, version int) int {
 	return 0
 }
 
-func validateTrimFlags(cmd *cobra.Command, targetLevel, maxLevel string) error {
+func validateTrimFlags(cmd *cobra.Command, targetLevel, maxLevel, disabledVariants, policyName string) error {
 	if cmd.Flags().Changed("level") {
 		if strings.TrimSpace(targetLevel) == "" {
 			return errors.New("flag --level cannot be empty")
@@ -661,6 +661,25 @@ func validateTrimFlags(cmd *cobra.Command, targetLevel, maxLevel string) error {
 	}
 	if cmd.Flags().Changed("max-level") && strings.TrimSpace(maxLevel) == "" {
 		return errors.New("flag --max-level cannot be empty")
+	}
+	if cmd.Flags().Changed("policy") {
+		normPolicy := strings.ToLower(strings.TrimSpace(policyName))
+		switch normPolicy {
+		case microarch.PolicyDefault, microarch.PolicySafeAVX512, microarch.PolicyNoDownclock:
+		default:
+			return fmt.Errorf("invalid --policy %q: expected %q, %q, or %q",
+				policyName, microarch.PolicyDefault, microarch.PolicySafeAVX512, microarch.PolicyNoDownclock)
+		}
+	}
+	if cmd.Flags().Changed("disable-variants") {
+		if strings.TrimSpace(disabledVariants) == "" {
+			return errors.New("flag --disable-variants cannot be empty")
+		}
+		for part := range strings.SplitSeq(disabledVariants, ",") {
+			if strings.TrimSpace(part) == "" {
+				return fmt.Errorf("invalid --disable-variants %q: contains empty variant entry", disabledVariants)
+			}
+		}
 	}
 	return nil
 }
@@ -673,6 +692,9 @@ func resolveTrimTargetLevel(
 	policy := microarch.ReadPolicyFromEnv()
 	if targetLevel != "" {
 		policy.ForceLevel = targetLevel
+	} else if cmd.Flags().Changed("max-level") || cmd.Flags().Changed("disable-variants") || cmd.Flags().Changed("policy") {
+		// Explicit CLI restriction flags take precedence over ambient MICROFAT_FORCE_LEVEL.
+		policy.ForceLevel = ""
 	}
 	if maxLevel != "" {
 		if cmd.Flags().Changed("max-level") && microarch.Rank(idx.TargetArch, maxLevel) < 0 {
@@ -684,6 +706,11 @@ func resolveTrimTargetLevel(
 		for v := range strings.SplitSeq(disabledVariants, ",") {
 			v = strings.TrimSpace(v)
 			if v != "" {
+				if cmd.Flags().Changed("disable-variants") && microarch.Rank(idx.TargetArch, v) < 0 {
+					return microarch.PolicyResult{}, fmt.Errorf(
+						"invalid --disable-variants entry %q for target architecture %s", v, idx.TargetArch,
+					)
+				}
 				policy.DisabledVariants = append(policy.DisabledVariants, v)
 			}
 		}

@@ -837,6 +837,9 @@ pub fn extract_variant_to_fd_with_mmap(
                     dst.len()
                 }
                 (Compression::None, None) => {
+                    if variant.compressed_size != variant.uncompressed_size {
+                        return Err("uncompressed payload size mismatch");
+                    }
                     pread_exact(src_fd, dst, variant.offset)
                         .map_err(|_| "failed reading uncompressed payload")?;
                     for chunk in dst.chunks(IO_BUF_SIZE) {
@@ -1828,6 +1831,43 @@ mod tests {
         )
         .expect("unmapped Zstd with allow_mmap_dst=true must stream cleanly");
         assert_eq!(fs::read(&zstd_dst_path).unwrap(), zstd_raw);
+
+        // Unmapped Compression::None with allow_mmap_dst=true must reject compressed_size != uncompressed_size.
+        let none_src_path = dir.join("none-mismatch.src");
+        fs::write(&none_src_path, vec![0x42u8; 4096]).unwrap();
+        let none_src_c = bytes_to_cstr(none_src_path.as_os_str().as_bytes()).unwrap();
+        let none_src_fd = open_nul_readonly(&none_src_c).unwrap();
+        let none_dst_path = dir.join("none-mismatch.dst");
+        let none_dst_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&none_dst_path)
+            .unwrap();
+        none_dst_file.set_len(2048).unwrap();
+        let mismatched_none = SelectedVariant {
+            level: b"v1",
+            rank: 1,
+            offset: 0,
+            compressed_size: 1024,
+            uncompressed_size: 2048,
+            compression: Compression::None,
+            sha256: FastSha256::digest(&vec![0x42u8; 2048]),
+        };
+        assert_eq!(
+            extract_variant_to_fd_with_mmap(
+                none_src_fd.as_raw_fd(),
+                None,
+                &mismatched_none,
+                None,
+                MAX_ZSTD_WINDOW,
+                std::os::unix::io::AsRawFd::as_raw_fd(&none_dst_file),
+                true,
+            )
+            .unwrap_err(),
+            "uncompressed payload size mismatch"
+        );
 
         // Borderline static ceiling: 64 MiB headroom + 8 MiB payload + 4 MiB zstd overhead + 1024 B
         // yields dec_budget = 4 MiB + 1024 -> usable = 512 < MIN_ZSTD_WINDOW. Must report static cgroup error,

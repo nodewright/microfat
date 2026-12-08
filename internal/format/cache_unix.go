@@ -16,8 +16,17 @@ const (
 	// InsecureCacheWriteBits identifies group and world write permission bits that are forbidden on cache directories.
 	InsecureCacheWriteBits = 0o022
 
+	// InsecureCacheSpecialBits identifies setuid, setgid, and sticky bits forbidden on cache directories.
+	InsecureCacheSpecialBits = unix.S_ISUID | unix.S_ISGID | unix.S_ISVTX
+
+	// InsecureCacheModeBits identifies all forbidden write and special mode bits on cache directories.
+	InsecureCacheModeBits = InsecureCacheWriteBits | InsecureCacheSpecialBits
+
 	// PermissionMask extracts standard Unix permission bits (0777).
 	PermissionMask = 0o777
+
+	// FullPermissionMask extracts Unix permission and special mode bits (07777).
+	FullPermissionMask = 0o7777
 )
 
 var (
@@ -43,6 +52,9 @@ var (
 // On success, returns the open pinned directory descriptor (fd >= 0). The caller is responsible for closing it.
 func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 	dir = filepath.Clean(dir)
+	if dir == string(filepath.Separator) {
+		return -1, fmt.Errorf("%w: cache directory cannot be filesystem root: %s", ErrInsecureCacheDir, dir)
+	}
 	fd, err := openDirFunc(dir)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, syscall.ELOOP) {
@@ -77,10 +89,10 @@ func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 			ErrInsecureCacheDir, dir, stat.Uid, euid)
 	}
 
-	if !allowRemediate && stat.Mode&InsecureCacheWriteBits != 0 {
+	if !allowRemediate && stat.Mode&InsecureCacheModeBits != 0 {
 		_ = closeDirFunc(fd)
-		return -1, fmt.Errorf("%w: cache directory %s has insecure write permissions: %04o (group/world write not allowed)",
-			ErrInsecureCacheDir, dir, stat.Mode&PermissionMask)
+		return -1, fmt.Errorf("%w: cache directory %s has insecure permissions: %04o (write/special bits not allowed)",
+			ErrInsecureCacheDir, dir, stat.Mode&FullPermissionMask)
 	}
 
 	if mountErr := checkCacheDirExecMount(fd, dir); mountErr != nil {
@@ -88,7 +100,7 @@ func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 		return -1, mountErr
 	}
 
-	if stat.Mode&InsecureCacheWriteBits != 0 {
+	if stat.Mode&InsecureCacheModeBits != 0 {
 		if chmodErr := fchmodDirFunc(fd, PrivateCacheDirMode); chmodErr != nil {
 			_ = closeDirFunc(fd)
 			return -1, fmt.Errorf("%w: failed to tighten cache directory %s permissions: %w",
@@ -101,14 +113,47 @@ func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 				ErrInsecureCacheDir, dir, fstatErr)
 		}
 
-		if stat.Mode&InsecureCacheWriteBits != 0 {
+		if stat.Mode&InsecureCacheModeBits != 0 {
 			_ = closeDirFunc(fd)
 			return -1, fmt.Errorf("%w: cache directory %s still insecure after chmod: %04o",
-				ErrInsecureCacheDir, dir, stat.Mode&PermissionMask)
+				ErrInsecureCacheDir, dir, stat.Mode&FullPermissionMask)
 		}
 	}
 
 	return fd, nil
+}
+
+func prepareCacheDirPlatform(dir string) error {
+	if dir == string(filepath.Separator) {
+		return nil
+	}
+	// #nosec G703 -- caller-selected cache location; existence probe before private creation and descriptor validation.
+	_, lerr := os.Lstat(dir)
+	existedBefore := lerr == nil
+	// Cache paths intentionally come from the caller or environment of the non-elevated process.
+	// On Unix, callers validate the no-follow directory descriptor, ownership and permissions before cache use.
+	// #nosec G703 -- caller-selected cache location; private creation followed by descriptor validation.
+	if err := os.MkdirAll(dir, PrivateCacheDirMode); err != nil {
+		return err
+	}
+	if existedBefore {
+		return nil
+	}
+	// Strip kernel-inherited special bits (e.g. S_ISGID from a setgid parent directory) on a freshly created dir.
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var stat unix.Stat_t
+	euid := os.Geteuid()
+	if unix.Fstat(fd, &stat) == nil &&
+		(stat.Mode&unix.S_IFMT) == unix.S_IFDIR &&
+		euid >= 0 && stat.Uid == uint32(euid) && // #nosec G115 -- non-negative UID conversion
+		stat.Mode&InsecureCacheModeBits != 0 {
+		_ = unix.Fchmod(fd, PrivateCacheDirMode)
+	}
+	return nil
 }
 
 func validateCacheDirSecurity(dir string) error {

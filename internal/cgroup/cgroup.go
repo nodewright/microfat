@@ -793,6 +793,10 @@ func CalculateGOMAXPROCS(quota float64) (int, bool) {
 	if quota <= 0 || math.IsNaN(quota) || math.IsInf(quota, 0) {
 		return 0, false
 	}
+	const maxIntOverflowFloat = float64(uint64(1) << (bits.UintSize - 1))
+	if quota >= maxIntOverflowFloat {
+		return math.MaxInt, true
+	}
 	// Floor rounding to prevent CFS scheduler period oversubscription and latency spikes
 	cpus := max(int(math.Floor(quota)), MinimumCPUs)
 	return cpus, true
@@ -1055,12 +1059,12 @@ func ResolveTuningPlanWithProfile(
 	}
 
 	effectiveLimit, finite := limits.EffectiveMemoryLimit()
-	if finite {
+	if finite && effectiveLimit >= 0 && effectiveLimit < UnlimitedCgroupV1MemoryThreshold {
 		effectiveLimit = RetainedMemoryLimit(effectiveLimit, limits.RetainedExecutableBytes)
 		if memLimit, ok := CalculateGOMEMLIMIT(effectiveLimit, ratio, minHeadroomBytes); ok {
 			plan.GOMEMLIMITBytes = memLimit
 			plan.GOMEMLIMITStr = fmt.Sprintf("%dB", memLimit)
-		} else if effectiveLimit < UnlimitedCgroupV1MemoryThreshold {
+		} else {
 			// A kernel-valid zero boundary, retained-bytes exhaustion, or tiny positive ceiling
 			// whose budget floors to zero requires aggressive memory pacing rather than
 			// silently promoting to an unlimited Go heap budget.

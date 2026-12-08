@@ -7,3 +7,4 @@ internal/sbom/schema/spdx-3.0.1.schema.json whitespace=blank-at-eol,blank-at-eof
 # Exclude large historical benchmark evidence archives from git archive source tarballs.
 benchmarks/testdata/p99-230/*.tar.gz export-ignore
 docs/benchmarks/**/*.tar.gz export-ignore
+experiments/research47/evidence/**/*.json.gz export-ignore

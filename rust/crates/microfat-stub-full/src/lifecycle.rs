@@ -36,31 +36,88 @@ impl Default for LifecycleOptions {
     }
 }
 
+fn is_inplace_mutation(arg1: &[u8]) -> bool {
+    arg1 == b"--microfat:trim" || arg1 == b"--microfat:specialize" || arg1 == b"--microfat:optimize"
+}
+
+fn is_to_mutation_without_inline(arg1: &[u8]) -> bool {
+    arg1 == b"--microfat:trim-to"
+        || arg1 == b"--microfat:specialize-to"
+        || arg1 == b"--microfat:optimize-to"
+}
+
 pub fn parse_lifecycle_options(args: &[&[u8]]) -> Result<LifecycleOptions, String> {
     let mut opts = LifecycleOptions::default();
+    let cmd = args.first().copied().filter(|a| is_image_mutation(a));
+    let allows_positional = cmd.is_some_and(is_to_mutation_without_inline);
+    let mut seen_double_dash = false;
+    let mut positional_count = 0usize;
+
     for (idx, &arg) in args.iter().enumerate() {
-        if idx == 0 && is_image_mutation(arg) {
+        if idx == 0 && cmd.is_some() {
             continue;
         }
-        if let Some(val) = arg.strip_prefix(FLAG_META_POLICY_PREFIX) {
-            let Some(pol) = parse_metadata_policy(val) else {
+        if !seen_double_dash {
+            if arg == b"--" {
+                if !allows_positional {
+                    return Err(String::from(
+                        "unexpected \"--\" argument for lifecycle command",
+                    ));
+                }
+                seen_double_dash = true;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix(FLAG_META_POLICY_PREFIX) {
+                let Some(pol) = parse_metadata_policy(val) else {
+                    return Err(join_strs(&[
+                        "invalid metadata policy \"",
+                        &lossy(val),
+                        "\": expected \"strict\" or \"strip\"",
+                    ]));
+                };
+                opts.policy = pol;
+                opts.explicit_policy = true;
+                continue;
+            }
+            if arg == FLAG_META_POLICY {
+                return Err(String::from(
+                    "missing value for \"--microfat:metadata-policy\": expected \"--microfat:metadata-policy=strict\" or \"--microfat:metadata-policy=strip\"",
+                ));
+            }
+            if arg == FLAG_BREAK_HARDLINKS {
+                opts.break_hardlinks = true;
+                continue;
+            }
+            if arg.starts_with(b"-") {
                 return Err(join_strs(&[
-                    "invalid metadata policy \"",
-                    &lossy(val),
-                    "\": expected \"strict\" or \"strip\"",
+                    "unrecognized lifecycle option \"",
+                    &lossy(arg),
+                    "\"",
                 ]));
-            };
-            opts.policy = pol;
-            opts.explicit_policy = true;
-        } else if arg == FLAG_META_POLICY {
-            return Err(String::from(
-                "missing value for \"--microfat:metadata-policy\": expected \"--microfat:metadata-policy=strict\" or \"--microfat:metadata-policy=strip\"",
-            ));
-        } else if arg == FLAG_BREAK_HARDLINKS {
-            opts.break_hardlinks = true;
-        } else if arg.starts_with(b"--microfat:") {
+            }
+        }
+        if !allows_positional {
+            if let Some(c) = cmd.filter(|a| is_inplace_mutation(a)) {
+                return Err(join_strs(&[
+                    "unexpected argument \"",
+                    &lossy(arg),
+                    "\" for ",
+                    &lossy(c),
+                    "; use ",
+                    &lossy(c),
+                    "-to to write to a destination path",
+                ]));
+            }
             return Err(join_strs(&[
-                "unrecognized lifecycle option \"",
+                "unexpected extra argument \"",
+                &lossy(arg),
+                "\"",
+            ]));
+        }
+        positional_count += 1;
+        if positional_count > 1 {
+            return Err(join_strs(&[
+                "unexpected extra argument \"",
                 &lossy(arg),
                 "\"",
             ]));
@@ -70,9 +127,7 @@ pub fn parse_lifecycle_options(args: &[&[u8]]) -> Result<LifecycleOptions, Strin
 }
 
 pub fn is_image_mutation(arg1: &[u8]) -> bool {
-    arg1 == b"--microfat:trim"
-        || arg1 == b"--microfat:specialize"
-        || arg1 == b"--microfat:optimize"
+    is_inplace_mutation(arg1)
         || is_prefix_or_exact(arg1, b"--microfat:trim-to")
         || is_prefix_or_exact(arg1, b"--microfat:specialize-to")
         || is_prefix_or_exact(arg1, b"--microfat:optimize-to")
@@ -104,6 +159,15 @@ pub fn extract_target_path(
                 " requires a destination path",
             ]));
         }
+        for &arg in rest_args {
+            if !arg.starts_with(b"--microfat:") {
+                return Err(join_strs(&[
+                    "unexpected extra argument \"",
+                    &lossy(arg),
+                    "\"",
+                ]));
+            }
+        }
         return Ok(dest.to_vec());
     }
     if let Some(alias) = alias_flag {
@@ -112,24 +176,55 @@ pub fn extract_target_path(
             if dest.is_empty() {
                 return Err(join_strs(&[&lossy(alias), " requires a destination path"]));
             }
+            for &arg in rest_args {
+                if !arg.starts_with(b"--microfat:") {
+                    return Err(join_strs(&[
+                        "unexpected extra argument \"",
+                        &lossy(arg),
+                        "\"",
+                    ]));
+                }
+            }
             return Ok(dest.to_vec());
         }
     }
+    let mut seen_double_dash = false;
+    let mut found: Option<&[u8]> = None;
     for &arg in rest_args {
-        if !arg.starts_with(b"--microfat:") {
-            if arg.is_empty() {
+        if !seen_double_dash {
+            if arg == b"--" {
+                seen_double_dash = true;
+                continue;
+            }
+            if arg.starts_with(b"--microfat:") {
+                continue;
+            }
+            if arg.starts_with(b"-") {
                 return Err(join_strs(&[
-                    &lossy(primary_flag),
-                    " requires a destination path",
+                    "unrecognized lifecycle option \"",
+                    &lossy(arg),
+                    "\"",
                 ]));
             }
-            return Ok(arg.to_vec());
         }
+        if arg.is_empty() {
+            return Err(join_strs(&[
+                &lossy(primary_flag),
+                " requires a destination path",
+            ]));
+        }
+        if found.is_some() {
+            return Err(join_strs(&[
+                "unexpected extra argument \"",
+                &lossy(arg),
+                "\"",
+            ]));
+        }
+        found = Some(arg);
     }
-    Err(join_strs(&[
-        &lossy(primary_flag),
-        " requires a destination path",
-    ]))
+    found
+        .map(|p| p.to_vec())
+        .ok_or_else(|| join_strs(&[&lossy(primary_flag), " requires a destination path"]))
 }
 
 pub fn clean_posix_path(raw: &[u8]) -> Vec<u8> {
@@ -1039,6 +1134,28 @@ mod tests {
             parse_lifecycle_options(&[b"--microfat:trim-to", b"--microfat:dry-run", b"/tmp/out"])
                 .expect_err("unknown --microfat:* mutation flag must fail");
         assert!(unknown_opt.contains("unrecognized lifecycle option"));
+
+        // In-place mutations must fail closed on stray positional paths or unprefixed flags.
+        let inplace_pos = parse_lifecycle_options(&[b"--microfat:trim", b"/tmp/out"])
+            .expect_err("in-place trim with destination path must fail closed");
+        assert!(inplace_pos.contains("--microfat:trim-to"));
+        assert!(parse_lifecycle_options(&[b"--microfat:optimize", b"/tmp/out"]).is_err());
+        assert!(
+            parse_lifecycle_options(&[b"--microfat:trim", b"--metadata-policy=strip"]).is_err()
+        );
+        assert!(parse_lifecycle_options(&[b"--microfat:trim", b"--", b"/tmp/out"]).is_err());
+
+        // Destination mutations must reject unprefixed flags and extra positionals, while allowing `--`.
+        assert!(parse_lifecycle_options(&[
+            b"--microfat:trim-to",
+            b"--metadata-policy=strip",
+            b"/tmp/out",
+        ])
+        .is_err());
+        assert!(parse_lifecycle_options(&[b"--microfat:trim-to=/tmp/a", b"/tmp/b"]).is_err());
+        assert!(parse_lifecycle_options(&[b"--microfat:trim-to", b"/tmp/a", b"/tmp/b"]).is_err());
+        assert!(parse_lifecycle_options(&[b"--microfat:trim-to", b"--", b"-out.bin"]).is_ok());
+        assert!(parse_lifecycle_options(&[b"--microfat:trim-to", b"--", b"-a", b"-b"]).is_err());
     }
 
     #[test]
@@ -1060,6 +1177,44 @@ mod tests {
         )
         .expect("alias target path");
         assert_eq!(got_alias, b"leading.bin");
+
+        let got_dash = extract_target_path(
+            b"--microfat:trim-to",
+            &[b"--microfat:metadata-policy=strip", b"--", b"-dash.bin"],
+            b"--microfat:trim-to",
+            Some(b"--microfat:specialize-to"),
+        )
+        .expect("dash target after --");
+        assert_eq!(got_dash, b"-dash.bin");
+
+        assert!(extract_target_path(
+            b"--microfat:trim-to",
+            &[b"--metadata-policy=strip", b"/tmp/out"],
+            b"--microfat:trim-to",
+            Some(b"--microfat:specialize-to"),
+        )
+        .is_err());
+        assert!(extract_target_path(
+            b"--microfat:trim-to",
+            &[b"/tmp/a", b"/tmp/b"],
+            b"--microfat:trim-to",
+            Some(b"--microfat:specialize-to"),
+        )
+        .is_err());
+        assert!(extract_target_path(
+            b"--microfat:trim-to=/tmp/a",
+            &[b"/tmp/b"],
+            b"--microfat:trim-to",
+            Some(b"--microfat:specialize-to"),
+        )
+        .is_err());
+        assert!(extract_target_path(
+            b"--microfat:trim-to",
+            &[b"--"],
+            b"--microfat:trim-to",
+            Some(b"--microfat:specialize-to"),
+        )
+        .is_err());
 
         assert!(extract_target_path(
             b"--microfat:trim-to=",

@@ -150,6 +150,11 @@ pub fn open_secure_cache_dir(
     euid: libc::uid_t,
     tighten: bool,
 ) -> Result<Option<OwnedFd>, CacheError> {
+    if dir_bytes.is_empty() || dir_bytes == b"/" {
+        return Err(CacheError::Unsafe(
+            "cache directory cannot be filesystem root",
+        ));
+    }
     let c_dir = bytes_to_cstr(dir_bytes)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let raw_fd = match retry_eintr(|| {
@@ -232,8 +237,41 @@ pub fn open_secure_cache_dir(
     }
 }
 
-fn mkdir_p_0700(dir_bytes: &[u8]) -> i32 {
-    if !dir_bytes.starts_with(b"/") || dir_bytes.contains(&0) {
+fn strip_inherited_special_bits_on_new_dir(c_path: &[u8], euid: libc::uid_t) {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw_fd = match retry_eintr(|| {
+        // SAFETY: `c_path` is a valid NUL-terminated C string.
+        let fd = unsafe { libc::open(c_path.as_ptr().cast(), flags) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(last_errno())
+        }
+    }) {
+        Ok(fd) => fd,
+        Err(_) => return,
+    };
+    let fd = OwnedFd::from_raw(raw_fd);
+    let Some(st) = fstat_fd(fd.as_raw_fd()) else {
+        return;
+    };
+    if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        && st.st_uid == euid
+        && is_unsafe_cache_mode_bits(st.st_mode, UNSAFE_CACHE_MODE_BITS)
+    {
+        let _ = retry_eintr(|| {
+            // SAFETY: open descriptor to newly created own-UID directory; strip inherited S_ISGID.
+            if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } == 0 {
+                Ok(())
+            } else {
+                Err(last_errno())
+            }
+        });
+    }
+}
+
+fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
+    if !dir_bytes.starts_with(b"/") || dir_bytes == b"/" || dir_bytes.contains(&0) {
         return libc::EINVAL;
     }
     let mut cur = Vec::with_capacity(dir_bytes.len() + 1);
@@ -246,7 +284,9 @@ fn mkdir_p_0700(dir_bytes: &[u8]) -> i32 {
         cur.extend_from_slice(comp);
         cur.push(0);
         // SAFETY: `cur` is NUL-terminated; fails cleanly with EEXIST if component exists.
-        if unsafe { libc::mkdir(cur.as_ptr().cast(), 0o700) } != 0 {
+        if unsafe { libc::mkdir(cur.as_ptr().cast(), 0o700) } == 0 {
+            strip_inherited_special_bits_on_new_dir(&cur, euid);
+        } else {
             let err = last_errno();
             if err != libc::EEXIST {
                 last_err = err;
@@ -627,10 +667,27 @@ fn resolve_existing_cache_dir_from_candidates(
 pub fn resolve_or_create_cache_dir_with_path(
     euid: libc::uid_t,
 ) -> Result<(OwnedFd, Vec<u8>), CacheError> {
+    resolve_or_create_cache_dir_with_path_checked(euid, false)
+}
+
+pub fn resolve_or_create_cache_dir_with_path_checked(
+    euid: libc::uid_t,
+    require_utf8: bool,
+) -> Result<(OwnedFd, Vec<u8>), CacheError> {
     let (candidates, explicit) = cache_dir_candidates(euid)?;
     if explicit {
         let dir = candidates.into_iter().next().unwrap_or_default();
-        let mkdir_err = mkdir_p_0700(&dir);
+        if dir.is_empty() || dir == b"/" {
+            return Err(CacheError::Unsafe(
+                "cache directory cannot be filesystem root",
+            ));
+        }
+        if require_utf8 && core::str::from_utf8(&dir).is_err() {
+            return Err(CacheError::Unsafe(
+                "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
+            ));
+        }
+        let mkdir_err = mkdir_p_0700(&dir, euid);
         return match open_secure_cache_dir(&dir, euid, false)? {
             Some(fd) => Ok((fd, dir)),
             None if mkdir_err != 0 => Err(CacheError::Os {
@@ -644,7 +701,16 @@ pub fn resolve_or_create_cache_dir_with_path(
     }
     let mut last_err = CacheError::Unsafe("unable to resolve secure cache directory");
     for dir in candidates {
-        let mkdir_err = mkdir_p_0700(&dir);
+        if dir.is_empty() || dir == b"/" {
+            last_err = CacheError::Unsafe("cache directory cannot be filesystem root");
+            continue;
+        }
+        if require_utf8 && core::str::from_utf8(&dir).is_err() {
+            return Err(CacheError::Unsafe(
+                "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
+            ));
+        }
+        let mkdir_err = mkdir_p_0700(&dir, euid);
         match open_secure_cache_dir(&dir, euid, true) {
             Ok(Some(fd)) => return Ok((fd, dir)),
             Ok(None) if mkdir_err != 0 => {
@@ -1294,6 +1360,34 @@ mod tests {
             euid,
         )
         .is_err());
+
+        // Root directory "/" must always fail closed regardless of UID.
+        assert!(open_secure_cache_dir(b"/", 0, false).is_err());
+        assert!(open_secure_cache_dir(b"/", euid, true).is_err());
+
+        // Creating a fresh cache directory inside a setgid parent strips inherited S_ISGID
+        // while a pre-existing setgid directory still fails closed on tighten=false.
+        let setgid_parent = base.join("setgid-parent");
+        fs::create_dir_all(&setgid_parent).unwrap();
+        fs::set_permissions(&setgid_parent, Permissions::from_mode(0o2700)).unwrap();
+        let fresh_child = setgid_parent.join("fresh-cache");
+        assert_eq!(mkdir_p_0700(fresh_child.as_os_str().as_bytes(), euid), 0);
+        let fresh_fd = open_secure_cache_dir(fresh_child.as_os_str().as_bytes(), euid, false)
+            .expect("newly created dir under setgid parent must pass strict check");
+        assert!(fresh_fd.is_some());
+        drop(fresh_fd);
+
+        let existing_setgid = base.join("preexisting-setgid");
+        fs::create_dir_all(&existing_setgid).unwrap();
+        fs::set_permissions(&existing_setgid, Permissions::from_mode(0o2700)).unwrap();
+        assert_eq!(
+            mkdir_p_0700(existing_setgid.as_os_str().as_bytes(), euid),
+            0
+        );
+        assert!(
+            open_secure_cache_dir(existing_setgid.as_os_str().as_bytes(), euid, false).is_err(),
+            "pre-existing setgid directory must still fail closed on strict check"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

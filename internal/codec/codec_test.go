@@ -714,6 +714,9 @@ func TestValidateCompressionAndValidateLevel(t *testing.T) {
 	require.ErrorIs(t, codec.ValidateCompression("", "zstd:bogus", "fast"), codec.ErrInvalidCompressionLevel)
 	require.ErrorIs(t, codec.ValidateCompression("", codec.AlgorithmNone, "best"), codec.ErrInvalidCompressionLevel)
 	require.ErrorIs(t, codec.ValidateCompression("", codec.AlgorithmLZ4, "bogus"), codec.ErrInvalidCompressionLevel)
+	for _, malformed := range []string{":best", "zstd:", "zstd:   ", "none:", ":   ", "zstd:best:extra"} {
+		require.ErrorIs(t, codec.ValidateCompression("", malformed, ""), codec.ErrUnsupportedCodec, "spec=%q", malformed)
+	}
 
 	require.ErrorIs(t, codec.ValidateLevel(nil, ""), codec.ErrUnsupportedCodec)
 	require.NoError(t, codec.ValidateLevel(dummyValidationCodec{}, "anything"))

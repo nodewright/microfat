@@ -501,7 +501,7 @@ func (idx *Index) ValidateBounds(indexOffset int64) error {
 		return err
 	}
 
-	return idx.validateVariantBounds(indexOffset, lastEnd)
+	return idx.validateVariantBounds(targetArch, indexOffset, lastEnd)
 }
 
 func (idx *Index) validateDictionaryBounds(indexOffset int64) (int64, error) {
@@ -530,14 +530,14 @@ func (idx *Index) validateDictionaryBounds(indexOffset int64) (int64, error) {
 	return lastEnd, nil
 }
 
-func (idx *Index) validateVariantBounds(indexOffset int64, lastEnd int64) error {
+func (idx *Index) validateVariantBounds(targetArch string, indexOffset int64, lastEnd int64) error {
 	seenLevels := make(map[string]struct{}, len(idx.Variants))
 	for i, v := range idx.Variants {
 		if strings.TrimSpace(v.Level) == "" {
 			return fmt.Errorf("%w: variant at index %d has empty level", ErrInvalidVariant, i)
 		}
 		normLevel := NormalizeVariant(v.Level)
-		if v.Level != normLevel || microarch.Rank(idx.TargetArch, normLevel) <= 0 {
+		if v.Level != normLevel || microarch.Rank(targetArch, normLevel) <= 0 {
 			return fmt.Errorf("%w: variant %q is not a canonical tier for target arch %q", ErrInvalidVariant, v.Level, idx.TargetArch)
 		}
 		if _, exists := seenLevels[normLevel]; exists {
@@ -1168,11 +1168,17 @@ func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) 
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		candidates = append(candidates, filepath.Join(xdg, "microfat"))
 	} else if userHomeDirFunc != nil {
-		if home, err := userHomeDirFunc(); err == nil && home != "" {
-			candidates = append(candidates, filepath.Join(home, ".cache", "microfat"))
+		if home, err := userHomeDirFunc(); err == nil {
+			if trimmedHome := strings.TrimSpace(home); trimmedHome != "" && filepath.IsAbs(trimmedHome) {
+				candidates = append(candidates, filepath.Join(trimmedHome, ".cache", "microfat"))
+			}
 		}
 	}
-	candidates = append(candidates, filepath.Join(os.TempDir(), fmt.Sprintf(".microfat-%d", geteuidFunc())))
+	tmpRoot := strings.TrimSpace(os.TempDir())
+	if tmpRoot == "" || !filepath.IsAbs(tmpRoot) {
+		tmpRoot = "/tmp"
+	}
+	candidates = append(candidates, filepath.Join(tmpRoot, fmt.Sprintf(".microfat-%d", geteuidFunc())))
 
 	var attempted []string
 	seen := make(map[string]bool, len(candidates))
@@ -1216,10 +1222,7 @@ func prepareCacheDir(dir string, materialize bool) error {
 	if !materialize {
 		return nil
 	}
-	// Cache paths intentionally come from the caller or environment of the non-elevated process.
-	// On Unix, callers validate the no-follow directory descriptor, ownership and permissions before cache use.
-	// #nosec G703 -- caller-selected cache location; private creation followed by descriptor validation.
-	return os.MkdirAll(dir, PrivateCacheDirMode)
+	return prepareCacheDirPlatform(dir)
 }
 
 // ResolveExistingCacheDir is the read-only counterpart of ResolveCacheDir.

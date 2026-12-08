@@ -46,7 +46,10 @@ func CleanEnvironment(environment []string) []string {
 	result := make([]string, 0, len(environment))
 	for _, entry := range environment {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(key, "MICROFAT_") || key == "GOGC" || key == "GOMEMLIMIT" || key == "GOMAXPROCS" {
+		if strings.HasPrefix(key, "MICROFAT_") ||
+			strings.HasPrefix(key, "COSIGN_") ||
+			strings.HasPrefix(key, "SIGSTORE_") ||
+			key == "GOGC" || key == "GOMEMLIMIT" || key == "GOMAXPROCS" {
 			continue
 		}
 		result = append(result, entry)

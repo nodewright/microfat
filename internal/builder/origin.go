@@ -28,6 +28,14 @@ var (
 	resolveCacheDirFDFunc = func(string) (int, string, error) { return -1, defaultResolveCacheDir(), nil }
 )
 
+func normalizedTmpRoot() string {
+	tmpRoot := strings.TrimSpace(os.TempDir())
+	if tmpRoot == "" || !filepath.IsAbs(tmpRoot) {
+		return "/tmp"
+	}
+	return tmpRoot
+}
+
 func defaultResolveCacheDir() string {
 	if envDir := strings.TrimSpace(os.Getenv(format.EnvCacheDir)); envDir != "" {
 		return envDir
@@ -35,10 +43,12 @@ func defaultResolveCacheDir() string {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		return filepath.Join(xdg, "microfat")
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".cache", "microfat")
+	if home, err := os.UserHomeDir(); err == nil {
+		if trimmedHome := strings.TrimSpace(home); trimmedHome != "" && filepath.IsAbs(trimmedHome) {
+			return filepath.Join(trimmedHome, ".cache", "microfat")
+		}
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf(".microfat-%d", os.Geteuid()))
+	return filepath.Join(normalizedTmpRoot(), fmt.Sprintf(".microfat-%d", os.Geteuid()))
 }
 
 func defaultReadAndHashProcSelfExe() (int64, string, error) {
@@ -137,10 +147,12 @@ func getCandidateCacheRoots() []string {
 	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		roots = append(roots, filepath.Join(xdg, "microfat"))
-	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
-		roots = append(roots, filepath.Join(home, ".cache", "microfat"))
+	} else if home, err := os.UserHomeDir(); err == nil {
+		if trimmedHome := strings.TrimSpace(home); trimmedHome != "" && filepath.IsAbs(trimmedHome) {
+			roots = append(roots, filepath.Join(trimmedHome, ".cache", "microfat"))
+		}
 	}
-	roots = append(roots, filepath.Join(os.TempDir(), fmt.Sprintf(".microfat-%d", os.Geteuid())))
+	roots = append(roots, filepath.Join(normalizedTmpRoot(), fmt.Sprintf(".microfat-%d", os.Geteuid())))
 	return roots
 }
 

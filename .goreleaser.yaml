@@ -3,6 +3,10 @@ version: 2
 
 project_name: microfat
 
+before:
+  hooks:
+    - sh -c 'rm -f -- dist/*/*.ready'
+
 builds:
   - id: microfat-installer
     main: ./cmd/microfat-install

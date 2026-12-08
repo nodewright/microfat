@@ -120,8 +120,12 @@ func slsaExpectedSubjects(distDir, version string, verified map[string]string) (
 		return nil, fmt.Errorf("invalid OpenVEX advisory size or mode: %s", vexName)
 	}
 	hash := sha256.New()
-	if _, err := io.Copy(hash, io.LimitReader(file, maxSLSABundleBytes)); err != nil {
+	n, err := io.Copy(hash, io.LimitReader(file, maxSLSABundleBytes+1))
+	if err != nil {
 		return nil, fmt.Errorf("hashing OpenVEX advisory %s: %w", vexName, err)
+	}
+	if n > maxSLSABundleBytes {
+		return nil, fmt.Errorf("invalid OpenVEX advisory size or mode: %s", vexName)
 	}
 	expected[vexName] = hex.EncodeToString(hash.Sum(nil))
 	return expected, nil

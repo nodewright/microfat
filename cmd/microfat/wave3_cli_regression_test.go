@@ -131,9 +131,11 @@ func TestTrimPrewarmExtractRejectEmptyAndForeignLevelsAndConflicts(t *testing.T)
 	t.Parallel()
 
 	const (
-		cmdTrim      = "trim"
-		cmdExtract   = "extract"
-		flagMaxLevel = "--max-level"
+		cmdTrim             = "trim"
+		cmdExtract          = "extract"
+		flagMaxLevel        = "--max-level"
+		flagPolicy          = "--policy"
+		flagDisableVariants = "--disable-variants"
 	)
 	blankSpaces := strings.Repeat(" ", 3)
 
@@ -151,8 +153,16 @@ func TestTrimPrewarmExtractRejectEmptyAndForeignLevelsAndConflicts(t *testing.T)
 		{cmdTrim, flagMaxLevel, "amd64_", fatPath},
 		{cmdTrim, flagMaxLevel, "arm64_v3", fatPath},
 		{cmdTrim, flagLevel, "v1", flagMaxLevel, "v3", fatPath},
-		{cmdTrim, flagLevel, "v1", "--disable-variants", "v3", fatPath},
-		{cmdTrim, flagLevel, "v1", "--policy", "safe-avx512", fatPath},
+		{cmdTrim, flagLevel, "v1", flagDisableVariants, "v3", fatPath},
+		{cmdTrim, flagLevel, "v1", flagPolicy, "safe_avx512", fatPath},
+		{cmdTrim, flagPolicy, "", fatPath},
+		{cmdTrim, flagPolicy, "unknown-policy", fatPath},
+		{cmdTrim, flagPolicy, "safe-avx512", fatPath},
+		{cmdTrim, flagDisableVariants, "", fatPath},
+		{cmdTrim, flagDisableVariants, "v3,", fatPath},
+		{cmdTrim, flagDisableVariants, "unknown-tier", fatPath},
+		{cmdTrim, flagDisableVariants, "arm64_v3", fatPath},
+		{cmdTrim, flagOutput, "", fatPath},
 	}
 	for _, args := range badTrimArgs {
 		cmd := newRootCmd()
@@ -165,6 +175,11 @@ func TestTrimPrewarmExtractRejectEmptyAndForeignLevelsAndConflicts(t *testing.T)
 
 	cacheDir := filepath.Join(work, "cache")
 	require.NoError(t, os.MkdirAll(cacheDir, 0o700))
+	cmdEmptyCache := newRootCmd()
+	cmdEmptyCache.SetOut(io.Discard)
+	cmdEmptyCache.SetErr(io.Discard)
+	cmdEmptyCache.SetArgs([]string{"prewarm", flagCacheDir, "", fatPath})
+	require.Error(t, cmdEmptyCache.Execute(), "prewarm must reject empty --cache-dir")
 	for _, badLevel := range []string{"", blankSpaces, "amd64_", "arm64_v3"} {
 		cmd := newRootCmd()
 		cmd.SetOut(io.Discard)
@@ -262,6 +277,8 @@ func TestSBOMCLISupplierFlagsAndValidation(t *testing.T) {
 		{cmdSBOM, fatPath, flagSupplierURL, ""},
 		{cmdSBOM, fatPath, flagSupplierURL, "ftp://acme.example"},
 		{cmdSBOM, fatPath, flagSupplierURL, "not-a-url"},
+		{cmdSBOM, fatPath, flagSupplierURL, "https://:443"},
+		{cmdSBOM, fatPath, flagSupplierURL, "https://acme.example/my org"},
 	} {
 		cmd := newRootCmd()
 		cmd.SetOut(io.Discard)
@@ -269,4 +286,27 @@ func TestSBOMCLISupplierFlagsAndValidation(t *testing.T) {
 		cmd.SetArgs(badArgs)
 		require.Error(t, cmd.Execute(), "expected validation failure for %v", badArgs)
 	}
+}
+
+func TestTrimCLIExplicitMaxLevelOverridesAmbientForceLevel(t *testing.T) {
+	work := t.TempDir()
+	fatPath, _, _, _ := packSupplyChainFixture(t, work, format.FormatVersion2)
+	outPath := filepath.Join(work, "trimmed.fat")
+
+	// Ambient MICROFAT_FORCE_LEVEL must not override explicit --max-level on microfat trim.
+	t.Setenv("MICROFAT_FORCE_LEVEL", "v3")
+	cmd := newRootCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"trim", "--max-level", "v1", flagOutput, outPath, fatPath})
+	require.NoError(t, cmd.Execute())
+
+	f, err := os.Open(outPath)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	require.NoError(t, err)
+	idx, err := format.ReadTrailerAndIndex(f, st.Size())
+	require.NoError(t, err)
+	require.Equal(t, []string{"v1"}, idx.VariantLevels())
 }

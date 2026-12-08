@@ -208,6 +208,40 @@ func TestPrewarmAndLauncherCacheDirParity(t *testing.T) {
 				require.NoError(t, runErr2, "ws-only run failed: stdout=%s stderr=%s", pOut2, pErr2)
 				assert.Equal(t, execModeCache, parseDispatchExecMode(t, pErr2), "whitespace-only env vars must hit home cache")
 			})
+
+			t.Run("SetgidParentCacheDirParity", func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				home := filepath.Join(root, "home")
+				tmp := filepath.Join(root, "tmp")
+				work := filepath.Join(root, "work")
+				setgidParent := filepath.Join(root, "setgid-parent")
+				require.NoError(t, os.MkdirAll(home, privateDirPerm))
+				require.NoError(t, os.MkdirAll(tmp, privateDirPerm))
+				require.NoError(t, os.MkdirAll(work, privateDirPerm))
+				require.NoError(t, os.MkdirAll(setgidParent, privateDirPerm))
+				require.NoError(t, os.Chmod(setgidParent, os.ModeSetgid|privateDirPerm))
+
+				cacheDir := filepath.Join(setgidParent, "cache")
+				env := baseEnv(home, tmp, "MICROFAT_CACHE_DIR="+cacheDir)
+				out, stderr, err := runCmdInDir(t, work, env, cliPath, "prewarm", bundlePath, "--json")
+				require.NoError(t, err, "prewarm under setgid parent failed: stdout=%s stderr=%s", out, stderr)
+
+				runEnv := append(append([]string{}, env...), "MICROFAT_EXEC_MODE=auto", "MICROFAT_LOG=json")
+				pOut, pErr, runErr := runCmdInDir(t, work, runEnv, bundlePath)
+				require.NoError(t, runErr, "auto dispatch under setgid parent failed: stdout=%s stderr=%s", pOut, pErr)
+				assert.Equal(t, execModeCache, parseDispatchExecMode(t, pErr), "prewarmed cache under setgid parent must hit cache")
+
+				// Pre-existing setgid directory must fail closed in both Go prewarm and Rust launcher.
+				existingSetgid := filepath.Join(root, "existing-setgid")
+				require.NoError(t, os.MkdirAll(existingSetgid, privateDirPerm))
+				require.NoError(t, os.Chmod(existingSetgid, os.ModeSetgid|privateDirPerm))
+				badEnv := baseEnv(home, tmp, "MICROFAT_CACHE_DIR="+existingSetgid)
+				_, _, prewarmErr := runCmdInDir(t, work, badEnv, cliPath, "prewarm", bundlePath)
+				require.Error(t, prewarmErr, "pre-existing setgid explicit cache dir must fail closed in Go prewarm")
+				_, _, cacheRunErr := runCmdInDir(t, work, append(badEnv, "MICROFAT_EXEC_MODE=cache"), bundlePath)
+				require.Error(t, cacheRunErr, "pre-existing setgid explicit cache dir must fail closed in Rust launcher")
+			})
 		})
 	}
 }

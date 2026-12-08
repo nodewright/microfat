@@ -9,7 +9,7 @@ use microfat_stub_core::microarch::{parse_normalized_level_rank, TargetArch};
 use microfat_stub_core::policy::{encode_hex_sha256, format_u64_decimal};
 use microfat_stub_runtime::cache::{
     inspect_cache_entry_at_fd, materialize_and_open_in_dir_fd,
-    resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path,
+    resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path_checked,
     validate_cache_entry_at_fd, CacheVerifyStatus,
 };
 use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
@@ -24,7 +24,6 @@ use microfat_stub_runtime::telemetry::{
 
 use crate::{ParsedFullIndex, VariantRef};
 
-const FLAG_PREWARM: &[u8] = b"--microfat:prewarm";
 const FLAG_PREWARM_EQ: &[u8] = b"--microfat:prewarm=";
 
 pub struct PrewarmResultItem<'a> {
@@ -90,11 +89,13 @@ pub fn parse_prewarm_args(
     let mut verify_only = initial_verify;
 
     if let Some(val) = arg1.strip_prefix(FLAG_PREWARM_EQ) {
+        let mut saw_token = false;
         for raw_tok in val.split(|&b| b == b',') {
             let tok = microfat_stub_core::lifecycle::trim_ascii_ws(raw_tok);
             if tok.is_empty() {
                 continue;
             }
+            saw_token = true;
             if tok.eq_ignore_ascii_case(b"verify") {
                 verify_only = true;
             } else if tok.eq_ignore_ascii_case(b"all") {
@@ -113,6 +114,11 @@ pub fn parse_prewarm_args(
                 };
                 push_unique(&mut target_indices, idx);
             }
+        }
+        if !saw_token {
+            return Err(String::from(
+                "--microfat:prewarm= requires a non-empty variant level or directive",
+            ));
         }
     }
 
@@ -285,8 +291,7 @@ pub fn run_prewarm(
     rest_args: &[&[u8]],
 ) -> Result<(), String> {
     let initial_json = arg1.ends_with(b"=json") || crate::info::has_json_flag(rest_args);
-    let initial_verify =
-        arg1 == FLAG_PREWARM && has_verify_flag(rest_args) || has_verify_flag(rest_args);
+    let initial_verify = has_verify_flag(rest_args);
     let (targets, json_output, verify_only) = parse_prewarm_args(
         arg1,
         rest_args,
@@ -383,7 +388,22 @@ pub fn run_prewarm(
     }
 
     check_prewarm_admission(index, &targets)?;
-    let (dir_fd, cache_dir) = resolve_or_create_cache_dir_with_path(euid)
+    if emit_json {
+        if core::str::from_utf8(index.app_name()).is_err() {
+            return Err(String::from(
+                "cannot encode non-UTF-8 app name in prewarm JSON output: /app_name",
+            ));
+        }
+        for &idx in &targets {
+            let s = index.variant_summary(idx);
+            if core::str::from_utf8(s.level).is_err() {
+                return Err(String::from(
+                    "cannot encode non-UTF-8 variant level in prewarm JSON output: /results/level",
+                ));
+            }
+        }
+    }
+    let (dir_fd, cache_dir) = resolve_or_create_cache_dir_with_path_checked(euid, emit_json)
         .map_err(|err| crate::join_strs(&["resolving cache directory: ", err.msg()]))?;
     if emit_json && core::str::from_utf8(&cache_dir).is_err() {
         return Err(String::from(
@@ -742,5 +762,31 @@ mod tests {
         let err = format_prewarm_json(b"demo", bad_dir, &[bad_item])
             .expect_err("non-UTF-8 cache_dir must fail closed");
         assert!(err.contains("/cache_dir"));
+
+        // Empty --microfat:prewarm= and comma-only --microfat:prewarm=, must fail closed.
+        let empty_v2 = ParsedFullIndex::V2 {
+            header: V2Header {
+                version: 2,
+                app_name: b"demo",
+                target_os: b"linux",
+                target_arch: b"amd64",
+                created_unix: 0,
+                dict: None,
+                variant_count: 0,
+            },
+            variants: Vec::new(),
+        };
+        assert!(
+            parse_prewarm_args(b"--microfat:prewarm=", &[], &empty_v2, None, false, false).is_err()
+        );
+        assert!(parse_prewarm_args(
+            b"--microfat:prewarm= , ",
+            &[],
+            &empty_v2,
+            None,
+            false,
+            false
+        )
+        .is_err());
     }
 }

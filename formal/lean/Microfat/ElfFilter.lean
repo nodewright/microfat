@@ -1,5 +1,6 @@
 /-
-Reversible ELF machine-code filters for Format v3 compression research (`experiments/v3lab/compress/`):
+Reversible ELF machine-code filters for Format v3 (`internal/format/` and
+`rust/crates/microfat-stub-core/src/elffilter.rs`):
 1. ARM64 32-bit instruction filter (`BL`, `B`, `ADRP`) over 4-byte little-endian streams.
 2. x86-64 variable-stride `BCJ+RIP` byte-stream filter (`E8 CALL`, `E9 JMP`, `0F 8x Jcc`,
    `48/4C {8D,8B,89} ModRM(rip)`).

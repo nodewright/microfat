@@ -129,4 +129,19 @@ func TestPreflightWithLimitRejectsDecompressionBombAndOversizedTrailer(t *testin
 		err = preflightWithLimit(archivePath, 2048)
 		require.ErrorContains(t, err, "trailer exceeds limit")
 	})
+
+	t.Run("RejectsSymlinksInTrustHelpers", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real")
+		linkFile := filepath.Join(dir, "link")
+		require.NoError(t, os.WriteFile(realFile, []byte("payload"), 0o600))
+		require.NoError(t, os.Symlink(realFile, linkFile))
+
+		require.Error(t, lowercaseChecksums(linkFile))
+		require.Error(t, releaseSchema(linkFile, "0.5.1"))
+		_, err := Digest(linkFile)
+		require.Error(t, err)
+		require.Error(t, preflightWithLimit(linkFile, 4096))
+	})
 }

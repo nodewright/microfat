@@ -7,7 +7,7 @@ import Microfat.ElfFilter
 /-!
 Canonical cross-language conformance test vector generator.
 Executes verified Lean 4 specification functions and emits deterministic JSON
-for execution by Go (`internal/conformance`) and Rust (`tests/conformance.rs`).
+for execution by Go (`internal/conformance`) and Rust (`rust/crates/microfat-stub-core/src/conformance_tests.rs`).
 -/
 
 open Microfat.FormatV2

@@ -128,6 +128,9 @@ func TestCleanEnvironmentNeverReturnsNil(t *testing.T) {
 			input: []string{
 				"MICROFAT_CACHE_DIR=/tmp/evil",
 				"MICROFAT_EXEC_MODE=cache",
+				"COSIGN_EXPERIMENTAL=1",
+				"SIGSTORE_ROOT_FILE=/tmp/rogue-root.json",
+				"SIGSTORE_TUF_ROOT=/tmp/rogue-tuf",
 				"GOGC=off",
 				"GOMEMLIMIT=1GiB",
 				"GOMAXPROCS=1",
@@ -143,15 +146,22 @@ func TestCleanEnvironmentNeverReturnsNil(t *testing.T) {
 	}
 
 	// Verify end-to-end that passing CleanEnvironment of all-blocked vars to ExecuteProcess
-	// does not leak ambient parent MICROFAT_* variables to the child process.
+	// does not leak ambient parent MICROFAT_*, COSIGN_*, or SIGSTORE_* variables to the child process.
 	t.Setenv("MICROFAT_TEST_ENV_LEAK", "leaked")
+	t.Setenv("SIGSTORE_ROOT_FILE", "/tmp/rogue-root.json")
+	t.Setenv("COSIGN_EXPERIMENTAL", "1")
 	res, err := ExecuteProcess(t.Context(), process.Spec{
 		Path: "/bin/sh",
-		Args: []string{"-c", `test -z "${MICROFAT_TEST_ENV_LEAK:-}"`},
-		Env:  CleanEnvironment([]string{"MICROFAT_TEST_ENV_LEAK=leaked", "GOGC=off"}),
+		Args: []string{"-c", `test -z "${MICROFAT_TEST_ENV_LEAK:-}" && test -z "${SIGSTORE_ROOT_FILE:-}" && test -z "${COSIGN_EXPERIMENTAL:-}"`},
+		Env: CleanEnvironment([]string{
+			"MICROFAT_TEST_ENV_LEAK=leaked",
+			"SIGSTORE_ROOT_FILE=/tmp/rogue-root.json",
+			"COSIGN_EXPERIMENTAL=1",
+			"GOGC=off",
+		}),
 	})
 	require.NoError(t, err)
-	require.Equal(t, 0, res.ExitCode, "child process inherited ambient MICROFAT_TEST_ENV_LEAK from parent environment")
+	require.Equal(t, 0, res.ExitCode, "child process inherited ambient filtered variables from parent environment")
 }
 
 func makeArchive(t *testing.T, options Options, entries []*tar.Header) {

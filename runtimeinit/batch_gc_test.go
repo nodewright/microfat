@@ -71,6 +71,8 @@ func TestBatchGCEffectiveRuntimeCeiling(t *testing.T) {
 				}
 				if tc.wantSkip {
 					require.Contains(t, result.SkippedReason, "no finite effective memory ceiling")
+				} else if !tc.dryRun {
+					require.Empty(t, result.SkippedReason, "explicit or applied GC must not retain stale skip reason")
 				}
 				if tc.dryRun {
 					require.EqualValues(t, -1, *mem)
