@@ -134,6 +134,7 @@
         '/^examples\\/runtimeinfo\\/(prometheus|opentelemetry)\\/go\\.mod$/',
         '/^benchmarks\\/testdata\\/go\\.mod$/',
         '/^docs\\/benchmarks\\/go\\.mod$/',
+        '/^experiments\\/research47\\/evidence\\/go\\.mod$/',
         '/^site\\/go\\.mod$/',
       ],
       matchStrings: ['(?:^|\\n)go (?<currentValue>\\d+\\.\\d+\\.\\d+)(?:\\r?\\n|$)'],

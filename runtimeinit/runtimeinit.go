@@ -247,11 +247,14 @@ func resolveGOGCPlan(cfg *config, activeProfile Profile, activeLiveHeap int64, p
 	if cfg.explicitGOGC != nil {
 		plan.GOGC = *cfg.explicitGOGC
 		plan.GOGCApplied = true
+		plan.GOGCSkippedReason = ""
 		if plan.GOGC == cgroup.DefaultBatchETLGOGC {
 			plan.GOGCStr = "off"
 		} else {
 			plan.GOGCStr = strconv.Itoa(plan.GOGC)
 		}
+	} else if getenvFunc("GOGC") != "" {
+		plan.GOGCSkippedReason = ""
 	}
 
 }

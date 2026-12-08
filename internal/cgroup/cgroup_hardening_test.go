@@ -1,6 +1,7 @@
 package cgroup
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -177,4 +178,30 @@ func TestReadCgroupV1CPU_StrictIntegerAndMissingPeriodFailsClosed(t *testing.T) 
 			require.ErrorIs(t, err, ErrCgroupLimitCorrupted)
 		})
 	}
+}
+
+func TestCalculateGOMAXPROCSAndUnlimitedThresholdRetainedSafety(t *testing.T) {
+	t.Parallel()
+
+	// Extreme valid int64 CPU quota (MaxInt64/1 -> float64 rounds up to 2^63) must saturate, never wrap negative.
+	cpus, ok := CalculateGOMAXPROCS(float64(math.MaxInt64))
+	require.True(t, ok)
+	assert.Equal(t, math.MaxInt, cpus)
+
+	// Cgroup v2 limit at UNLIMITED_CGROUP_V1_THRESHOLD (1 PiB) with memfd retained bytes must remain unlimited.
+	plan := ResolveTuningPlanWithProfile(
+		Limits{
+			CgroupVersion:           VersionV2,
+			MemoryLimitBytes:        UnlimitedCgroupV1MemoryThreshold,
+			MemoryLimitFinite:       true,
+			RetainedExecutableBytes: 32 << 20,
+		},
+		"",
+		DefaultMemoryRatio,
+		DefaultMinHeadroomBytes,
+		GCProfileDefault,
+		0,
+	)
+	assert.Empty(t, plan.GOMEMLIMITStr)
+	assert.Zero(t, plan.GOMEMLIMITBytes)
 }

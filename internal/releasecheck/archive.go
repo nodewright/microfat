@@ -19,6 +19,7 @@ import (
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/inputfile"
 )
 
 const (
@@ -180,10 +181,22 @@ func extractArchiveFileToDisk(tr io.Reader, hdr *tar.Header, destPath string, is
 	return ef, nil
 }
 
+func validateTarHeaderType(hdr *tar.Header, cleanName string) (skip bool, err error) {
+	if hdr.Typeflag != tar.TypeDir && hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		return false, fmt.Errorf("unsupported entry type %v for %s", hdr.Typeflag, hdr.Name)
+	}
+	if cleanName == "" {
+		if hdr.Typeflag != tar.TypeDir || hdr.Size != 0 {
+			return false, fmt.Errorf("unsupported root archive entry %q of type %v", hdr.Name, hdr.Typeflag)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // ValidateArchive safely preflights, extracts, and validates an archive according to the contract.
 func ValidateArchive(archivePath, expectedArch string, contract *ReleaseContract) (*ArchiveFacts, error) {
-	// #nosec G304 -- archivePath provided by caller
-	af, err := os.Open(archivePath)
+	af, _, err := inputfile.OpenRegularNoFollow(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening archive: %w", err)
 	}
@@ -274,7 +287,11 @@ func processArchiveEntries(tr *tar.Reader, stagingDir string, facts *ArchiveFact
 		if err != nil {
 			return err
 		}
-		if cleanName == "" {
+		skip, err := validateTarHeaderType(hdr, cleanName)
+		if err != nil {
+			return err
+		}
+		if skip {
 			continue
 		}
 
@@ -464,8 +481,7 @@ func decompressAndVerifyVariants(f *os.File, idx *format.Index, expectedTiers []
 
 // ExtractArchiveSafely preflights and safely extracts an archive to targetDir.
 func ExtractArchiveSafely(archivePath, targetDir string) error {
-	// #nosec G304 -- archivePath provided by caller
-	af, err := os.Open(archivePath)
+	af, _, err := inputfile.OpenRegularNoFollow(archivePath)
 	if err != nil {
 		return fmt.Errorf("opening archive %s: %w", archivePath, err)
 	}
@@ -500,7 +516,11 @@ func ExtractArchiveSafely(archivePath, targetDir string) error {
 		if err != nil {
 			return err
 		}
-		if cleanName == "" {
+		skip, err := validateTarHeaderType(hdr, cleanName)
+		if err != nil {
+			return err
+		}
+		if skip {
 			continue
 		}
 
@@ -539,8 +559,7 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 		return fmt.Errorf("invalid target name: %q", targetName)
 	}
 
-	// #nosec G304 -- archivePath provided by caller
-	af, err := os.Open(archivePath)
+	af, _, err := inputfile.OpenRegularNoFollow(archivePath)
 	if err != nil {
 		return err
 	}
@@ -576,7 +595,11 @@ func ExtractFileFromArchive(archivePath, targetName, destPath string) error {
 		if err != nil {
 			return err
 		}
-		if cleanName == "" {
+		skip, err := validateTarHeaderType(hdr, cleanName)
+		if err != nil {
+			return err
+		}
+		if skip {
 			continue
 		}
 

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/releasecheck"
 	"github.com/nodewright/microfat/internal/sbom"
 )
@@ -87,8 +88,10 @@ func Authenticate(options Options, runner Runner) (map[string]string, error) {
 	return verified, nil
 }
 
+const maxChecksumFileBytes = 1024 * 1024
+
 func lowercaseChecksums(filename string) error {
-	data, err := os.ReadFile(filename) // #nosec G304 -- requested release's signed checksum file.
+	data, err := readRegularBoundedFile(filename, maxChecksumFileBytes)
 	if err != nil {
 		return err
 	}
@@ -106,7 +109,7 @@ func lowercaseChecksums(filename string) error {
 }
 
 func releaseSchema(filename, version string) error {
-	data, err := os.ReadFile(filename) // #nosec G304 -- checksum-verified SBOM input.
+	data, err := readRegularBoundedFile(filename, sbom.MaxDocumentBytes)
 	if err != nil {
 		return err
 	}
@@ -128,7 +131,7 @@ func releaseSchema(filename, version string) error {
 }
 
 func Digest(filename string) (string, error) {
-	file, err := os.Open(filename) // #nosec G304 -- explicitly selected audit artifact.
+	file, _, err := inputfile.OpenRegularNoFollow(filename)
 	if err != nil {
 		return "", err
 	}
@@ -190,7 +193,7 @@ func preflight(filename string) error {
 }
 
 func preflightWithLimit(filename string, maxDecompressedBytes int64) error {
-	file, err := os.Open(filename) // #nosec G304 -- authenticated archive selected for this native audit.
+	file, _, err := inputfile.OpenRegularNoFollow(filename)
 	if err != nil {
 		return err
 	}

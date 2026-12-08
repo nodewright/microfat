@@ -112,6 +112,19 @@ impl HostCaps {
             HostCaps::Arm64(_) => b"arm64",
         }
     }
+
+    pub const fn max_rank(self) -> u8 {
+        match self {
+            HostCaps::Amd64(r) => r,
+            HostCaps::Arm64(mask) => {
+                if mask == 0 {
+                    0
+                } else {
+                    80 + (15 - mask.leading_zeros() as u8)
+                }
+            }
+        }
+    }
 }
 
 /// 21-bit feature mask identical in semantics to `internal/microarch.X86Features`.
@@ -645,6 +658,9 @@ mod tests {
         assert_eq!(amd64_level_str(5), None);
         assert_eq!(HostCaps::Amd64(2).target_arch(), TargetArch::Amd64);
         assert_eq!(HostCaps::Arm64(1).target_arch(), TargetArch::Arm64);
+        assert_eq!(HostCaps::Amd64(3).max_rank(), 3);
+        assert_eq!(HostCaps::Arm64(0).max_rank(), 0);
+        assert_eq!(HostCaps::Arm64(ARM_LVL_V9_0).max_rank(), 90);
 
         assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b""), 0);
         assert_eq!(parse_normalized_level_rank(TargetArch::Amd64, b"  "), 0);

@@ -394,18 +394,17 @@ mod parsers_and_policy {
         }
         let mut i = 0usize;
         let mut digits = 0usize;
-        let mut whole: u64 = 0;
-        let mut seen_dot = false;
+        let mut dot_idx: Option<usize> = None;
         while i < s.len() {
             let b = s[i];
             if b.is_ascii_digit() {
                 digits += 1;
-                if !seen_dot {
-                    whole = whole.checked_mul(10)?.checked_add((b - b'0') as u64)?;
-                }
                 i += 1;
-            } else if b == b'.' && !seen_dot {
-                seen_dot = true;
+            } else if b == b'.' {
+                if dot_idx.is_some() {
+                    return None;
+                }
+                dot_idx = Some(i);
                 i += 1;
             } else {
                 break;
@@ -414,6 +413,10 @@ mod parsers_and_policy {
         if digits == 0 {
             return None;
         }
+        let (whole_slice, frac_slice) = match dot_idx {
+            None => (&s[..i], &[][..]),
+            Some(dot) => (&s[..dot], &s[dot + 1..i]),
+        };
         let unit = trim_ascii_ws(&s[i..]);
         let mult: u64 = if unit.is_empty()
             || unit.eq_ignore_ascii_case(b"b")
@@ -444,8 +447,51 @@ mod parsers_and_policy {
         } else {
             return None;
         };
-        let bytes = whole.checked_mul(mult)?;
-        u64_to_i64(bytes)
+
+        const MAX_I64: u64 = i64::MAX as u64;
+        let max_whole = MAX_I64 / mult;
+        let mut whole: u64 = 0;
+        for &b in whole_slice {
+            let d = (b - b'0') as u64;
+            if whole > max_whole / 10 || (whole == max_whole / 10 && d > max_whole % 10) {
+                return None;
+            }
+            whole = whole * 10 + d;
+        }
+        let whole_bytes = whole * mult;
+
+        let mut frac_carry: u64 = 0;
+        let mut first_frac_digit: u64 = 0;
+        let mut has_nonzero_frac = false;
+        let mut j = frac_slice.len();
+        while j > 0 {
+            j -= 1;
+            let d = (frac_slice[j] - b'0') as u64;
+            // d <= 9, mult <= 1<<40, frac_carry < mult => v < 10 * (1<<40) << u64::MAX.
+            let v = d * mult + frac_carry;
+            let rem = v % 10;
+            frac_carry = v / 10;
+            if rem != 0 {
+                has_nonzero_frac = true;
+            }
+            first_frac_digit = rem;
+        }
+
+        let remaining = MAX_I64 - whole_bytes;
+        if frac_carry > remaining {
+            return None;
+        }
+        let mut integral_bytes = whole_bytes + frac_carry;
+        if integral_bytes == MAX_I64 && has_nonzero_frac {
+            return None;
+        }
+        if first_frac_digit >= 5 {
+            if integral_bytes >= MAX_I64 {
+                return None;
+            }
+            integral_bytes += 1;
+        }
+        Some(integral_bytes as i64)
     }
 
     pub fn parse_runtime_memory_limit(raw: &[u8]) -> Option<i64> {
@@ -1162,7 +1208,16 @@ mod tests {
 
         assert_eq!(parse_byte_size_i64(b"   "), None);
         assert_eq!(parse_byte_size_i64(b"abc"), None);
-        assert_eq!(parse_byte_size_i64(b"1.5MiB"), Some(1024 * 1024));
+        assert_eq!(parse_byte_size_i64(b"1.5.5MiB"), None);
+        assert_eq!(parse_byte_size_i64(b"1.5MiB"), Some(1_572_864));
+        assert_eq!(parse_byte_size_i64(b"0.5GiB"), Some(536_870_912));
+        assert_eq!(parse_byte_size_i64(b"1.5GiB"), Some(1_610_612_736));
+        assert_eq!(parse_byte_size_i64(b".5KiB"), Some(512));
+        assert_eq!(parse_byte_size_i64(b"0.5B"), Some(1));
+        assert_eq!(parse_byte_size_i64(b"0.4B"), Some(0));
+        assert_eq!(parse_byte_size_i64(b"9223372036854775807.5B"), None);
+        assert_eq!(parse_byte_size_i64(b"9223372036854775807.1B"), None);
+        assert_eq!(parse_byte_size_i64(b"9223372036854775808B"), None);
         assert_eq!(parse_byte_size_i64(b"4KiB"), Some(4096));
         assert_eq!(parse_byte_size_i64(b"2GiB"), Some(2 * 1024 * 1024 * 1024));
         assert_eq!(
@@ -1171,6 +1226,22 @@ mod tests {
         );
         assert_eq!(parse_byte_size_i64(b"10bytes"), Some(10));
         assert_eq!(parse_byte_size_i64(b"10PiB"), None);
+        assert_eq!(
+            resolve_profile_gogc(
+                GcProfile::Adaptive,
+                Some(2 * 1024 * 1024 * 1024),
+                parse_byte_size_i64(b"1.5GiB")
+            ),
+            GogcOutcome::Value(33)
+        );
+        assert_eq!(
+            resolve_profile_gogc(
+                GcProfile::Adaptive,
+                Some(1024 * 1024 * 1024),
+                parse_byte_size_i64(b"0.5GiB")
+            ),
+            GogcOutcome::Value(100)
+        );
 
         assert_eq!(parse_runtime_memory_limit(b"   "), None);
         assert_eq!(

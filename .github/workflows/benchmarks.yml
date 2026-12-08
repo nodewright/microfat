@@ -3,7 +3,6 @@ name: Benchmarks
 on:
   push:
     tags: ['v*']
-    paths-ignore: ['**.md', 'docs/**']
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:

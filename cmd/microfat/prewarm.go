@@ -72,6 +72,9 @@ func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error 
 	if cmd.Flags().Changed("level") && strings.TrimSpace(opts.targetLevel) == "" {
 		return errors.New("flag --level cannot be empty")
 	}
+	if cmd.Flags().Changed("cache-dir") && opts.cacheDir == "" {
+		return errors.New("flag --cache-dir cannot be empty")
+	}
 	admission, err := parsePrewarmLimit(opts.maxPayloadBytes, cmd.Flags().Changed("max-payload-bytes"))
 	if err != nil {
 		return err

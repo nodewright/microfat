@@ -2918,4 +2918,73 @@ func TestResolveCacheDirFD_TrimsWhitespaceEnvVars(t *testing.T) {
 		_, xdgWsErr := os.Stat(filepath.Join(work, "   "))
 		require.ErrorIs(t, xdgWsErr, os.ErrNotExist)
 	})
+
+	t.Run("SpecialModeBitsRejectedAndSetgidParentFreshDirStripped", func(t *testing.T) {
+		// Pre-existing setgid/sticky directory must fail closed on strict validation.
+		setgidDir := filepath.Join(work, "existing-setgid")
+		require.NoError(t, os.Mkdir(setgidDir, 0o700))
+		require.NoError(t, unix.Chmod(setgidDir, 0o2700))
+		require.ErrorIs(t, ValidateCacheDirectorySecurity(setgidDir), ErrInsecureCacheDir)
+
+		stickyDir := filepath.Join(work, "existing-sticky")
+		require.NoError(t, os.Mkdir(stickyDir, 0o700))
+		require.NoError(t, unix.Chmod(stickyDir, 0o1700))
+		require.ErrorIs(t, ValidateCacheDirectorySecurity(stickyDir), ErrInsecureCacheDir)
+
+		// Auto-remediation tightens special mode bits back to 0700.
+		fdRem, errRem := OpenAndValidateCacheDirFD(setgidDir, true)
+		require.NoError(t, errRem)
+		t.Cleanup(func() { _ = unix.Close(fdRem) })
+		var st unix.Stat_t
+		require.NoError(t, unix.Fstat(fdRem, &st))
+		require.Zero(t, st.Mode&InsecureCacheModeBits)
+
+		// Creating a fresh cache directory inside a setgid parent strips inherited S_ISGID.
+		setgidParent := filepath.Join(work, "setgid-parent")
+		require.NoError(t, os.Mkdir(setgidParent, 0o700))
+		require.NoError(t, unix.Chmod(setgidParent, 0o2700))
+		freshChild := filepath.Join(setgidParent, "fresh-cache")
+		t.Setenv(EnvCacheDir, freshChild)
+		fdFresh, resolvedFresh, errFresh := ResolveCacheDirFD("")
+		require.NoError(t, errFresh)
+		t.Cleanup(func() { _ = unix.Close(fdFresh) })
+		require.Equal(t, freshChild, resolvedFresh)
+		require.NoError(t, ValidateCacheDirectorySecurity(freshChild))
+
+		// Root directory "/" must always fail closed via both OpenAndValidateCacheDirFD and ResolveCacheDirFD.
+		_, rootErr := OpenAndValidateCacheDirFD(string(filepath.Separator), false)
+		require.ErrorIs(t, rootErr, ErrInsecureCacheDir)
+		_, _, resolveRootErr := ResolveCacheDirFD(string(filepath.Separator))
+		require.ErrorIs(t, resolveRootErr, ErrInsecureCacheDir)
+	})
+
+	t.Run("RelativeHomeAndTmpdirFallbackParity", func(t *testing.T) {
+		t.Setenv(EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("TMPDIR", "relative-tmp")
+		userHomeDirFunc = func() (string, error) { return "relative-home", nil }
+
+		fd, resolved, rErr := ResolveCacheDirFD("")
+		require.NoError(t, rErr)
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		require.Equal(t, filepath.Join("/tmp", fmt.Sprintf(".microfat-%d", os.Geteuid())), resolved)
+	})
+}
+
+func TestValidateBoundsTrimsTargetArchForVariantRank(t *testing.T) {
+	t.Parallel()
+	idx := &Index{
+		Version:    FormatVersion2,
+		TargetOS:   "linux",
+		TargetArch: " amd64 ",
+		Variants: []VariantEntry{{
+			Level:            "v3",
+			Offset:           100,
+			CompressedSize:   10,
+			UncompressedSize: 20,
+			SHA256:           strings.Repeat("a", 64),
+			Compression:      "zstd",
+		}},
+	}
+	require.NoError(t, idx.ValidateBounds(200))
 }

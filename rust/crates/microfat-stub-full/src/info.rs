@@ -281,7 +281,7 @@ fn build_candidate_plan(
 
     let mut computed_gomemlimit: Option<i64> = None;
     if let Some(ceiling) = lim.effective_memory_limit {
-        if ceiling >= 0 {
+        if (0..UNLIMITED_CGROUP_V1_THRESHOLD).contains(&ceiling) {
             let adj_limit = retained_memory_limit(ceiling, retained_bytes);
             if let Some(budget) =
                 compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
@@ -294,7 +294,7 @@ fn build_candidate_plan(
                 plan.gomemlimit = tmp;
                 let cl = lim.constraining_limit();
                 plan.constraining_limit = if cl.is_empty() { "max" } else { cl };
-            } else if adj_limit < UNLIMITED_CGROUP_V1_THRESHOLD {
+            } else {
                 plan.gomemlimit = b"0B".to_vec();
                 let cl = lim.constraining_limit();
                 plan.constraining_limit = if cl.is_empty() { "max" } else { cl };
@@ -1039,5 +1039,27 @@ mod tests {
         );
         assert_eq!(plan_adaptive.gogc, b"71");
         assert_eq!(plan_adaptive.env_gogc.value, b"71");
+
+        // Unlimited threshold (1 PiB) under memfd must not synthesize a finite GOMEMLIMIT.
+        let lim_threshold = CgroupLimits {
+            version: 2,
+            memory_limit: Some(UNLIMITED_CGROUP_V1_THRESHOLD),
+            memory_high: None,
+            effective_memory_limit: Some(UNLIMITED_CGROUP_V1_THRESHOLD),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let plan_threshold = build_candidate_plan(
+            &[],
+            32 * 1024 * 1024,
+            Some(lim_threshold),
+            true,
+            "memfd",
+            "enabled",
+            CpuPolicy::Native,
+        );
+        assert!(plan_threshold.gomemlimit.is_empty());
+        assert!(plan_threshold.constraining_limit.is_empty());
     }
 }

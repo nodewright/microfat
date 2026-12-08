@@ -208,12 +208,15 @@ pub fn resolve_selection_policy_bounds<'a>(
         return (policy, Some("force_level"), Some(f));
     }
 
+    let host_max_rank = host.max_rank();
     if let Some(m) = max_raw.map(trim_ascii_bytes).filter(|s| !s.is_empty()) {
         let rank = parse_normalized_level_rank(arch, m);
         if rank != 0 {
             policy.max_rank = Some(rank);
-            applied = Some("max_level");
-            reason_token = Some(m);
+            if rank < host_max_rank {
+                applied = Some("max_level");
+                reason_token = Some(m);
+            }
         }
     }
 
@@ -362,6 +365,34 @@ mod tests {
         assert_eq!(p2.force_rank, Some(2));
         assert_eq!(app2, Some("force_level"));
         assert_eq!(tok2, Some(b"v2".as_slice()));
+
+        // No-op max_level (>= host_rank) sets policy.max_rank without reporting policy_applied.
+        let (p3, app3, tok3) = resolve_selection_policy_bounds(
+            HostCaps::Amd64(3),
+            None,
+            Some(b"v4"),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(p3.max_rank, Some(4));
+        assert_eq!(app3, None);
+        assert_eq!(tok3, None);
+
+        // Effective max_level (< host_rank) reports max_level.
+        let (p4, app4, tok4) = resolve_selection_policy_bounds(
+            HostCaps::Amd64(3),
+            None,
+            Some(b"v2"),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(p4.max_rank, Some(2));
+        assert_eq!(app4, Some("max_level"));
+        assert_eq!(tok4, Some(b"v2".as_slice()));
     }
 
     #[test]

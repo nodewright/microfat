@@ -211,7 +211,7 @@ func Generate(opts GenerateOptions) (*Document, error) {
 		return nil, fmt.Errorf("cannot build OpenVEX v0.2.0 document with zero statements (provide a baseline or findings)")
 	}
 
-	slices.SortFunc(statements, func(a, b Statement) int {
+	slices.SortStableFunc(statements, func(a, b Statement) int {
 		if n := cmp.Compare(a.Vulnerability.Name, b.Vulnerability.Name); n != 0 {
 			return n
 		}

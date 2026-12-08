@@ -382,10 +382,15 @@ func candidateCacheRoots(deps resolverDeps) []string {
 	}
 	if xdg, ok := deps.lookupEnv("XDG_CACHE_HOME"); ok && strings.TrimSpace(xdg) != "" {
 		roots = append(roots, filepath.Join(strings.TrimSpace(xdg), "microfat"))
-	} else if home, err := deps.userHomeDir(); err == nil && home != "" {
-		roots = append(roots, filepath.Join(home, ".cache", "microfat"))
+	} else if home, err := deps.userHomeDir(); err == nil {
+		if trimmedHome := strings.TrimSpace(home); trimmedHome != "" && filepath.IsAbs(trimmedHome) {
+			roots = append(roots, filepath.Join(trimmedHome, ".cache", "microfat"))
+		}
 	}
-	if tmp := deps.tempDir(); tmp != "" {
+	if tmp := strings.TrimSpace(deps.tempDir()); tmp != "" {
+		if !filepath.IsAbs(tmp) {
+			tmp = "/tmp"
+		}
 		roots = append(roots, filepath.Join(tmp, fmt.Sprintf(".microfat-%d", deps.geteuid())))
 	}
 	return roots

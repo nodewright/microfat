@@ -47,6 +47,7 @@ func TestFullStubUnrecognizedMetaCommandsAndMutationFlagsFailClosed(t *testing.T
 
 	t.Run("FullStubRejectsUnknownMutationFlagsAndMissingEquals", func(t *testing.T) {
 		t.Parallel()
+		const rustFullFlagTrim = "--microfat:trim"
 		workDir := t.TempDir()
 		outPath := filepath.Join(workDir, "out.bin")
 
@@ -70,6 +71,31 @@ func TestFullStubUnrecognizedMetaCommandsAndMutationFlagsFailClosed(t *testing.T
 				args:    []string{rustFullFlagTrimTo, "--microfat:break-hardlink", outPath},
 				wantErr: "unrecognized lifecycle option",
 			},
+			{
+				name:    "UnprefixedFlagBeforeTrimToTarget",
+				args:    []string{rustFullFlagTrimTo, "--metadata-policy=strip", outPath},
+				wantErr: "unrecognized lifecycle option",
+			},
+			{
+				name:    "ExtraPositionalOnTrimTo",
+				args:    []string{rustFullFlagTrimTo, outPath, filepath.Join(workDir, "extra.bin")},
+				wantErr: "unexpected extra argument",
+			},
+			{
+				name:    "InPlaceTrimRejectsDestinationPath",
+				args:    []string{rustFullFlagTrim, outPath},
+				wantErr: rustFullFlagTrimTo,
+			},
+			{
+				name:    "InPlaceTrimRejectsUnprefixedFlag",
+				args:    []string{rustFullFlagTrim, "--dry-run"},
+				wantErr: "unrecognized lifecycle option",
+			},
+			{
+				name:    "EmptyPrewarmEquals",
+				args:    []string{"--microfat:prewarm="},
+				wantErr: "requires a non-empty",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
@@ -79,9 +105,19 @@ func TestFullStubUnrecognizedMetaCommandsAndMutationFlagsFailClosed(t *testing.T
 				assert.Empty(t, stdout)
 				assert.Contains(t, stderr, tc.wantErr)
 				assert.NoFileExists(t, filepath.Join(subDir, "strip"), "misplaced flag value must not be created as output file")
+				assert.NoFileExists(t, filepath.Join(subDir, "--metadata-policy=strip"), "unprefixed flag must not become output filename")
 				assert.NoFileExists(t, outPath)
 			})
 		}
+
+		// Double-dash allows writing a destination file starting with '-'.
+		t.Run("DoubleDashAllowsLeadingDashOutputPath", func(t *testing.T) {
+			t.Parallel()
+			subDir := t.TempDir()
+			stdout, stderr, err := runCmdInDir(t, subDir, os.Environ(), goldenFatBin, rustFullFlagTrimTo, "--", "-dash-out.fat")
+			require.NoError(t, err, "stdout=%s stderr=%s", stdout, stderr)
+			assert.FileExists(t, filepath.Join(subDir, "-dash-out.fat"))
+		})
 	})
 
 	t.Run("MinimalStubReportsHintWithoutDeadScaffolding", func(t *testing.T) {
@@ -132,6 +168,20 @@ func TestFullStubPrewarmJSONStrictUTF8AndUnicodeRoundTrip(t *testing.T) {
 				require.Error(t, err, "non-UTF-8 cache_dir must exit nonzero in JSON mode")
 				assert.Empty(t, stdout, "invalid UTF-8 JSON must never be written to stdout")
 				assert.Contains(t, stderr, "/cache_dir")
+
+				// Non-existent non-UTF-8 cache_dir must fail closed WITHOUT creating the directory on disk.
+				missingBadCache := filepath.Join(root, "missing-cache-\xff")
+				envMissing := []string{
+					"PATH=" + os.Getenv("PATH"),
+					"HOME=" + root,
+					"TMPDIR=" + root,
+					"MICROFAT_CACHE_DIR=" + missingBadCache,
+				}
+				stdout2, stderr2, err2 := runCmdInDir(t, root, envMissing, bundlePath, "--microfat:prewarm=all,json")
+				require.Error(t, err2)
+				assert.Empty(t, stdout2)
+				assert.Contains(t, stderr2, "/cache_dir")
+				assert.NoDirExists(t, missingBadCache, "failed JSON prewarm must not create non-UTF-8 cache dir")
 			})
 
 			t.Run("UnicodeAndJSONEscapesRoundTripStrictly", func(t *testing.T) {

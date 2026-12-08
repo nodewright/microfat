@@ -281,28 +281,30 @@ fn build_runtime_exec_env_from(
                     b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES",
                     format_u64_decimal(ceiling as u64, &mut eff_buf).to_vec(),
                 ));
-                let retained = page_aligned_retained_bytes(
-                    variant.uncompressed_size,
-                    exec_mode_str == b"memfd",
-                );
-                let adj_limit = retained_memory_limit(ceiling, retained);
-                if let Some(budget) =
-                    compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
-                {
-                    computed_gomemlimit = Some(budget);
-                    let mut mem_buf = [0u8; 24];
-                    let dec = format_u64_decimal(budget as u64, &mut mem_buf);
-                    let mut val = Vec::with_capacity(dec.len() + 1);
-                    val.extend_from_slice(dec);
-                    val.push(b'B');
-                    owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
-                    if autotune && !has_gomemlimit {
-                        owned_vals.push((b"GOMEMLIMIT", val));
-                    }
-                } else if adj_limit < UNLIMITED_CGROUP_V1_THRESHOLD {
-                    owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", b"0B".to_vec()));
-                    if autotune && !has_gomemlimit {
-                        owned_vals.push((b"GOMEMLIMIT", b"0B".to_vec()));
+                if ceiling < UNLIMITED_CGROUP_V1_THRESHOLD {
+                    let retained = page_aligned_retained_bytes(
+                        variant.uncompressed_size,
+                        exec_mode_str == b"memfd",
+                    );
+                    let adj_limit = retained_memory_limit(ceiling, retained);
+                    if let Some(budget) =
+                        compute_gomemlimit(adj_limit, ratio_bps, DEFAULT_MIN_HEADROOM_BYTES)
+                    {
+                        computed_gomemlimit = Some(budget);
+                        let mut mem_buf = [0u8; 24];
+                        let dec = format_u64_decimal(budget as u64, &mut mem_buf);
+                        let mut val = Vec::with_capacity(dec.len() + 1);
+                        val.extend_from_slice(dec);
+                        val.push(b'B');
+                        owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
+                        if autotune && !has_gomemlimit {
+                            owned_vals.push((b"GOMEMLIMIT", val));
+                        }
+                    } else {
+                        owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", b"0B".to_vec()));
+                        if autotune && !has_gomemlimit {
+                            owned_vals.push((b"GOMEMLIMIT", b"0B".to_vec()));
+                        }
                     }
                 }
             }
@@ -378,7 +380,7 @@ mod tests {
     ) -> (SelectionPolicy, Option<&'static str>) {
         let dummy_host = match arch {
             TargetArch::Amd64 => HostCaps::Amd64(4),
-            TargetArch::Arm64 => HostCaps::Arm64(1),
+            TargetArch::Arm64 => HostCaps::Arm64(u16::MAX),
         };
         let (policy, applied, _) = resolve_selection_policy_full(
             dummy_host,
@@ -744,6 +746,32 @@ mod tests {
             env_val_of(&adaptive_unlimited, b"GOGC"),
             Some(b"71".as_slice()),
             "adaptive GOGC must work under unlimited cgroup when explicit GOMEMLIMIT is set"
+        );
+
+        // 8. Unlimited threshold (1 PiB) under memfd must not subtract retained bytes into a finite GOMEMLIMIT.
+        let lim_threshold = CgroupLimits {
+            version: 2,
+            memory_limit: Some(UNLIMITED_CGROUP_V1_THRESHOLD),
+            memory_high: None,
+            effective_memory_limit: Some(UNLIMITED_CGROUP_V1_THRESHOLD),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        };
+        let threshold_memfd_env = build_runtime_exec_env_from(
+            &[],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"memfd",
+            None,
+            None,
+            Some(lim_threshold),
+        );
+        assert_eq!(env_val_of(&threshold_memfd_env, b"GOMEMLIMIT"), None);
+        assert_eq!(
+            env_val_of(&threshold_memfd_env, b"MICROFAT_CGROUP_GOMEMLIMIT"),
+            None
         );
     }
 }

@@ -3,6 +3,7 @@ package builder
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -436,5 +437,24 @@ func TestResolveInstallationDirectory_DecoyWhitespacePath(t *testing.T) {
 		resolvedDir, err := ResolveInstallationDirectory()
 		require.NoError(t, err)
 		assert.Equal(t, spacesDir, resolvedDir)
+	})
+}
+
+func TestDefaultResolveCacheDirAndNormalizedTmpRoot(t *testing.T) {
+	t.Run("HomeFallbackWhenEnvUnset", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv(format.EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("HOME", home)
+		assert.Equal(t, filepath.Join(home, ".cache", "microfat"), defaultResolveCacheDir())
+	})
+
+	t.Run("RelativeHomeAndTmpdirFallBackToSlashTmp", func(t *testing.T) {
+		t.Setenv(format.EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("HOME", "relative-home")
+		t.Setenv("TMPDIR", "relative-tmp")
+		assert.Equal(t, "/tmp", normalizedTmpRoot())
+		assert.Equal(t, filepath.Join("/tmp", fmt.Sprintf(".microfat-%d", os.Geteuid())), defaultResolveCacheDir())
 	})
 }

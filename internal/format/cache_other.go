@@ -49,3 +49,8 @@ func validateCacheDirSecurity(dir string) error {
 func isDirOwnedByCurrentUID(fi os.FileInfo) bool {
 	return true
 }
+
+func prepareCacheDirPlatform(dir string) error {
+	// #nosec G703 -- caller-selected cache location on non-Unix platform.
+	return os.MkdirAll(dir, PrivateCacheDirMode)
+}

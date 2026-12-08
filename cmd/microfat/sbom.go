@@ -134,8 +134,11 @@ func validateSBOMSupplierURL(raw string) error {
 	if trimmed == "" {
 		return errors.New("flag --supplier-url cannot be empty")
 	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Errorf("invalid --supplier-url %q: whitespace is not allowed in URL", raw)
+	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Hostname() == "" {
 		return fmt.Errorf("invalid --supplier-url %q: expected an http or https URL with host", raw)
 	}
 	return nil

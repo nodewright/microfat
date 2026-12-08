@@ -1491,5 +1491,13 @@ func TestExecutableParserAndResolverEdgeCoverage(t *testing.T) {
 		deps.evalSymlinks = func(string) (string, error) { return "", errors.New("orig eval failed") }
 		_, err = resolveVerifiedExecutableWithDeps(deps)
 		require.Error(t, err)
+
+		// candidateCacheRoots: relative HOME is ignored and relative TMPDIR falls back to /tmp.
+		relDeps := defaultResolverDeps()
+		relDeps.lookupEnv = testResolverEnv(map[string]string{})
+		relDeps.userHomeDir = func() (string, error) { return "relative-home", nil }
+		relDeps.tempDir = func() string { return "relative-tmp" }
+		relDeps.geteuid = os.Geteuid
+		assert.Equal(t, []string{filepath.Join("/tmp", ".microfat-"+strconv.Itoa(os.Geteuid()))}, candidateCacheRoots(relDeps))
 	})
 }

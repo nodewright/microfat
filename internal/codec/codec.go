@@ -366,8 +366,17 @@ func ValidateCompression(profile, algorithm, level string) error {
 		return fmt.Errorf("%w: %q (expected %s, %s, or %s)",
 			ErrUnsupportedProfile, profile, ProfileLatency, ProfileBalanced, ProfileSize)
 	}
-	if algorithm != "" && strings.TrimSpace(algorithm) == "" {
-		return fmt.Errorf("%w: %q", ErrUnsupportedCodec, algorithm)
+	if algorithm != "" {
+		trimmedAlgo := strings.TrimSpace(algorithm)
+		if trimmedAlgo == "" {
+			return fmt.Errorf("%w: %q", ErrUnsupportedCodec, algorithm)
+		}
+		if strings.Contains(trimmedAlgo, ":") {
+			algo, specLevel := ParseCompressionSpec(trimmedAlgo)
+			if algo == "" || specLevel == "" || strings.Count(trimmedAlgo, ":") > 1 {
+				return fmt.Errorf("%w: %q", ErrUnsupportedCodec, algorithm)
+			}
+		}
 	}
 	if level != "" && strings.TrimSpace(level) == "" {
 		return fmt.Errorf("%w: %q", ErrInvalidCompressionLevel, level)
