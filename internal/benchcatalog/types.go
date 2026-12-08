@@ -15,11 +15,13 @@ const (
 
 	// SuiteKindPairedCLIMatrix identifies the v0.5.0-main vs v0.4.1 CLI paired matrix.
 	SuiteKindPairedCLIMatrix = "paired-cli-matrix"
-	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.5.0 hosted Fortio server suite.
+	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.5.1 hosted Fortio server suite.
 	SuiteKindReleaseServerSuite = "release-server-suite"
 	// SuiteKindParallelPackMatrix identifies the parallel Pack qualification matrix.
 	SuiteKindParallelPackMatrix = "parallel-pack-matrix"
 
+	// RunIDV051Release is the canonical catalog run_id for the v0.5.1 release server suite.
+	RunIDV051Release = "v051-release-47995182858"
 	// RunIDV050Release is the canonical catalog run_id for the v0.5.0 release server suite.
 	RunIDV050Release = "v050-release-47570227283"
 	// RunIDV050Paired is the canonical catalog run_id for the pre-publication v0.5.0 paired matrix.
@@ -64,6 +66,7 @@ const (
 	v040Order        = 3
 	v041Order        = 4
 	v050ReleaseOrder = 7
+	v051ReleaseOrder = 8
 )
 
 var (
@@ -192,9 +195,24 @@ type Options struct {
 	ReleaseSources        []ReleaseSource
 }
 
-// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.5.0.
+// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.5.1.
 func DefaultReleaseSources() []ReleaseSource {
 	return []ReleaseSource{
+		{
+			RunID:         RunIDV051Release,
+			Title:         "v0.5.1 Release Server Suite (run 47995182858)",
+			ReleaseTag:    "v0.5.1",
+			Order:         v051ReleaseOrder,
+			Commit:        "bf7d5e153c063b84f7df7e696912efccaf4302d7",
+			BaseCommit:    "605aad16389d4ffd1d836ad80594b7d1c48b5830",
+			WorkflowRunID: "47995182858",
+			Attempt:       "1",
+			ArchiveName:   "benchmark-evidence-bf7d5e153c063b84f7df7e696912efccaf4302d7-47995182858-1.tar.gz",
+			URL: "https://github.com/nodewright/microfat/releases/download/v0.5.1/" +
+				"benchmark-evidence-bf7d5e153c063b84f7df7e696912efccaf4302d7-47995182858-1.tar.gz",
+			ArchiveSHA256: "01edec6791043eb75dc8c4db17d46a0df095bf189b23dc0c8143f902e687b452",
+			Verdict:       "advisory",
+		},
 		{
 			RunID:         RunIDV050Release,
 			Title:         "v0.5.0 Release Server Suite (run 47570227283)",

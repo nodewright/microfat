@@ -31,7 +31,7 @@ Immutable `v0.5.0` retains its `v0.5.0` helper pin (`nodewright/microfat`), and 
 Each bootstrap's helper version is independent of the requested product release and can install supported
 historical archives. A versioned bootstrap is usable only after its pinned helper release is published;
 an unsigned snapshot proves packaging, not publisher authentication.
-The [v0.5.0 acceptance record](releases/v0.5.0.md#release-acceptance) is the latest published
+The [v0.5.1 acceptance record](releases/v0.5.1.md#release-acceptance) is the latest published
 acceptance record.
 
 ## Exact product release policy
