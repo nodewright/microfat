@@ -2951,9 +2951,11 @@ func TestResolveCacheDirFD_TrimsWhitespaceEnvVars(t *testing.T) {
 		require.Equal(t, freshChild, resolvedFresh)
 		require.NoError(t, ValidateCacheDirectorySecurity(freshChild))
 
-		// Root directory "/" must always fail closed.
+		// Root directory "/" must always fail closed via both OpenAndValidateCacheDirFD and ResolveCacheDirFD.
 		_, rootErr := OpenAndValidateCacheDirFD(string(filepath.Separator), false)
 		require.ErrorIs(t, rootErr, ErrInsecureCacheDir)
+		_, _, resolveRootErr := ResolveCacheDirFD(string(filepath.Separator))
+		require.ErrorIs(t, resolveRootErr, ErrInsecureCacheDir)
 	})
 
 	t.Run("RelativeHomeAndTmpdirFallbackParity", func(t *testing.T) {
