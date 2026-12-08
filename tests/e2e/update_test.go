@@ -21,8 +21,8 @@ import (
 )
 
 const updateQualification = "MICROFAT_UPDATE_TESTS"
-const updateFixtureVersion = "0.4.1"
-const updateCandidateVersion = "0.5.0"
+const updateFixtureVersion = "0.5.0"
+const updateCandidateVersion = "0.5.1"
 
 type updateCLIResult struct {
 	Status       string  `json:"status"`
@@ -189,9 +189,11 @@ func TestUpdatePublishedRelease(t *testing.T) {
 						packed := filepath.Join(t.TempDir(), "payload")
 						args := []string{"pack", "--arch", currentHostArch, "--name", "updated-companion",
 							"-v", updateTier() + "=" + goldenVariantBins[updateTier()], "-o", packed}
+						stubBin := filepath.Join(bin, "microfat-stub")
 						if stubProfile == launcherMinimalProfile {
-							args = append(args, "--stub", filepath.Join(bin, "microfat-stub-minimal"))
+							stubBin = filepath.Join(bin, "microfat-stub-minimal")
 						}
+						args = append(args, "--stub", stubBin)
 						command := exec.CommandContext(t.Context(), executable, args...)
 						command.Env = append(os.Environ(), "MICROFAT_EXEC_MODE="+mode, "PATH=/nonexistent")
 						output, err := command.CombinedOutput()
