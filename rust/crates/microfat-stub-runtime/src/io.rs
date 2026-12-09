@@ -379,9 +379,26 @@ impl MappedWritableFile {
         })
     }
 
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: readable view of `self.len` mapped bytes valid until `Drop`.
+        unsafe { core::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: exclusive `&mut self` borrow of `self.len` mapped writable bytes.
         unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<u8>(), self.len) }
+    }
+
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.cast::<u8>()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
