@@ -903,7 +903,7 @@ func TestGenerateBinarySBOMAppVersionOverride(t *testing.T) {
 				SHA256: digestFor("appver-bad-v1"),
 			}},
 		}
-		for _, badVer := range []string{"   ", "v1.0 2.0", "v1.0\nbad", "v1.0\t1", "v1.0\x00"} {
+		for _, badVer := range []string{"   ", "v1.0 2.0", "v1.0\nbad", "v1.0\t1", "v1.0\x00", "\xff", "v1.0\xfe"} {
 			meta := GeneratorMetadata{
 				ToolName:   cliToolName,
 				Version:    testTR03183Version,

@@ -352,7 +352,7 @@ func TestSBOMCLIAppVersionFlagAndValidation(t *testing.T) {
 	}
 
 	const whitespacePadding = 3
-	for _, badVer := range []string{"", strings.Repeat(" ", whitespacePadding), "v1.0 2.0", "v1.0\nbad"} {
+	for _, badVer := range []string{"", strings.Repeat(" ", whitespacePadding), "v1.0 2.0", "v1.0\nbad", "\xff", "v1.0\xfe"} {
 		cmd := newRootCmd()
 		cmd.SetOut(io.Discard)
 		cmd.SetErr(io.Discard)

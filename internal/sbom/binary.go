@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
 )
@@ -105,11 +106,14 @@ type GeneratorMetadata struct {
 }
 
 // ValidateAppVersion trims and validates an explicit application version override.
-// It rejects empty/whitespace-only values, embedded whitespace, and control characters.
+// It rejects empty/whitespace-only values, invalid UTF-8, embedded whitespace, and control characters.
 func ValidateAppVersion(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", fmt.Errorf("app version cannot be empty")
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", fmt.Errorf("invalid app version %q: must be valid UTF-8", raw)
 	}
 	for _, r := range trimmed {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
