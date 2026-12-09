@@ -13,6 +13,7 @@ import (
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/pack"
+	"github.com/nodewright/microfat/internal/sbom"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -285,6 +286,78 @@ func TestSBOMCLISupplierFlagsAndValidation(t *testing.T) {
 		cmd.SetErr(io.Discard)
 		cmd.SetArgs(badArgs)
 		require.Error(t, cmd.Execute(), "expected validation failure for %v", badArgs)
+	}
+}
+
+func TestSBOMCLIAppVersionFlagAndValidation(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cmdSBOM        = "sbom"
+		flagAppVersion = "--app-version"
+		flagFormat     = "--format"
+		wantVersion    = "v2.3.4"
+	)
+
+	work := t.TempDir()
+	fatPath, _, _, _ := packSupplyChainFixture(t, work, format.FormatVersion2)
+
+	for _, tc := range []struct {
+		name     string
+		format   string
+		wantSPDX bool
+	}{
+		{name: "cyclonedx", format: sbom.FormatCycloneDX},
+		{name: "spdx", format: sbom.FormatSPDX, wantSPDX: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			cmd := newRootCmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{cmdSBOM, fatPath, flagAppVersion, wantVersion, flagFormat, tc.format, flagOutput, "-"})
+			require.NoError(t, cmd.Execute())
+
+			var cat *sbom.Catalog
+			if tc.wantSPDX {
+				graph, err := sbom.ReadSPDX(out.Bytes())
+				require.NoError(t, err)
+				cat, err = graph.Catalog()
+				require.NoError(t, err)
+			} else {
+				var err error
+				cat, err = sbom.ReadCycloneDX(out.Bytes())
+				require.NoError(t, err)
+			}
+
+			root := cat.Components[cat.Root]
+			assert.Equal(t, wantVersion, root.Version)
+			rootProps, err := sbom.Properties(root)
+			require.NoError(t, err)
+			assert.Equal(t, wantVersion, rootProps["microfat:release_version"])
+
+			sawVariant := false
+			for ref, comp := range cat.Components {
+				if !strings.HasPrefix(ref, "variant-") {
+					continue
+				}
+				sawVariant = true
+				assert.Equal(t, wantVersion, comp.Version)
+				assert.True(t, strings.HasSuffix(comp.PackageURL, "@"+wantVersion),
+					"expected %s PackageURL %q to end with @%s", ref, comp.PackageURL, wantVersion)
+			}
+			assert.True(t, sawVariant)
+		})
+	}
+
+	const whitespacePadding = 3
+	for _, badVer := range []string{"", strings.Repeat(" ", whitespacePadding), "v1.0 2.0", "v1.0\nbad"} {
+		cmd := newRootCmd()
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{cmdSBOM, fatPath, flagAppVersion, badVer, flagOutput, "-"})
+		require.Error(t, cmd.Execute(), "expected validation failure for %q", badVer)
 	}
 }
 
