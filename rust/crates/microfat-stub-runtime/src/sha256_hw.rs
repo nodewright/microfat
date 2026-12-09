@@ -1,8 +1,11 @@
 //! Runtime-dispatched x86-64 SHA-NI / AVX2+BMI2 / SSSE3 and ARM64 ARMv8 SHA2 SHA-256
 //! with `opt-level = 3` unrolled scalar fallback (`microfat-stub-sha256`).
 
+use core::sync::atomic::{AtomicU8, Ordering};
 #[cfg(any(target_arch = "x86_64", test))]
-use microfat_stub_core::microarch::{X86Features, BIT_AVX2, BIT_BMI2, BIT_OSXSAVE, BIT_SSSE3};
+use microfat_stub_core::microarch::{
+    X86Features, BIT_AVX, BIT_AVX2, BIT_BMI2, BIT_OSXSAVE, BIT_SSE41, BIT_SSSE3,
+};
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use microfat_stub_sha256::compress_blocks_arm64_sha2;
 #[cfg(target_arch = "x86_64")]
@@ -10,6 +13,9 @@ use microfat_stub_sha256::{
     compress_blocks_avx2_bmi2, compress_blocks_shani, compress_blocks_ssse3,
 };
 use microfat_stub_sha256::{compress_blocks_scalar, IV};
+
+#[cfg(any(target_arch = "x86_64", test))]
+const X86_AVX2_BMI2_MASK: u32 = BIT_OSXSAVE | BIT_AVX | BIT_AVX2 | BIT_BMI2 | BIT_SSSE3 | BIT_SSE41;
 
 #[cfg(any(target_arch = "x86_64", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +30,7 @@ enum X86Sha256Tier {
 const fn select_x86_sha256_tier(has_sha_ni: bool, features: X86Features) -> X86Sha256Tier {
     if has_sha_ni {
         X86Sha256Tier::ShaNi
-    } else if features.has_all(BIT_OSXSAVE | BIT_AVX2 | BIT_BMI2) {
+    } else if features.has_all(X86_AVX2_BMI2_MASK) {
         X86Sha256Tier::Avx2Bmi2
     } else if features.has_all(BIT_SSSE3) {
         X86Sha256Tier::Ssse3
@@ -78,10 +84,63 @@ pub(crate) enum Backend {
     Scalar,
 }
 
-fn detect_backend() -> Backend {
+const TAG_UNINIT: u8 = 0;
+const TAG_SCALAR: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const TAG_SHANI: u8 = 2;
+#[cfg(target_arch = "x86_64")]
+const TAG_AVX2_BMI2: u8 = 3;
+#[cfg(target_arch = "x86_64")]
+const TAG_SSSE3: u8 = 4;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const TAG_ARM64_SHA2: u8 = 5;
+
+static CACHED_BACKEND: AtomicU8 = AtomicU8::new(TAG_UNINIT);
+
+const fn backend_to_tag(backend: Backend) -> u8 {
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        Backend::ShaNi => TAG_SHANI,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2Bmi2 => TAG_AVX2_BMI2,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Ssse3 => TAG_SSSE3,
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Backend::Arm64Sha2 => TAG_ARM64_SHA2,
+        Backend::Scalar => TAG_SCALAR,
+    }
+}
+
+const fn backend_from_tag(tag: u8) -> Option<Backend> {
+    match tag {
+        TAG_SCALAR => Some(Backend::Scalar),
+        #[cfg(target_arch = "x86_64")]
+        TAG_SHANI => Some(Backend::ShaNi),
+        #[cfg(target_arch = "x86_64")]
+        TAG_AVX2_BMI2 => Some(Backend::Avx2Bmi2),
+        #[cfg(target_arch = "x86_64")]
+        TAG_SSSE3 => Some(Backend::Ssse3),
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        TAG_ARM64_SHA2 => Some(Backend::Arm64Sha2),
+        _ => None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn detect_backend_slow() -> Backend {
+    let backend = detect_backend_uncached();
+    CACHED_BACKEND.store(backend_to_tag(backend), Ordering::Relaxed);
+    backend
+}
+
+fn detect_backend_uncached() -> Backend {
     #[cfg(target_arch = "x86_64")]
     {
-        match select_x86_sha256_tier(has_x86_sha_ni(), crate::cpuid::probe_x86_features()) {
+        if has_x86_sha_ni() {
+            return Backend::ShaNi;
+        }
+        match select_x86_sha256_tier(false, crate::cpuid::probe_x86_features()) {
             X86Sha256Tier::ShaNi => Backend::ShaNi,
             X86Sha256Tier::Avx2Bmi2 => Backend::Avx2Bmi2,
             X86Sha256Tier::Ssse3 => Backend::Ssse3,
@@ -105,6 +164,14 @@ fn detect_backend() -> Backend {
     }
 }
 
+#[inline]
+fn detect_backend() -> Backend {
+    if let Some(cached) = backend_from_tag(CACHED_BACKEND.load(Ordering::Relaxed)) {
+        return cached;
+    }
+    detect_backend_slow()
+}
+
 fn compress_blocks_with_backend(backend: Backend, state: &mut [u32; 8], blocks: &[u8]) {
     match backend {
         #[cfg(target_arch = "x86_64")]
@@ -114,7 +181,7 @@ fn compress_blocks_with_backend(backend: Backend, state: &mut [u32; 8], blocks: 
         }
         #[cfg(target_arch = "x86_64")]
         Backend::Avx2Bmi2 => {
-            // SAFETY: `Backend::Avx2Bmi2` is selected only after `probe_x86_features()` confirms `OSXSAVE` (`XCR0[2:1]`), `AVX2`, and `BMI2`.
+            // SAFETY: `Backend::Avx2Bmi2` is selected only after `probe_x86_features()` confirms `X86_AVX2_BMI2_MASK` (`OSXSAVE`, `XCR0[2:1]`, `AVX`, `AVX2`, `BMI2`, `SSSE3`, `SSE4.1`).
             unsafe { compress_blocks_avx2_bmi2(state, blocks) };
         }
         #[cfg(target_arch = "x86_64")]
@@ -233,7 +300,7 @@ mod tests {
                 out.push(Backend::ShaNi);
             }
             let features = crate::cpuid::probe_x86_features();
-            if features.has_all(BIT_OSXSAVE | BIT_AVX2 | BIT_BMI2) {
+            if features.has_all(X86_AVX2_BMI2_MASK) {
                 out.push(Backend::Avx2Bmi2);
             }
             if features.has_all(BIT_SSSE3) {
@@ -296,30 +363,31 @@ mod tests {
     #[test]
     fn x86_tier_selection_requires_osxsave_for_avx2() {
         assert_eq!(
-            select_x86_sha256_tier(
-                true,
-                X86Features::new(BIT_OSXSAVE | BIT_AVX2 | BIT_BMI2 | BIT_SSSE3)
-            ),
+            select_x86_sha256_tier(true, X86Features::new(X86_AVX2_BMI2_MASK)),
             X86Sha256Tier::ShaNi
         );
         assert_eq!(
-            select_x86_sha256_tier(
-                false,
-                X86Features::new(BIT_OSXSAVE | BIT_AVX2 | BIT_BMI2 | BIT_SSSE3)
-            ),
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK)),
             X86Sha256Tier::Avx2Bmi2
         );
-        // Without OSXSAVE / XCR0 validation, AVX2+BMI2 must not be chosen (SIGILL safety).
+        // Missing any required AVX2/BMI2 ecosystem bit must fall back safely (SIGILL safety).
+        for missing in [BIT_OSXSAVE, BIT_AVX, BIT_AVX2, BIT_SSE41] {
+            assert_eq!(
+                select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !missing)),
+                X86Sha256Tier::Ssse3,
+                "expected Ssse3 fallback when bit {missing:#x} missing"
+            );
+        }
         assert_eq!(
-            select_x86_sha256_tier(false, X86Features::new(BIT_AVX2 | BIT_BMI2 | BIT_SSSE3)),
-            X86Sha256Tier::Ssse3
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !BIT_SSSE3)),
+            X86Sha256Tier::Scalar
         );
         assert_eq!(
             select_x86_sha256_tier(false, X86Features::new(BIT_AVX2 | BIT_BMI2)),
             X86Sha256Tier::Scalar
         );
         assert_eq!(
-            select_x86_sha256_tier(false, X86Features::new(BIT_OSXSAVE | BIT_AVX2 | BIT_SSSE3)),
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !BIT_BMI2)),
             X86Sha256Tier::Ssse3
         );
         assert_eq!(
@@ -489,10 +557,12 @@ mod tests {
     #[test]
     fn hw_dispatch_active_when_supported() {
         let fast = FastSha256::default();
-        assert_eq!(fast.backend, detect_backend());
+        let cached = detect_backend();
+        assert_eq!(fast.backend, cached);
+        assert_eq!(detect_backend(), cached);
         assert_eq!(
             fast.is_hardware_accelerated(),
-            !matches!(detect_backend(), Backend::Scalar)
+            !matches!(cached, Backend::Scalar)
         );
         #[cfg(target_arch = "x86_64")]
         {

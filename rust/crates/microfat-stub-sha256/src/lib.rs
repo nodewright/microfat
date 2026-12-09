@@ -112,14 +112,9 @@ macro_rules! sha256_rounds_8 {
 macro_rules! sha256_rounds_64 {
     ($state:ident, $wk:expr) => {{
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *$state;
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 0);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 8);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 16);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 24);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 32);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 40);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 48);
-        sha256_rounds_8!(a, b, c, d, e, f, g, h, $wk, 56);
+        for chunk in $wk.as_chunks::<8>().0 {
+            sha256_rounds_8!(a, b, c, d, e, f, g, h, chunk, 0);
+        }
         $state[0] = $state[0].wrapping_add(a);
         $state[1] = $state[1].wrapping_add(b);
         $state[2] = $state[2].wrapping_add(c);
@@ -178,14 +173,21 @@ mod x86_64_impl {
     use super::scalar::compress_wk;
     use super::K;
     use core::arch::x86_64::{
-        _mm256_add_epi32, _mm256_alignr_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256,
-        _mm256_or_si256, _mm256_set_m128i, _mm256_shuffle_epi8, _mm256_slli_epi32,
-        _mm256_slli_si256, _mm256_srli_epi32, _mm256_srli_si256, _mm256_xor_si256, _mm_add_epi32,
-        _mm_alignr_epi8, _mm_loadu_si128, _mm_or_si128, _mm_set_epi32, _mm_set_epi8,
-        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
-        _mm_shuffle_epi8, _mm_slli_epi32, _mm_slli_si128, _mm_srli_epi32, _mm_srli_si128,
-        _mm_storeu_si128, _mm_xor_si128,
+        _mm256_add_epi32, _mm256_alignr_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_or_si256, _mm256_set_m128i, _mm256_shuffle_epi8,
+        _mm256_slli_epi32, _mm256_slli_si256, _mm256_srli_epi32, _mm256_srli_si256,
+        _mm256_xor_si256, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_or_si128,
+        _mm_set_epi32, _mm_set_epi8, _mm_sha256msg1_epu32, _mm_sha256msg2_epu32,
+        _mm_sha256rnds2_epu32, _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_slli_epi32, _mm_slli_si128,
+        _mm_srli_epi32, _mm_srli_si128, _mm_storeu_si128, _mm_xor_si128,
     };
+
+    macro_rules! k_vec_128 {
+        ($idx:expr) => {{
+            // SAFETY: Every call site passes `$idx <= 60`, keeping `$idx..$idx + 4` within `K: [u32; 64]`.
+            unsafe { _mm_loadu_si128(K.as_ptr().add($idx).cast()) }
+        }};
+    }
 
     /// Compresses full 64-byte blocks using x86-64 SHA-NI hardware instructions.
     ///
@@ -193,15 +195,13 @@ mod x86_64_impl {
     /// Caller must ensure runtime `sha`, `sse2`, `ssse3`, and `sse4.1` support.
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
     pub unsafe fn compress_blocks_shani(state: &mut [u32; 8], blocks: &[u8]) {
+        if blocks.len() < 64 {
+            return;
+        }
+
         macro_rules! step4 {
             ($state0:ident, $state1:ident, $msg:expr, $k_base:expr) => {{
-                let k_vec = _mm_set_epi32(
-                    K[$k_base + 3] as i32,
-                    K[$k_base + 2] as i32,
-                    K[$k_base + 1] as i32,
-                    K[$k_base] as i32,
-                );
-                let wk = _mm_add_epi32($msg, k_vec);
+                let wk = _mm_add_epi32($msg, k_vec_128!($k_base));
                 $state1 = _mm_sha256rnds2_epu32($state1, $state0, wk);
                 let wk_hi = _mm_shuffle_epi32::<0x0E>(wk);
                 $state0 = _mm_sha256rnds2_epu32($state0, $state1, wk_hi);
@@ -217,9 +217,21 @@ mod x86_64_impl {
         }
 
         let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let mut state0 = _mm_set_epi32(
+            state[0] as i32,
+            state[1] as i32,
+            state[4] as i32,
+            state[5] as i32,
+        );
+        let mut state1 = _mm_set_epi32(
+            state[2] as i32,
+            state[3] as i32,
+            state[6] as i32,
+            state[7] as i32,
+        );
         let mut off = 0usize;
-        while off + 64 <= blocks.len() {
-            // SAFETY: Loop guard `off + 64 <= blocks.len()` guarantees all 64 bytes at `off..off + 64` are in bounds.
+        while blocks.len() - off >= 64 {
+            // SAFETY: Loop guard `blocks.len() - off >= 64` guarantees `off..off + 64` is in bounds.
             let (m0, m1, m2, m3) = unsafe {
                 let ptr = blocks.as_ptr().add(off);
                 (
@@ -229,23 +241,13 @@ mod x86_64_impl {
                     _mm_loadu_si128(ptr.add(48).cast()),
                 )
             };
+            let state0_save = state0;
+            let state1_save = state1;
+
             let mut msg0 = _mm_shuffle_epi8(m0, bswap);
             let mut msg1 = _mm_shuffle_epi8(m1, bswap);
             let mut msg2 = _mm_shuffle_epi8(m2, bswap);
             let mut msg3 = _mm_shuffle_epi8(m3, bswap);
-
-            let mut state0 = _mm_set_epi32(
-                state[0] as i32,
-                state[1] as i32,
-                state[4] as i32,
-                state[5] as i32,
-            );
-            let mut state1 = _mm_set_epi32(
-                state[2] as i32,
-                state[3] as i32,
-                state[6] as i32,
-                state[7] as i32,
-            );
 
             step4!(state0, state1, msg0, 0);
             step4!(state0, state1, msg1, 4);
@@ -269,25 +271,27 @@ mod x86_64_impl {
                 round += 16;
             }
 
-            let mut s0 = [0u32; 4];
-            let mut s1 = [0u32; 4];
-            // SAFETY: `s0` and `s1` are 16-byte stack buffers valid for unaligned `_mm_storeu_si128`.
-            unsafe {
-                _mm_storeu_si128(s0.as_mut_ptr().cast(), state0);
-                _mm_storeu_si128(s1.as_mut_ptr().cast(), state1);
-            }
-
-            state[0] = state[0].wrapping_add(s0[3]);
-            state[1] = state[1].wrapping_add(s0[2]);
-            state[2] = state[2].wrapping_add(s1[3]);
-            state[3] = state[3].wrapping_add(s1[2]);
-            state[4] = state[4].wrapping_add(s0[1]);
-            state[5] = state[5].wrapping_add(s0[0]);
-            state[6] = state[6].wrapping_add(s1[1]);
-            state[7] = state[7].wrapping_add(s1[0]);
-
+            state0 = _mm_add_epi32(state0, state0_save);
+            state1 = _mm_add_epi32(state1, state1_save);
             off += 64;
         }
+
+        let mut s0 = [0u32; 4];
+        let mut s1 = [0u32; 4];
+        // SAFETY: `s0` and `s1` are 16-byte stack buffers valid for unaligned `_mm_storeu_si128`.
+        unsafe {
+            _mm_storeu_si128(s0.as_mut_ptr().cast(), state0);
+            _mm_storeu_si128(s1.as_mut_ptr().cast(), state1);
+        }
+
+        state[0] = s0[3];
+        state[1] = s0[2];
+        state[2] = s1[3];
+        state[3] = s1[2];
+        state[4] = s0[1];
+        state[5] = s0[0];
+        state[6] = s1[1];
+        state[7] = s1[0];
     }
 
     macro_rules! sigma0_128 {
@@ -320,29 +324,37 @@ mod x86_64_impl {
         }};
     }
 
-    macro_rules! k_vec_128 {
-        ($idx:expr) => {
-            _mm_set_epi32(
-                K[$idx + 3] as i32,
-                K[$idx + 2] as i32,
-                K[$idx + 1] as i32,
-                K[$idx] as i32,
-            )
-        };
-    }
-
-    macro_rules! schedule_block_128 {
-        ($m0:expr, $m1:expr, $m2:expr, $m3:expr, $bswap:expr, $wk:ident) => {{
-            let mut x0 = _mm_shuffle_epi8($m0, $bswap);
-            let mut x1 = _mm_shuffle_epi8($m1, $bswap);
-            let mut x2 = _mm_shuffle_epi8($m2, $bswap);
-            let mut x3 = _mm_shuffle_epi8($m3, $bswap);
+    /// Compresses full 64-byte blocks using x86-64 SSSE3 4-way message scheduling.
+    ///
+    /// # Safety
+    /// Caller must ensure runtime `ssse3` support.
+    #[target_feature(enable = "ssse3")]
+    #[inline(never)]
+    pub unsafe fn compress_blocks_ssse3(state: &mut [u32; 8], blocks: &[u8]) {
+        let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+        let mut wk = [0u32; 64];
+        let mut off = 0usize;
+        while blocks.len() - off >= 64 {
+            // SAFETY: Loop guard `blocks.len() - off >= 64` guarantees `off..off + 64` is in bounds.
+            let (m0, m1, m2, m3) = unsafe {
+                let ptr = blocks.as_ptr().add(off);
+                (
+                    _mm_loadu_si128(ptr.cast()),
+                    _mm_loadu_si128(ptr.add(16).cast()),
+                    _mm_loadu_si128(ptr.add(32).cast()),
+                    _mm_loadu_si128(ptr.add(48).cast()),
+                )
+            };
+            let mut x0 = _mm_shuffle_epi8(m0, bswap);
+            let mut x1 = _mm_shuffle_epi8(m1, bswap);
+            let mut x2 = _mm_shuffle_epi8(m2, bswap);
+            let mut x3 = _mm_shuffle_epi8(m3, bswap);
 
             macro_rules! store_wk_128 {
                 ($idx:expr, $x:expr) => {{
                     let sum = _mm_add_epi32($x, k_vec_128!($idx));
-                    // SAFETY: `$wk` has length 64 (`u32`) and every `$idx <= 60`, so `$idx..$idx + 4` fits cleanly.
-                    unsafe { _mm_storeu_si128($wk.as_mut_ptr().add($idx).cast(), sum) };
+                    // SAFETY: `wk` has length 64 (`u32`) and every `$idx <= 60`, so `$idx..$idx + 4` fits cleanly.
+                    unsafe { _mm_storeu_si128(wk.as_mut_ptr().add($idx).cast(), sum) };
                 }};
             }
 
@@ -363,30 +375,6 @@ mod x86_64_impl {
                 store_wk_128!(round + 12, x3);
                 round += 16;
             }
-        }};
-    }
-
-    /// Compresses full 64-byte blocks using x86-64 SSSE3 4-way message scheduling.
-    ///
-    /// # Safety
-    /// Caller must ensure runtime `ssse3` support.
-    #[target_feature(enable = "ssse3")]
-    pub unsafe fn compress_blocks_ssse3(state: &mut [u32; 8], blocks: &[u8]) {
-        let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
-        let mut wk = [0u32; 64];
-        let mut off = 0usize;
-        while off + 64 <= blocks.len() {
-            // SAFETY: Loop guard `off + 64 <= blocks.len()` guarantees 64 bytes at `off..off + 64` are in bounds.
-            let (m0, m1, m2, m3) = unsafe {
-                let ptr = blocks.as_ptr().add(off);
-                (
-                    _mm_loadu_si128(ptr.cast()),
-                    _mm_loadu_si128(ptr.add(16).cast()),
-                    _mm_loadu_si128(ptr.add(32).cast()),
-                    _mm_loadu_si128(ptr.add(48).cast()),
-                )
-            };
-            schedule_block_128!(m0, m1, m2, m3, bswap, wk);
             compress_wk(state, &wk);
             off += 64;
         }
@@ -401,7 +389,7 @@ mod x86_64_impl {
     /// Compresses full 64-byte blocks using x86-64 AVX2 2-block parallel message scheduling and BMI2 rounds.
     ///
     /// # Safety
-    /// Caller must ensure runtime `osxsave` (`XCR0[2:1]`), `avx2`, and `bmi2` support.
+    /// Caller must ensure runtime `osxsave` (`XCR0[2:1]`), `avx`, `avx2`, `bmi2`, `ssse3`, and `sse4.1` support.
     #[target_feature(enable = "avx2,bmi2")]
     pub unsafe fn compress_blocks_avx2_bmi2(state: &mut [u32; 8], blocks: &[u8]) {
         macro_rules! sigma0_256 {
@@ -435,13 +423,13 @@ mod x86_64_impl {
         }
 
         let bswap128 = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
-        let bswap256 = _mm256_set_m128i(bswap128, bswap128);
+        let bswap256 = _mm256_broadcastsi128_si256(bswap128);
         let mut wk0 = [0u32; 64];
         let mut wk1 = [0u32; 64];
         let mut off = 0usize;
 
-        while off + 128 <= blocks.len() {
-            // SAFETY: Loop guard `off + 128 <= blocks.len()` guarantees all 128 bytes at `off..off + 128` are in bounds.
+        while blocks.len() - off >= 128 {
+            // SAFETY: Loop guard `blocks.len() - off >= 128` guarantees `off..off + 128` is in bounds.
             let (m0, m1, m2, m3) = unsafe {
                 let p0 = blocks.as_ptr().add(off);
                 let p1 = p0.add(64);
@@ -469,8 +457,7 @@ mod x86_64_impl {
 
             macro_rules! store_wk_256 {
                 ($idx:expr, $x:expr) => {{
-                    let k128 = k_vec_128!($idx);
-                    let k256 = _mm256_set_m128i(k128, k128);
+                    let k256 = _mm256_broadcastsi128_si256(k_vec_128!($idx));
                     let sum = _mm256_add_epi32($x, k256);
                     // SAFETY: `wk0`/`wk1` have length 64 (`u32`) and `$idx <= 60`, so `$idx..$idx + 4` fits cleanly.
                     unsafe {
@@ -512,20 +499,9 @@ mod x86_64_impl {
             off += 128;
         }
 
-        if off + 64 <= blocks.len() {
-            // SAFETY: Branch guard `off + 64 <= blocks.len()` guarantees 64 bytes at `off..off + 64` are in bounds.
-            let (m0, m1, m2, m3) = unsafe {
-                let ptr = blocks.as_ptr().add(off);
-                (
-                    _mm_loadu_si128(ptr.cast()),
-                    _mm_loadu_si128(ptr.add(16).cast()),
-                    _mm_loadu_si128(ptr.add(32).cast()),
-                    _mm_loadu_si128(ptr.add(48).cast()),
-                )
-            };
-            schedule_block_128!(m0, m1, m2, m3, bswap128, wk0);
-            // SAFETY: Caller has already verified `avx2` + `bmi2` support.
-            unsafe { compress_wk_bmi2(state, &wk0) };
+        if blocks.len() - off >= 64 {
+            // SAFETY: Caller verified `BIT_SSSE3` + `BIT_AVX2` (`AVX2` supersedes `SSSE3`).
+            unsafe { compress_blocks_ssse3(state, &blocks[off..]) };
         }
     }
 }
@@ -567,11 +543,11 @@ mod aarch64_impl {
             unsafe { (vld1q_u32(state.as_ptr()), vld1q_u32(state.as_ptr().add(4))) };
 
         let mut off = 0usize;
-        while off + 64 <= blocks.len() {
+        while blocks.len() - off >= 64 {
             let abcd_save = abcd;
             let efgh_save = efgh;
 
-            // SAFETY: Loop guard `off + 64 <= blocks.len()` guarantees all 64 bytes at `off..off + 64` are in bounds.
+            // SAFETY: Loop guard `blocks.len() - off >= 64` guarantees `off..off + 64` is in bounds.
             let (raw0, raw1, raw2, raw3) = unsafe {
                 let ptr = blocks.as_ptr().add(off);
                 (
