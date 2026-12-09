@@ -1,5 +1,8 @@
 # Production roadmap
 
+Updated 2026-12-09: Post-`v0.5.1` incoming issues ([#727](https://github.com/nodewright/microfat/issues/727)–[#734](https://github.com/nodewright/microfat/issues/734),
+plus split [#735](https://github.com/nodewright/microfat/issues/735)) were verified and scheduled across
+`v0.6.0`, `v0.7.0`, and `Future / Demand-Driven` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
 Updated 2026-12-08: `v0.5.1` passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
 and advisory scan gates and was published immutable (`473301319`). Independently reviewed public
 archive audits and clean native bootstrap checks passed, the authenticated `v0.5.1` Homebrew recipe
@@ -92,15 +95,15 @@ added ShellCheck. They are merged into `main`; they are not new work to implemen
 flowchart LR
     v050["`v0.5.0 (Shipped)
     Rust stubs, opt-in Format v3,
-    formal gates, Diátaxis portal`"] --> v051["`v0.5.1 (Active Patch)
+    formal gates, Diátaxis portal`"] --> v051["`v0.5.1 (Shipped)
     Security hardening, v0.5.0 fixes,
     formal sync, CI/tap, #701/#702`"]
     v051 --> v060["`v0.6.0 (Format v3 Perf)
-    Direct mmap v3 decode, packV3 RAM/pipe,
-    CLI perf & ADR-0014 default gate`"]
+    Direct mmap v3 decode, AVX2 SHA-256,
+    v3 ceil workers, packV3, CLI perf & ADR-0014 gate`"]
     v060 --> v070["`v0.7.0 (Enterprise)
-    fs-verity warm cache, GOFIPS140,
-    extended fuzzing, DISA STIG, OpenSSF/SLSA L3`"]
+    fs-verity, cache gc, CleanChildEnv,
+    GOFIPS140, fuzzing, STIG, OpenSSF/SLSA L3`"]
     v070 --> v100["`v1.0.0 (GA Stability)
     Wire/CLI/API freeze &
     supported release lifecycle`"]
@@ -116,8 +119,8 @@ flowchart LR
 | [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 | [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
-| [v0.6.0](https://github.com/users/nodewright/projects/1) | Planned | Format v3 decode/pack performance wave, CLI I/O elimination, `zrip-decode` evaluation, and paired native `amd64`/`arm64` re-qualification for `ADR-0014` Format v3 default promotion | Enterprise STIG/FIPS lanes, macOS portability, and parked delta/graph research |
-| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, `GOFIPS140` compatibility lane, extended continuous fuzzing, DISA STIG host qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Fleet policy/tuner UIs and dedicated-hardware certification |
+| [v0.6.0](https://github.com/users/nodewright/projects/1) | Planned | Format v3 decode/pack performance wave (`MappedWritableFile`, AVX2 `FastSha256`, ceil v3 workers), `--v3-chunk-size`, `sbom --app-version`, CLI I/O elimination, `zrip-decode` evaluation, and paired native `amd64`/`arm64` re-qualification for `ADR-0014` Format v3 default promotion | Enterprise STIG/FIPS lanes, macOS portability, and parked delta/graph research |
+| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Fleet policy/tuner UIs and dedicated-hardware certification |
 | [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance | Uncommitted `Future / Demand-Driven` proposals |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
@@ -345,26 +348,34 @@ kept Format v3 opt-in solely due to `pack_wall_ns` overhead (`+165%` median on `
 directly targets those measured bottlenecks and eliminates redundant full-binary I/O across CLI
 workflows before re-running paired native qualification:
 
-- **Format v3 runtime decode (`perf(stub,v3)`):** Decode verified disjoint Format v3 extents directly
-  into `MappedWritableFile` (`MAP_SHARED`, dropped before `F_SEAL_WRITE`) and stream `orig_sha256`
-  hot in cache, removing per-extent `pwrite` syscall overhead and cold post-decode re-reads.
+- **Format v3 runtime decode & non-SHA-NI hashing (`perf(stub,v3)`, [#727](https://github.com/nodewright/microfat/issues/727), [#732](https://github.com/nodewright/microfat/issues/732)):**
+  Decode verified disjoint Format v3 extents directly into `MappedWritableFile` (`MAP_SHARED`, dropped
+  before `F_SEAL_WRITE`) and stream `orig_sha256` hot in cache, removing per-extent `pwrite` syscall
+  overhead and cold post-decode re-reads. Add an `OSXSAVE`/`XCR0`-gated x86-64 AVX2/SSSE3 tier and
+  crate-scoped `opt-level = 3` hot path for `FastSha256` on non-SHA-NI CPUs ([#727](https://github.com/nodewright/microfat/issues/727)),
+  and use overflow-safe ceiling rounding (clamped by `online_cpu_count()`) plus memory-bounded
+  `MICROFAT_V3_WORKERS` for Format v3 worker admission under fractional cgroup CPU quotas ([#732](https://github.com/nodewright/microfat/issues/732)).
 - **Format v3 packing throughput & peak RAM (`perf(pack,v3)` & [#575](https://github.com/nodewright/microfat/issues/575)):** Reuse probe/chunk
   buffers, deduplicate before filtering, release raw blocks after compression, avoid retaining
   losing dictionary-trial pools simultaneously, and pipeline baseline `GOCACHE` warmup with
   streaming Format v3 filtering/chunking/compression while preserving bit-identical output under
   `SOURCE_DATE_EPOCH`.
-- **Format v3 deduplication visibility & aliasing ([#574](https://github.com/nodewright/microfat/issues/574)):** Report per-variant unique block and
-  marginal compressed-byte contributions in `pack`/`inspect`, and add opt-in `--prune-redundant`
-  static recipe aliasing when higher tiers add zero unique blocks.
+- **Format v3 deduplication visibility, aliasing & chunk tuning ([#574](https://github.com/nodewright/microfat/issues/574), [#731](https://github.com/nodewright/microfat/issues/731)):**
+  Report per-variant unique block and marginal compressed-byte contributions in `pack`/`inspect`, add
+  opt-in `--prune-redundant` static recipe aliasing when higher tiers add zero unique blocks, expose
+  `--v3-chunk-size` on `pack`/manifests, and evaluate section-aware non-`.text` CDC chunking gated on
+  post-`MappedWritableFile` decode benchmarks.
 - **Codec cold-decode evaluation (`zrip-decode` vs `minio/minlz`):** Benchmark `zrip-decode`
   SIMD/BMI2/FSE fast paths (improving both Format v2 and Format v3 with zero container/proof churn)
   against offline `minio/minlz` Format v3 blocks while keeping `#![no_std]` static-musl footprint
   and TCB boundaries intact.
-- **CLI I/O & hashing efficiency (`perf(update)`, `perf(prewarm)`, `perf(pack,inspect)`):** Reduce
-  `microfat update` full-generation SHA-256 passes from `6–8x` to `1–2x`, eliminate double
+- **CLI I/O, hashing & SBOM hygiene (`perf(update)`, `perf(prewarm)`, `perf(pack,inspect)`, [#735](https://github.com/nodewright/microfat/issues/735)):**
+  Reduce `microfat update` full-generation SHA-256 passes from `6–8x` to `1–2x`, eliminate double
   full-file hashing and pin a single validated `dirFD` in non-executing `microfat prewarm`, try
-  `FICLONE` / private-artifact reuse in `BuildAndPack`, and eliminate full-variant heap buffering
-  in `InspectBuildInfo` and `releasecheck.ValidateArchive`.
+  `FICLONE` / private-artifact reuse in `BuildAndPack`, eliminate full-variant heap buffering in
+  `InspectBuildInfo` and `releasecheck.ValidateArchive`, and add `--app-version` to `microfat sbom`
+  ([#735](https://github.com/nodewright/microfat/issues/735), split from [#730](https://github.com/nodewright/microfat/issues/730))
+  to override `(devel)`/`""` root and variant versions in `-buildvcs=false` releases.
 - **ADR-0014 default-promotion gate:** Re-run canonical paired `amd64`/`arm64` benchmarks and
   `128/256/512 MiB` memory envelopes to decide via an updated ADR whether `--format-version 3`
   graduates to default (globally or per profile). Retaining Format v2 as default remains a valid
@@ -381,11 +392,24 @@ Builds on `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix]
   verity-capable filesystems (`ext4`/`f2fs`/`btrfs`), with fail-safe fallback to full descriptor
   SHA-256 on `tmpfs`/`overlayfs`. (Window-accurate Zstd budgets and SHA-NI/ARMv8-SHA2 dispatch
   already shipped in `v0.5.0`.)
-- **Regulated enterprise hardening ([#547](https://github.com/nodewright/microfat/issues/547)):**
+- **Bounded cache GC & fleet diagnostics ([#729](https://github.com/nodewright/microfat/issues/729), [#733](https://github.com/nodewright/microfat/issues/733)):**
+  Build `microfat cache status/gc` (with `mtime` grace protection for active `.exec-*.tmp` staging
+  files) and shared-cache-safe `--prune` on top of `v0.6.0`'s pinned `dirFD` refactor and `fs-verity`
+  status checks ([#729](https://github.com/nodewright/microfat/issues/729)), and add read-only
+  `--microfat:verify [--all] [--json]` container-integrity checks (distinct from external publisher
+  authenticity) to `microfat-stub-full` ([#733](https://github.com/nodewright/microfat/issues/733))
+  before locking the `v1.0.0` stub surface.
+- **Subprocess environment hygiene (`runtimeinfo.CleanChildEnv`, [#728](https://github.com/nodewright/microfat/issues/728)):**
+  Add `runtimeinfo.CleanChildEnv` (in cross-language test parity with `is_microfat_internal_env`)
+  and evaluate opt-in launcher telemetry export suppression (`MICROFAT_EXPORT_META=0`, documenting its
+  interaction with `CleanChildEnv` and `ResolveVerifiedExecutable`) prior to the `v1.0.0` API freeze.
+- **Regulated enterprise hardening & standalone SBOM compatibility ([#547](https://github.com/nodewright/microfat/issues/547), [#730](https://github.com/nodewright/microfat/issues/730)):**
   Add a scheduled `GOFIPS140` / `GODEBUG=fips140=only` CI compatibility lane with explicit module
   boundary documentation, expand beyond `2s` PR smoke fuzzing to scheduled extended continuous
-  fuzzing, and qualify hardened Linux hosts (SELinux enforcing, `fapolicyd`, IMA/EVM, kernel FIPS
-  mode).
+  fuzzing, qualify hardened Linux hosts (SELinux enforcing, `fapolicyd`, IMA/EVM, kernel FIPS
+  mode), and add opt-in CycloneDX `1.6` / SPDX `2.3` export strictly to standalone `microfat sbom`
+  ([#730](https://github.com/nodewright/microfat/issues/730)) while retaining CycloneDX `1.7` + SPDX
+  `3.0.1` for microfat's own release SBOMs.
 - **Supply-chain assurance follow-through:** Register the public OpenSSF Best Practices Passing
   badge (`bestpractices.dev`) and evaluate isolated reusable builder architecture for migrating
   from SLSA v1.0 Build L2 to **SLSA Build L3**.
@@ -439,6 +463,7 @@ compatibility/rollback plan.
 | Fleet policy files, reduced-capability macOS launcher, and generalized non-level CPU capabilities | [#16](https://github.com/nodewright/microfat/issues/16), [#17](https://github.com/nodewright/microfat/issues/17), [#159](https://github.com/nodewright/microfat/issues/159) |
 | Workload analysis first; packaging search and capacity/cost models consume its evidence | [#95](https://github.com/nodewright/microfat/issues/95), [#48](https://github.com/nodewright/microfat/issues/48), [#94](https://github.com/nodewright/microfat/issues/94) |
 | Optional dedicated-hardware qualification with explicit host availability/ownership | [#182](https://github.com/nodewright/microfat/issues/182) |
+| Packaging variant-directory discovery and atomic `--verify` (re-scoped away from single-pass OSS GoReleaser `artifacts.json` hooks due to pipeline ordering) | [#734](https://github.com/nodewright/microfat/issues/734) |
 
 These proposals have no promised release/date. A concrete user need, focused design, owner and
 reproducible evidence are required before promotion. Dedicated hardware is optional; hosted results
