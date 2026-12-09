@@ -474,6 +474,52 @@ struct V3BlockSchedule {
     orig_extents: Vec<V3Extent>,
 }
 
+fn sift_down_v3_jobs(
+    jobs: &mut [V3BlockJob],
+    grouped_extents: &[V3IndexedExtent],
+    mut root: usize,
+    end: usize,
+) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut swap_idx = root;
+        let job_off = |idx: usize| grouped_extents[jobs[idx].ext_start].ext.variant_offset;
+        if job_off(swap_idx) < job_off(left) {
+            swap_idx = left;
+        }
+        let right = left + 1;
+        if right < end && job_off(swap_idx) < job_off(right) {
+            swap_idx = right;
+        }
+        if swap_idx == root {
+            break;
+        }
+        jobs.swap(root, swap_idx);
+        root = swap_idx;
+    }
+}
+
+fn heapsort_v3_jobs(jobs: &mut [V3BlockJob], grouped_extents: &[V3IndexedExtent]) {
+    let n = jobs.len();
+    if n < 2 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down_v3_jobs(jobs, grouped_extents, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        jobs.swap(0, end);
+        sift_down_v3_jobs(jobs, grouped_extents, 0, end);
+    }
+}
+
 fn build_v3_block_jobs(index: &V3ValidatedIndex<'_>) -> Result<V3BlockSchedule, &'static str> {
     let ext_cap = index.selected.extent_count as usize;
     let mut orig_extents = Vec::with_capacity(ext_cap);
@@ -518,7 +564,7 @@ fn build_v3_block_jobs(index: &V3ValidatedIndex<'_>) -> Result<V3BlockSchedule, 
         });
         pos = end;
     }
-    jobs.sort_unstable_by_key(|j| grouped_extents[j.ext_start].ext.variant_offset);
+    heapsort_v3_jobs(&mut jobs, &grouped_extents);
     Ok(V3BlockSchedule {
         jobs,
         grouped_extents,
@@ -986,10 +1032,15 @@ where
     }
 
     let actual_sha = if let Some(map) = dst_map.take() {
-        let slice = map.as_slice();
-        for ext in &orig_extents[hashed_ext..] {
-            let (start, len) = extent_byte_range(ext, slice.len())?;
-            orig_hasher.update(&slice[start..start + len]);
+        if hashed_ext < orig_extents.len() {
+            for ready in &extent_ready[hashed_ext..] {
+                if !ready.load(Ordering::Acquire) {
+                    return Err("reconstructed Format v3 payload incomplete");
+                }
+            }
+            let slice = map.as_slice();
+            let (tail_start, _) = extent_byte_range(&orig_extents[hashed_ext], slice.len())?;
+            orig_hasher.update(&slice[tail_start..]);
         }
         // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE` (`LAW-VERUS-05`).
         drop(map);
@@ -1634,6 +1685,162 @@ mod tests {
         .expect("tight V3 budget after fixed worker overhead should admit 1 worker");
         assert_eq!(tight_plan.workers, 1);
         assert_eq!(tight_plan.zstd_max_window, 2048);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reversed_block_order_parallel_v3_mmap_and_pwrite_extraction() {
+        const BLOCK_COUNT: usize = 8;
+        let dir = make_temp_dir("v3-rev8");
+
+        let mut ext_orig_blocks = Vec::with_capacity(BLOCK_COUNT);
+        let mut base_positions = Vec::with_capacity(BLOCK_COUNT);
+        let mut orig = Vec::new();
+        for i in 0..BLOCK_COUNT {
+            let mut raw = vec![0x90u8; 64];
+            raw[0] = 0xE8;
+            raw[1..5].copy_from_slice(&((i as u32) * 0x11 + 0x10).to_le_bytes());
+            raw[8] = b'A' + (i as u8);
+            raw[63] = b'0' + (i as u8);
+            orig.extend_from_slice(&raw);
+            ext_orig_blocks.push(raw);
+            base_positions.push(0x1000u32 + (i as u32) * 0x100);
+        }
+        let orig_sha = FastSha256::digest(&orig);
+
+        // Store pool blocks in reversed order: extent `ext_i` references `block_idx = 7 - ext_i`.
+        let mut container = b"STUBHDR!".to_vec();
+        let mut pool_entries = Vec::with_capacity(BLOCK_COUNT);
+        for blk_idx in 0..BLOCK_COUNT {
+            let ext_i = BLOCK_COUNT - 1 - blk_idx;
+            let mut post_filter = ext_orig_blocks[ext_i].clone();
+            let filtered = ext_i.is_multiple_of(2);
+            if filtered {
+                transform_x86_64(&mut post_filter, base_positions[ext_i], true);
+            }
+            let raw_sha = FastSha256::digest(&post_filter);
+            let off = container.len() as u64;
+            let (codec, stored) = if blk_idx % 2 == 1 {
+                (2u8, build_lz4_uncompressed_frame(&post_filter))
+            } else {
+                (0u8, post_filter.clone())
+            };
+            container.extend_from_slice(&stored);
+            pool_entries.push((off, stored.len(), post_filter.len(), codec, raw_sha));
+        }
+
+        let index_off = container.len() as u64;
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"\x00\xFAM3");
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(b"app");
+        idx.push(5);
+        idx.extend_from_slice(b"linux");
+        idx.push(5);
+        idx.extend_from_slice(b"amd64");
+        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        idx.push(0); // no dict
+
+        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
+        for (off, csz, rsz, codec, sha) in &pool_entries {
+            idx.extend_from_slice(&off.to_le_bytes());
+            idx.extend_from_slice(&(*csz as u32).to_le_bytes());
+            idx.extend_from_slice(&(*rsz as u32).to_le_bytes());
+            idx.push(*codec);
+            idx.extend_from_slice(sha);
+        }
+
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.push(2);
+        idx.extend_from_slice(b"v1");
+        idx.push(V3_VARIANT_FLAG_FILTERED);
+        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
+        idx.extend_from_slice(&orig_sha);
+        idx.extend_from_slice(&0u32.to_le_bytes());
+
+        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
+        let mut var_off = 0u64;
+        for (ext_i, raw) in ext_orig_blocks.iter().enumerate() {
+            let blk_idx = (BLOCK_COUNT - 1 - ext_i) as u32;
+            idx.extend_from_slice(&blk_idx.to_le_bytes());
+            idx.extend_from_slice(&var_off.to_le_bytes());
+            idx.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            if ext_i.is_multiple_of(2) {
+                idx.push(V3_EXTENT_FLAG_FILTERED);
+                idx.extend_from_slice(&base_positions[ext_i].to_le_bytes());
+            } else {
+                idx.push(0);
+            }
+            var_off += raw.len() as u64;
+        }
+
+        let idx_len = idx.len();
+        let idx_sha = FastSha256::digest(&idx);
+        container.extend_from_slice(&idx);
+
+        let src_path = dir.join("rev8.fat");
+        fs::write(&src_path, &container).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        use std::os::fd::AsRawFd;
+        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
+
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: index_off,
+            index_size: idx_len,
+            expected_index_sha256: idx_sha,
+        };
+        let validated = verify_and_select_v3(
+            &tr,
+            &container[index_off as usize..index_off as usize + idx_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+
+        let schedule = build_v3_block_jobs(&validated).unwrap();
+        assert_eq!(schedule.jobs.len(), BLOCK_COUNT);
+        assert!(schedule.jobs.windows(2).all(|w| {
+            schedule.grouped_extents[w[0].ext_start].ext.variant_offset
+                < schedule.grouped_extents[w[1].ext_start].ext.variant_offset
+        }));
+
+        let plan = V3ExtractionPlan {
+            zstd_max_window: MAX_ZSTD_WINDOW,
+            max_block_raw_size: 64,
+            workers: 4,
+            unique_blocks: BLOCK_COUNT,
+        };
+
+        for allow_mmap_dst in [true, false] {
+            let out_path = dir.join(format!("rev8-{allow_mmap_dst}.out"));
+            let out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&out_path)
+                .unwrap();
+            out_file.set_len(orig.len() as u64).unwrap();
+            extract_v3_variant_to_fd_with_mmap(
+                src_fd.as_raw_fd(),
+                mapped.as_ref(),
+                &validated,
+                None,
+                &plan,
+                out_file.as_raw_fd(),
+                allow_mmap_dst,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(&out_path).unwrap(),
+                orig,
+                "rev8 output mismatch for allow_mmap_dst={allow_mmap_dst}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
