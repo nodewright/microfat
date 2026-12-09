@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
 )
@@ -100,6 +102,25 @@ type GeneratorMetadata struct {
 	Created      time.Time
 	SupplierName string
 	SupplierURL  string
+	AppVersion   string
+}
+
+// ValidateAppVersion trims and validates an explicit application version override.
+// It rejects empty/whitespace-only values, invalid UTF-8, embedded whitespace, and control characters.
+func ValidateAppVersion(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("app version cannot be empty")
+	}
+	if !utf8.ValidString(trimmed) {
+		return "", fmt.Errorf("invalid app version %q: must be valid UTF-8", raw)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", fmt.Errorf("invalid app version %q: whitespace and control characters are not allowed", raw)
+		}
+	}
+	return trimmed, nil
 }
 
 // GenerateBinaryCycloneDX generates and self-validates a CycloneDX 1.7 SBOM combining
@@ -126,6 +147,15 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 		return nil, nil, err
 	}
 
+	var appVersionOverride string
+	if meta.AppVersion != "" {
+		var err error
+		appVersionOverride, err = ValidateAppVersion(meta.AppVersion)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	rootName := artifact.FileName
 	if rootName == "" {
 		rootName = artifact.AppName
@@ -134,7 +164,10 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 		rootName = "microfat-binary"
 	}
 
-	rootVersion := inferUniformAppVersion(artifact.Variants)
+	rootVersion := appVersionOverride
+	if rootVersion == "" {
+		rootVersion = inferUniformAppVersion(artifact.Variants)
+	}
 	rootProps := appendKeyValueProps(nil,
 		"microfat:component_type", "file",
 		"microfat:app_name", artifact.AppName,
@@ -184,7 +217,7 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 	dependencies = append(dependencies, stubDep)
 
 	for _, v := range artifact.Variants {
-		vComp, vDep, err := buildVariantComponent(artifact, v, modules, explicitSupplier)
+		vComp, vDep, err := buildVariantComponent(artifact, v, modules, explicitSupplier, appVersionOverride)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -422,6 +455,7 @@ func buildVariantComponent(
 	v VariantInventory,
 	libs map[string]cdx.Component,
 	explicitSupplier *cdx.OrganizationalEntity,
+	appVersionOverride string,
 ) (cdx.Component, cdx.Dependency, error) {
 	name := "variant-" + v.Level
 	if artifact.AppName != "" {
@@ -460,17 +494,22 @@ func buildVariantComponent(
 		supplier = FirstPartySupplier()
 	}
 
+	variantVersion := v.MainVersion
+	if appVersionOverride != "" {
+		variantVersion = appVersionOverride
+	}
+
 	comp := cdx.Component{
 		BOMRef:     "variant-" + sanitizeSPDXFragment(v.Level),
 		Type:       cdx.ComponentTypeApplication,
 		Name:       name,
-		Version:    v.MainVersion,
+		Version:    variantVersion,
 		Supplier:   supplier,
 		Hashes:     sha256HashList(v.SHA256),
 		Properties: &props,
 	}
-	if v.MainVersion != "" {
-		comp.PackageURL = "pkg:generic/" + url.PathEscape(name) + "@" + url.PathEscape(v.MainVersion)
+	if variantVersion != "" {
+		comp.PackageURL = "pkg:generic/" + url.PathEscape(name) + "@" + url.PathEscape(variantVersion)
 	}
 
 	depSet := make(map[string]struct{}, len(v.Deps))
@@ -591,6 +630,9 @@ func binarySerialUUID(binarySHA256 string, meta GeneratorMetadata) string {
 	payload := binarySHA256 + "\n" + meta.ToolName + "\n" + meta.Version + "\n" + meta.Commit + "\n" + created
 	if supName, supURL := strings.TrimSpace(meta.SupplierName), strings.TrimSpace(meta.SupplierURL); supName != "" || supURL != "" {
 		payload += fmt.Sprintf("\n%d:%s\n%d:%s", len(supName), supName, len(supURL), supURL)
+	}
+	if appVer := strings.TrimSpace(meta.AppVersion); appVer != "" {
+		payload += fmt.Sprintf("\nappver:%d:%s", len(appVer), appVer)
 	}
 	digest := sha256.Sum256([]byte(payload))
 	digest[versionIndex] = digest[versionIndex]&versionRetainMask | versionMask
