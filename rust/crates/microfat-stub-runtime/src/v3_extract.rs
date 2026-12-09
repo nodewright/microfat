@@ -9,9 +9,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use microfat_stub_core::cgroup::{
-    admit_v3_decode_workers, compute_gomaxprocs, zstd_decoder_memory, DEFAULT_MIN_HEADROOM_BYTES,
-    DEFAULT_ZSTD_MAX_DECODER_MEMORY, DEFAULT_ZSTD_MAX_WINDOW, DEFAULT_ZSTD_OVERHEAD_BYTES,
-    UNLIMITED_CGROUP_V1_THRESHOLD, V3_WORKER_STACK_BYTES,
+    admit_v3_decode_workers, compute_v3_worker_cpu_cap, parse_v3_workers_override,
+    zstd_decoder_memory, DEFAULT_MIN_HEADROOM_BYTES, DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+    DEFAULT_ZSTD_MAX_WINDOW, DEFAULT_ZSTD_OVERHEAD_BYTES, UNLIMITED_CGROUP_V1_THRESHOLD,
+    V3_WORKER_STACK_BYTES,
 };
 use microfat_stub_core::codec_bounds::{
     compute_extraction_zstd_max_window, LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW, MIN_ZSTD_WINDOW,
@@ -30,7 +31,7 @@ use crate::extract::{
     hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_push_decoder,
     try_load_verified_dict, verify_variant_integrity,
 };
-use crate::io::{online_cpu_count, pread_exact, pwrite_all_fd, ByteCow, MappedFile};
+use crate::io::{getenv_bytes, online_cpu_count, pread_exact, pwrite_all_fd, ByteCow, MappedFile};
 use crate::sha256_hw::FastSha256;
 
 const V3_COPY_BUFFER_ALLOWANCE: i64 = 32 * 1024;
@@ -245,6 +246,26 @@ pub fn plan_v3_extraction(
     index: &V3ValidatedIndex<'_>,
     for_memfd: bool,
 ) -> Result<V3ExtractionPlan, &'static str> {
+    plan_v3_extraction_with_options(
+        limits,
+        self_fd,
+        mapped,
+        index,
+        for_memfd,
+        online_cpu_count(),
+        getenv_bytes(b"MICROFAT_V3_WORKERS\0"),
+    )
+}
+
+pub fn plan_v3_extraction_with_options(
+    limits: Option<CgroupLimits>,
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    for_memfd: bool,
+    online_cpus: usize,
+    workers_override_raw: Option<&[u8]>,
+) -> Result<V3ExtractionPlan, &'static str> {
     let payload_i64 = i64::try_from(index.selected.uncompressed_size)
         .map_err(|_| "payload size overflows i64")?;
     let dict_i64 = match index.dict {
@@ -321,9 +342,11 @@ pub fn plan_v3_extraction(
     let v3_fixed_overhead = V3_COPY_BUFFER_ALLOWANCE
         .saturating_add(lz4_worker_mem)
         .saturating_add(max_block_raw_size as i64);
-    let cpu_cap = limits
-        .and_then(|l| compute_gomaxprocs(l.quota_us, l.period_us))
-        .map_or_else(online_cpu_count, |q| usize::try_from(q).unwrap_or(1).max(1));
+    let auto_cpu_cap = match limits {
+        Some(l) => compute_v3_worker_cpu_cap(l.quota_us, l.period_us, online_cpus),
+        None => online_cpus.max(1),
+    };
+    let cpu_cap = parse_v3_workers_override(workers_override_raw).unwrap_or(auto_cpu_cap);
 
     let inspected_win = if uses_zstd && has_inspected_zstd_win && !has_uninspected_zstd {
         Some(max_inspected_win)
@@ -1377,6 +1400,155 @@ mod tests {
         .expect("tight V3 budget after fixed worker overhead should admit 1 worker");
         assert_eq!(tight_plan.workers, 1);
         assert_eq!(tight_plan.zstd_max_window, 2048);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_v3_extraction_uses_ceil_quota_and_memory_bounded_workers_override() {
+        let dir = make_temp_dir("v3-ceil-workers");
+        let built = build_synthetic_v3_container(V3_MACHINE_X86_64, false);
+        let src_path = dir.join("ceil.fat");
+        fs::write(&src_path, &built.bytes).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: built.index_offset,
+            index_size: built.index_len,
+            expected_index_sha256: built.index_sha,
+        };
+        let idx_start = built.index_offset as usize;
+        let validated = verify_and_select_v3(
+            &tr,
+            &built.bytes[idx_start..idx_start + built.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+
+        let raw_fd = src_fd.as_raw_fd();
+        let mk_limits = |quota_us: i64, mem: i64| CgroupLimits {
+            version: 2,
+            memory_limit: Some(mem),
+            memory_high: None,
+            effective_memory_limit: Some(mem),
+            live_memfd_ceiling: Some(mem),
+            quota_us,
+            period_us: 100_000,
+        };
+
+        // Fractional quota 1.5 cores -> ceil gives 2 workers on a 4-CPU host.
+        let p_150 = plan_v3_extraction_with_options(
+            Some(mk_limits(150_000, 256 * 1024 * 1024)),
+            raw_fd,
+            None,
+            &validated,
+            true,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_150.workers, 2);
+
+        // <= 1.0 core -> strictly 1 worker.
+        for quota in [50_000, 100_000] {
+            let p_one = plan_v3_extraction_with_options(
+                Some(mk_limits(quota, 256 * 1024 * 1024)),
+                raw_fd,
+                None,
+                &validated,
+                true,
+                4,
+                None,
+            )
+            .unwrap();
+            assert_eq!(p_one.workers, 1);
+        }
+
+        // Quota higher than host vCPUs -> clamped by online_cpu_count.
+        let p_clamped = plan_v3_extraction_with_options(
+            Some(mk_limits(800_000, 256 * 1024 * 1024)),
+            raw_fd,
+            None,
+            &validated,
+            true,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_clamped.workers, 2);
+
+        // Explicit MICROFAT_V3_WORKERS=1 pins single worker on 4-core quota.
+        let p_pin_1 = plan_v3_extraction_with_options(
+            Some(mk_limits(400_000, 256 * 1024 * 1024)),
+            raw_fd,
+            None,
+            &validated,
+            true,
+            4,
+            Some(b"1"),
+        )
+        .unwrap();
+        assert_eq!(p_pin_1.workers, 1);
+
+        // Explicit MICROFAT_V3_WORKERS=3 allowed under 1.0-core quota when memory permits.
+        let p_pin_3 = plan_v3_extraction_with_options(
+            Some(mk_limits(100_000, 256 * 1024 * 1024)),
+            raw_fd,
+            None,
+            &validated,
+            true,
+            4,
+            Some(b"3"),
+        )
+        .unwrap();
+        assert_eq!(p_pin_3.workers, 3);
+
+        // Invalid or zero MICROFAT_V3_WORKERS falls back to ceil(quota/period).
+        for bad in [b"".as_slice(), b"0", b"abc", b"-2"] {
+            let p_fallback = plan_v3_extraction_with_options(
+                Some(mk_limits(150_000, 256 * 1024 * 1024)),
+                raw_fd,
+                None,
+                &validated,
+                true,
+                4,
+                Some(bad),
+            )
+            .unwrap();
+            assert_eq!(p_fallback.workers, 2);
+        }
+
+        // Tight memory ceiling permitting only 1 worker (~76 MiB base overhead for Lz4 + 64 MiB
+        // headroom <= 80 MiB < ~88.6 MiB required for 2 workers):
+        // MICROFAT_V3_WORKERS=99 must stay bounded to 1 worker without bypassing memory admission.
+        let tight_mem = 80 * 1024 * 1024;
+        let p_mem_bound = plan_v3_extraction_with_options(
+            Some(mk_limits(400_000, tight_mem)),
+            raw_fd,
+            None,
+            &validated,
+            true,
+            4,
+            Some(b"99"),
+        )
+        .unwrap();
+        assert_eq!(p_mem_bound.workers, 1);
+
+        // Budget below 1-worker requirement still fails closed even with MICROFAT_V3_WORKERS.
+        assert_eq!(
+            plan_v3_extraction_with_options(
+                Some(mk_limits(400_000, 32 * 1024 * 1024)),
+                raw_fd,
+                None,
+                &validated,
+                true,
+                4,
+                Some(b"4"),
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds cgroup ceiling"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
