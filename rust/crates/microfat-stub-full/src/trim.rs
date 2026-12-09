@@ -560,9 +560,7 @@ pub fn extract_v3_to_fd(
 mod tests {
     use super::*;
     use microfat_stub_core::format::{parse_v2_index_all, Compression};
-    use microfat_stub_core::format_v3::{
-        parse_v3_index_all, V3_MACHINE_X86_64, V3_VARIANT_FLAG_FILTERED,
-    };
+    use microfat_stub_core::format_v3::{parse_v3_index_all, V3_VARIANT_FLAG_FILTERED};
 
     #[test]
     fn v2_trimmed_index_roundtrips_through_core_parser() {
@@ -600,30 +598,12 @@ mod tests {
         let blk0_sha = [0x11; 32];
         let blk1_sha = [0x22; 32];
         let mut raw = Vec::new();
-        raw.extend_from_slice(INDEX_MAGIC_V3);
-        raw.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
-        raw.extend_from_slice(&4u16.to_le_bytes());
-        raw.extend_from_slice(b"demo");
-        raw.push(5);
-        raw.extend_from_slice(b"linux");
-        raw.push(5);
-        raw.extend_from_slice(b"amd64");
-        raw.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        raw.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        raw.push(0); // no dict
+        crate::test_fixtures::push_v3_index_header(&mut raw, b"demo", None);
         raw.extend_from_slice(&2u32.to_le_bytes()); // 2 blocks
                                                     // block 0 (unused by v3)
-        raw.extend_from_slice(&4096u64.to_le_bytes());
-        raw.extend_from_slice(&64u32.to_le_bytes());
-        raw.extend_from_slice(&128u32.to_le_bytes());
-        raw.push(V3BlockCodec::Zstd as u8);
-        raw.extend_from_slice(&blk0_sha);
+        crate::test_fixtures::push_v3_block(&mut raw, 4096, 64, 128, V3BlockCodec::Zstd, blk0_sha);
         // block 1 (used by v3)
-        raw.extend_from_slice(&4160u64.to_le_bytes());
-        raw.extend_from_slice(&128u32.to_le_bytes());
-        raw.extend_from_slice(&128u32.to_le_bytes());
-        raw.push(V3BlockCodec::Lz4 as u8);
-        raw.extend_from_slice(&blk1_sha);
+        crate::test_fixtures::push_v3_block(&mut raw, 4160, 128, 128, V3BlockCodec::Lz4, blk1_sha);
         // 2 variants
         raw.extend_from_slice(&2u32.to_le_bytes());
         // v1 -> block 0
@@ -751,40 +731,14 @@ mod tests {
         assert!(!v2_dest.exists(), "v2 target must not exist on failure");
 
         // Format v3 transaction with corrupted dictionary SHA-256.
-        let mut raw_v3 = Vec::new();
-        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
-        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
-        raw_v3.extend_from_slice(&3u16.to_le_bytes());
-        raw_v3.extend_from_slice(b"app");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"linux");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"amd64");
-        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        raw_v3.push(V3_FLAG_HAS_DICT);
-        raw_v3.extend_from_slice(&0u64.to_le_bytes());
-        raw_v3.extend_from_slice(&16u32.to_le_bytes());
-        raw_v3.extend_from_slice(&1u32.to_le_bytes());
-        raw_v3.extend_from_slice(&[0xDD; 32]); // mismatched dict sha256
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 block
-        raw_v3.extend_from_slice(&16u64.to_le_bytes());
-        raw_v3.extend_from_slice(&16u32.to_le_bytes());
-        raw_v3.extend_from_slice(&16u32.to_le_bytes());
-        raw_v3.push(V3BlockCodec::None as u8);
-        raw_v3.extend_from_slice(&[0x22; 32]);
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
-        raw_v3.push(2);
-        raw_v3.extend_from_slice(b"v1");
-        raw_v3.push(0);
-        raw_v3.extend_from_slice(&16u64.to_le_bytes());
-        raw_v3.extend_from_slice(&[0x33; 32]);
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 extent
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&0u64.to_le_bytes());
-        raw_v3.extend_from_slice(&16u32.to_le_bytes());
-        raw_v3.push(0);
+        let raw_v3 = crate::test_fixtures::synthetic_v3_single_block_index(
+            Some((0, 16, 1, [0xDD; 32])),
+            16,
+            16,
+            [0x22; 32],
+            b"v1",
+            [0x33; 32],
+        );
 
         let mut vars_v3 = Vec::new();
         let parsed_v3 =
@@ -904,40 +858,7 @@ mod tests {
 
         // Format v3 optimize path must also reject tight memory and cap decode workers to CPU quota.
         use microfat_stub_runtime::launcher::PreparedBudget;
-        let mut raw_v3 = Vec::new();
-        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
-        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
-        raw_v3.extend_from_slice(&3u16.to_le_bytes());
-        raw_v3.extend_from_slice(b"app");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"linux");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"amd64");
-        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        raw_v3.push(0); // no dict
-        raw_v3.extend_from_slice(&4u32.to_le_bytes()); // 4 blocks
-        for i in 0..4u64 {
-            raw_v3.extend_from_slice(&(i * 256).to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.push(V3BlockCodec::None as u8);
-            raw_v3.extend_from_slice(&[0x22; 32]);
-        }
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
-        raw_v3.push(2);
-        raw_v3.extend_from_slice(b"v1");
-        raw_v3.push(0);
-        raw_v3.extend_from_slice(&1024u64.to_le_bytes());
-        raw_v3.extend_from_slice(&[0x33; 32]);
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&4u32.to_le_bytes());
-        for i in 0..4u32 {
-            raw_v3.extend_from_slice(&i.to_le_bytes());
-            raw_v3.extend_from_slice(&((i as u64) * 256).to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.push(0);
-        }
+        let raw_v3 = crate::test_fixtures::synthetic_v3_four_block_index();
         let mut vars_v3 = Vec::new();
         let v3_parsed = parse_v3_index_all(&raw_v3, 2048, |v| vars_v3.push(v)).unwrap();
         let v3_var = vars_v3[0];
@@ -1176,36 +1097,14 @@ mod tests {
         assert_eq!(std::fs::metadata(&out_bad_dict_path).unwrap().len(), 0);
 
         // 4. Corrupted Format v3 block payload must refuse trim_v3_to_fd before writing anything to out_fd.
-        let mut raw_v3 = Vec::new();
-        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
-        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
-        raw_v3.extend_from_slice(&3u16.to_le_bytes());
-        raw_v3.extend_from_slice(b"app");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"linux");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"amd64");
-        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        raw_v3.push(0); // no dict
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 block
-        raw_v3.extend_from_slice(&bad_off.to_le_bytes());
-        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
-        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
-        raw_v3.push(V3BlockCodec::None as u8);
-        raw_v3.extend_from_slice(&wrong_sha);
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
-        raw_v3.push(2);
-        raw_v3.extend_from_slice(b"v3");
-        raw_v3.push(0);
-        raw_v3.extend_from_slice(&(bad_payload.len() as u64).to_le_bytes());
-        raw_v3.extend_from_slice(&wrong_sha);
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&1u32.to_le_bytes());
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&0u64.to_le_bytes());
-        raw_v3.extend_from_slice(&(bad_payload.len() as u32).to_le_bytes());
-        raw_v3.push(0);
+        let raw_v3 = crate::test_fixtures::synthetic_v3_single_block_index(
+            None,
+            bad_off,
+            u32::try_from(bad_payload.len()).expect("test payload fits u32"),
+            wrong_sha,
+            b"v3",
+            wrong_sha,
+        );
         let mut v3_vars = Vec::new();
         let v3_parsed =
             parse_v3_index_all(&raw_v3, bundle.len() as u64, |v| v3_vars.push(v)).unwrap();
