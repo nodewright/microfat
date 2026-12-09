@@ -323,6 +323,7 @@ mod tests {
         assert_eq!(env_key_of(b"A=B=C"), b"A");
         assert_eq!(env_key_of(b"NOEQUALS"), b"NOEQUALS");
         assert!(!is_microfat_internal_env(b"MICROFAT_EXEC_MODE"));
+        assert!(!is_microfat_internal_env(b"MICROFAT_V3_WORKERS"));
         assert!(!is_microfat_internal_env(b"PATH"));
         assert!(is_microfat_internal_env(b"MICROFAT_DISPATCH_MODE"));
         assert!(is_microfat_internal_env(b"MICROFAT_SELECTED_VARIANT"));
