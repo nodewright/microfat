@@ -1,6 +1,6 @@
 module github.com/nodewright/microfat/examples/runtimeinfo/opentelemetry
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/nodewright/microfat v0.0.0
