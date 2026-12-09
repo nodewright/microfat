@@ -636,6 +636,32 @@ mod parsers_and_policy {
         Some(raw.clamp(1, u32::MAX as i64) as u32)
     }
 
+    /// Computes Format v3 worker CPU cap as `min(ceil(quota_us / period_us), online_cpus.max(1))`.
+    ///
+    /// Preserves `compute_gomaxprocs` floor rounding for `MICROFAT_CPU_POLICY=static` while
+    /// keeping fractional CPU quotas (e.g. `150_000 / 100_000` -> `2`) eligible for parallel
+    /// block decoding without exceeding available host CPUs.
+    pub fn compute_v3_worker_cpu_cap(quota_us: i64, period_us: i64, online_cpus: usize) -> usize {
+        let host_cap = online_cpus.max(1);
+        if quota_us <= 0 || period_us <= 0 {
+            return host_cap;
+        }
+        let ceil_u64 = (quota_us as u64).div_ceil(period_us as u64);
+        <usize as core::convert::TryFrom<u64>>::try_from(ceil_u64)
+            .unwrap_or(usize::MAX)
+            .min(host_cap)
+            .max(1)
+    }
+
+    /// Parses optional positive `MICROFAT_V3_WORKERS` override; zero or invalid inputs fall back.
+    pub fn parse_v3_workers_override(raw: Option<&[u8]>) -> Option<usize> {
+        let val = parse_u64_ascii(raw?)?;
+        if val == 0 {
+            return None;
+        }
+        Some(<usize as core::convert::TryFrom<u64>>::try_from(val).unwrap_or(usize::MAX))
+    }
+
     const fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
         while let [first, rest @ ..] = s {
             if matches!(*first, b' ' | b'\t' | b'\r' | b'\n') {
@@ -1073,7 +1099,31 @@ mod tests {
         );
         assert_eq!(parse_cgroup_v2_cpu_max(b"0 100000"), None);
         assert_eq!(compute_gomaxprocs(250_000, 100_000), Some(2));
+        assert_eq!(compute_gomaxprocs(150_000, 100_000), Some(1));
         assert_eq!(compute_gomaxprocs(50_000, 100_000), Some(1));
+
+        assert_eq!(compute_v3_worker_cpu_cap(-1, 100_000, 4), 4);
+        assert_eq!(compute_v3_worker_cpu_cap(150_000, 0, 0), 1);
+        assert_eq!(compute_v3_worker_cpu_cap(50_000, 100_000, 4), 1);
+        assert_eq!(compute_v3_worker_cpu_cap(100_000, 100_000, 4), 1);
+        assert_eq!(compute_v3_worker_cpu_cap(100_001, 100_000, 4), 2);
+        assert_eq!(compute_v3_worker_cpu_cap(150_000, 100_000, 4), 2);
+        assert_eq!(compute_v3_worker_cpu_cap(150_000, 100_000, 1), 1);
+        assert_eq!(compute_v3_worker_cpu_cap(250_000, 100_000, 4), 3);
+        assert_eq!(compute_v3_worker_cpu_cap(800_000, 100_000, 2), 2);
+        assert_eq!(compute_v3_worker_cpu_cap(i64::MAX, 1, 8), 8);
+        assert_eq!(compute_v3_worker_cpu_cap(i64::MAX, i64::MAX, 8), 1);
+
+        assert_eq!(parse_v3_workers_override(None), None);
+        assert_eq!(parse_v3_workers_override(Some(b"")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"  \t ")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"0")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"-1")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"abc")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"2x")), None);
+        assert_eq!(parse_v3_workers_override(Some(b"1")), Some(1));
+        assert_eq!(parse_v3_workers_override(Some(b" 4\n")), Some(4));
+        assert_eq!(parse_v3_workers_override(Some(b"99")), Some(99));
 
         assert_eq!(parse_cgroup_v1_memory_bytes(b"-1\n"), Some(None));
         assert_eq!(
@@ -1550,6 +1600,24 @@ mod kani_proofs {
             assert!((cpus as i128) * (period as i128) <= quota as i128);
             assert!(((cpus as i128) + 1) * (period as i128) > quota as i128);
         }
+
+        let online_any: usize = kani::any();
+        let fallback_cap = compute_v3_worker_cpu_cap(q_any, p_any, online_any);
+        assert!(fallback_cap >= 1 && fallback_cap <= online_any.max(1));
+        if q_any <= 0 || p_any <= 0 {
+            assert_eq!(fallback_cap, online_any.max(1));
+        }
+
+        let online_cap: usize = kani::any();
+        kani::assume(online_cap >= 1 && online_cap <= 64);
+        let ceil_cap = compute_v3_worker_cpu_cap(quota, period, online_cap);
+        assert!(ceil_cap >= 1 && ceil_cap <= online_cap);
+        if ceil_cap < online_cap {
+            assert!(((ceil_cap as i128) - 1) * (period as i128) < quota as i128);
+            assert!(quota as i128 <= (ceil_cap as i128) * (period as i128));
+        } else {
+            assert!((quota as i128) > ((online_cap as i128) - 1) * (period as i128));
+        }
     }
 
     #[kani::proof]
@@ -1590,6 +1658,10 @@ mod kani_proofs {
         let v1_mem = parse_cgroup_v1_memory_bytes(lim_slice);
         if let Some(Some(v)) = v1_mem {
             assert!(v > 0 && v < UNLIMITED_CGROUP_V1_THRESHOLD);
+        }
+
+        if let Some(w) = parse_v3_workers_override(Some(lim_slice)) {
+            assert!(w >= 1);
         }
     }
 
