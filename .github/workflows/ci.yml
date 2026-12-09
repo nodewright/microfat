@@ -252,7 +252,7 @@ jobs:
           done
 
       - name: Publish Test Results to GitHub View
-        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3
+        uses: dorny/test-reporter@cfe4f467e06cc05e761e95598cef167f4cdde525 # v3
         if: >-
           (success() || failure()) &&
           (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
