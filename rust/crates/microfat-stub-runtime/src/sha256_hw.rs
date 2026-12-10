@@ -1,92 +1,43 @@
-//! Runtime-dispatched x86-64 SHA-NI and ARM64 ARMv8 SHA2 SHA-256 with pure-Rust core fallback.
+//! Runtime-dispatched x86-64 SHA-NI / AVX2+BMI2 / SSSE3 and ARM64 ARMv8 SHA2 SHA-256
+//! with `opt-level = 3` unrolled scalar fallback (`microfat-stub-sha256`).
 
-use microfat_stub_core::sha256::Sha256;
+use core::sync::atomic::{AtomicU8, Ordering};
+#[cfg(any(target_arch = "x86_64", test))]
+use microfat_stub_core::microarch::{
+    X86Features, BIT_AVX, BIT_AVX2, BIT_BMI2, BIT_OSXSAVE, BIT_SSE41, BIT_SSSE3,
+};
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use microfat_stub_sha256::compress_blocks_arm64_sha2;
+#[cfg(target_arch = "x86_64")]
+use microfat_stub_sha256::{
+    compress_blocks_avx2_bmi2, compress_blocks_shani, compress_blocks_ssse3,
+};
+use microfat_stub_sha256::{compress_blocks_scalar, IV};
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
-))]
-const IV: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
-];
+#[cfg(any(target_arch = "x86_64", test))]
+const X86_AVX2_BMI2_MASK: u32 = BIT_OSXSAVE | BIT_AVX | BIT_AVX2 | BIT_BMI2 | BIT_SSSE3 | BIT_SSE41;
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
-))]
-const K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
-];
+#[cfg(any(target_arch = "x86_64", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X86Sha256Tier {
+    ShaNi,
+    Avx2Bmi2,
+    Ssse3,
+    Scalar,
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+const fn select_x86_sha256_tier(has_sha_ni: bool, features: X86Features) -> X86Sha256Tier {
+    if has_sha_ni {
+        X86Sha256Tier::ShaNi
+    } else if features.has_all(X86_AVX2_BMI2_MASK) {
+        X86Sha256Tier::Avx2Bmi2
+    } else if features.has_all(BIT_SSSE3) {
+        X86Sha256Tier::Ssse3
+    } else {
+        X86Sha256Tier::Scalar
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 fn has_x86_sha_ni() -> bool {
@@ -102,112 +53,6 @@ fn has_x86_sha_ni() -> bool {
     }
     let r7 = core::arch::x86_64::__cpuid_count(7, 0);
     (r7.ebx & (1 << 29)) != 0
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-unsafe fn compress_blocks_shani(state: &mut [u32; 8], blocks: &[u8]) {
-    use core::arch::x86_64::{
-        _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_set_epi32, _mm_set_epi8,
-        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
-        _mm_shuffle_epi8, _mm_storeu_si128,
-    };
-
-    macro_rules! step4 {
-        ($state0:ident, $state1:ident, $msg:expr, $k_base:expr) => {{
-            let k_vec = _mm_set_epi32(
-                K[$k_base + 3] as i32,
-                K[$k_base + 2] as i32,
-                K[$k_base + 1] as i32,
-                K[$k_base] as i32,
-            );
-            let wk = _mm_add_epi32($msg, k_vec);
-            $state1 = _mm_sha256rnds2_epu32($state1, $state0, wk);
-            let wk_hi = _mm_shuffle_epi32::<0x0E>(wk);
-            $state0 = _mm_sha256rnds2_epu32($state0, $state1, wk_hi);
-        }};
-    }
-
-    macro_rules! next_msg {
-        ($w0:expr, $w1:expr, $w2:expr, $w3:expr) => {{
-            let t = _mm_sha256msg1_epu32($w0, $w1);
-            let t2 = _mm_add_epi32(t, _mm_alignr_epi8::<4>($w3, $w2));
-            _mm_sha256msg2_epu32(t2, $w3)
-        }};
-    }
-
-    let bswap = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
-    let mut off = 0usize;
-    while off + 64 <= blocks.len() {
-        // SAFETY: Loop guard `off + 64 <= blocks.len()` guarantees all 64 bytes at `off..off + 64` are in bounds.
-        let (m0, m1, m2, m3) = unsafe {
-            let ptr = blocks.as_ptr().add(off);
-            (
-                _mm_loadu_si128(ptr.cast()),
-                _mm_loadu_si128(ptr.add(16).cast()),
-                _mm_loadu_si128(ptr.add(32).cast()),
-                _mm_loadu_si128(ptr.add(48).cast()),
-            )
-        };
-        let mut msg0 = _mm_shuffle_epi8(m0, bswap);
-        let mut msg1 = _mm_shuffle_epi8(m1, bswap);
-        let mut msg2 = _mm_shuffle_epi8(m2, bswap);
-        let mut msg3 = _mm_shuffle_epi8(m3, bswap);
-
-        let mut state0 = _mm_set_epi32(
-            state[0] as i32,
-            state[1] as i32,
-            state[4] as i32,
-            state[5] as i32,
-        );
-        let mut state1 = _mm_set_epi32(
-            state[2] as i32,
-            state[3] as i32,
-            state[6] as i32,
-            state[7] as i32,
-        );
-
-        step4!(state0, state1, msg0, 0);
-        step4!(state0, state1, msg1, 4);
-        step4!(state0, state1, msg2, 8);
-        step4!(state0, state1, msg3, 12);
-
-        let mut round = 16usize;
-        while round < 64 {
-            msg0 = next_msg!(msg0, msg1, msg2, msg3);
-            step4!(state0, state1, msg0, round);
-
-            msg1 = next_msg!(msg1, msg2, msg3, msg0);
-            step4!(state0, state1, msg1, round + 4);
-
-            msg2 = next_msg!(msg2, msg3, msg0, msg1);
-            step4!(state0, state1, msg2, round + 8);
-
-            msg3 = next_msg!(msg3, msg0, msg1, msg2);
-            step4!(state0, state1, msg3, round + 12);
-
-            round += 16;
-        }
-
-        let mut s0 = [0u32; 4];
-        let mut s1 = [0u32; 4];
-        // SAFETY: `s0` and `s1` are 16-byte stack buffers valid for unaligned `_mm_storeu_si128`.
-        unsafe {
-            _mm_storeu_si128(s0.as_mut_ptr().cast(), state0);
-            _mm_storeu_si128(s1.as_mut_ptr().cast(), state1);
-        }
-
-        state[0] = state[0].wrapping_add(s0[3]);
-        state[1] = state[1].wrapping_add(s0[2]);
-        state[2] = state[2].wrapping_add(s1[3]);
-        state[3] = state[3].wrapping_add(s1[2]);
-        state[4] = state[4].wrapping_add(s0[1]);
-        state[5] = state[5].wrapping_add(s0[0]);
-        state[6] = state[6].wrapping_add(s1[1]);
-        state[7] = state[7].wrapping_add(s1[0]);
-
-        off += 64;
-    }
 }
 
 #[cfg(any(all(target_arch = "aarch64", target_endian = "little"), test))]
@@ -226,169 +71,162 @@ fn has_arm64_sha2() -> bool {
     has_arm64_sha2_from_hwcap(hwcap)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backend {
+    #[cfg(target_arch = "x86_64")]
+    ShaNi,
+    #[cfg(target_arch = "x86_64")]
+    Avx2Bmi2,
+    #[cfg(target_arch = "x86_64")]
+    Ssse3,
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    Arm64Sha2,
+    Scalar,
+}
+
+const TAG_UNINIT: u8 = 0;
+const TAG_SCALAR: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+const TAG_SHANI: u8 = 2;
+#[cfg(target_arch = "x86_64")]
+const TAG_AVX2_BMI2: u8 = 3;
+#[cfg(target_arch = "x86_64")]
+const TAG_SSSE3: u8 = 4;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[target_feature(enable = "sha2")]
-unsafe fn compress_blocks_arm64_sha2(state: &mut [u32; 8], blocks: &[u8]) {
-    use core::arch::aarch64::{
-        vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
-        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
-    };
+const TAG_ARM64_SHA2: u8 = 5;
 
-    if blocks.len() < 64 {
-        return;
+static CACHED_BACKEND: AtomicU8 = AtomicU8::new(TAG_UNINIT);
+
+const fn backend_to_tag(backend: Backend) -> u8 {
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        Backend::ShaNi => TAG_SHANI,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2Bmi2 => TAG_AVX2_BMI2,
+        #[cfg(target_arch = "x86_64")]
+        Backend::Ssse3 => TAG_SSSE3,
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Backend::Arm64Sha2 => TAG_ARM64_SHA2,
+        Backend::Scalar => TAG_SCALAR,
     }
+}
 
-    macro_rules! step4 {
-        ($abcd:ident, $efgh:ident, $msg:expr, $k_base:expr) => {{
-            // SAFETY: Every call site passes `$k_base <= 60`, keeping `$k_base..$k_base + 4` within `K: [u32; 64]`.
-            let k_vec = unsafe { vld1q_u32(K.as_ptr().add($k_base)) };
-            let wk = vaddq_u32($msg, k_vec);
-            let abcd_prev = $abcd;
-            $abcd = vsha256hq_u32($abcd, $efgh, wk);
-            $efgh = vsha256h2q_u32($efgh, abcd_prev, wk);
-        }};
+const fn backend_from_tag(tag: u8) -> Option<Backend> {
+    match tag {
+        TAG_SCALAR => Some(Backend::Scalar),
+        #[cfg(target_arch = "x86_64")]
+        TAG_SHANI => Some(Backend::ShaNi),
+        #[cfg(target_arch = "x86_64")]
+        TAG_AVX2_BMI2 => Some(Backend::Avx2Bmi2),
+        #[cfg(target_arch = "x86_64")]
+        TAG_SSSE3 => Some(Backend::Ssse3),
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        TAG_ARM64_SHA2 => Some(Backend::Arm64Sha2),
+        _ => None,
     }
+}
 
-    // SAFETY: `state` has length 8 (`[u32; 8]`), so offsets `0..4` and `4..8` are valid 4-byte aligned reads.
-    let (mut abcd, mut efgh) =
-        unsafe { (vld1q_u32(state.as_ptr()), vld1q_u32(state.as_ptr().add(4))) };
+#[cold]
+#[inline(never)]
+fn detect_backend_slow() -> Backend {
+    let backend = detect_backend_uncached();
+    CACHED_BACKEND.store(backend_to_tag(backend), Ordering::Relaxed);
+    backend
+}
 
-    let mut off = 0usize;
-    while off + 64 <= blocks.len() {
-        let abcd_save = abcd;
-        let efgh_save = efgh;
-
-        // SAFETY: Loop guard `off + 64 <= blocks.len()` guarantees all 64 bytes at `off..off + 64` are in bounds.
-        let (raw0, raw1, raw2, raw3) = unsafe {
-            let ptr = blocks.as_ptr().add(off);
-            (
-                vld1q_u8(ptr),
-                vld1q_u8(ptr.add(16)),
-                vld1q_u8(ptr.add(32)),
-                vld1q_u8(ptr.add(48)),
-            )
-        };
-        let mut msg0 = vreinterpretq_u32_u8(vrev32q_u8(raw0));
-        let mut msg1 = vreinterpretq_u32_u8(vrev32q_u8(raw1));
-        let mut msg2 = vreinterpretq_u32_u8(vrev32q_u8(raw2));
-        let mut msg3 = vreinterpretq_u32_u8(vrev32q_u8(raw3));
-
-        step4!(abcd, efgh, msg0, 0);
-        step4!(abcd, efgh, msg1, 4);
-        step4!(abcd, efgh, msg2, 8);
-        step4!(abcd, efgh, msg3, 12);
-
-        let mut round = 16usize;
-        while round < 64 {
-            msg0 = vsha256su1q_u32(vsha256su0q_u32(msg0, msg1), msg2, msg3);
-            step4!(abcd, efgh, msg0, round);
-
-            msg1 = vsha256su1q_u32(vsha256su0q_u32(msg1, msg2), msg3, msg0);
-            step4!(abcd, efgh, msg1, round + 4);
-
-            msg2 = vsha256su1q_u32(vsha256su0q_u32(msg2, msg3), msg0, msg1);
-            step4!(abcd, efgh, msg2, round + 8);
-
-            msg3 = vsha256su1q_u32(vsha256su0q_u32(msg3, msg0), msg1, msg2);
-            step4!(abcd, efgh, msg3, round + 12);
-
-            round += 16;
+fn detect_backend_uncached() -> Backend {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_x86_sha_ni() {
+            return Backend::ShaNi;
         }
-
-        abcd = vaddq_u32(abcd, abcd_save);
-        efgh = vaddq_u32(efgh, efgh_save);
-        off += 64;
-    }
-
-    // SAFETY: `state` has length 8 (`[u32; 8]`), so offsets `0..4` and `4..8` are valid 4-byte aligned writes.
-    unsafe {
-        vst1q_u32(state.as_mut_ptr(), abcd);
-        vst1q_u32(state.as_mut_ptr().add(4), efgh);
-    }
-}
-
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
-))]
-fn has_hw_sha256() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        has_x86_sha_ni()
+        match select_x86_sha256_tier(false, crate::cpuid::probe_x86_features()) {
+            X86Sha256Tier::ShaNi => Backend::ShaNi,
+            X86Sha256Tier::Avx2Bmi2 => Backend::Avx2Bmi2,
+            X86Sha256Tier::Ssse3 => Backend::Ssse3,
+            X86Sha256Tier::Scalar => Backend::Scalar,
+        }
     }
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        has_arm64_sha2()
+        if has_arm64_sha2() {
+            Backend::Arm64Sha2
+        } else {
+            Backend::Scalar
+        }
     }
-}
-
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
-))]
-unsafe fn compress_blocks_hw(state: &mut [u32; 8], blocks: &[u8]) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Caller guarantees runtime `has_x86_sha_ni()` succeeded before selecting hardware acceleration.
-    unsafe {
-        compress_blocks_shani(state, blocks);
-    }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    // SAFETY: Caller guarantees runtime `has_arm64_sha2()` succeeded before selecting hardware acceleration.
-    unsafe {
-        compress_blocks_arm64_sha2(state, blocks);
-    }
-}
-
-enum Engine {
-    #[cfg(any(
+    #[cfg(not(any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", target_endian = "little")
-    ))]
-    Hardware {
-        state: [u32; 8],
-        total_bytes: u64,
-        buf: [u8; 64],
-        buf_len: usize,
-    },
-    Software(Sha256),
+    )))]
+    {
+        Backend::Scalar
+    }
 }
 
-/// Streaming SHA-256 with automatic x86-64 SHA-NI / ARM64 SHA2 runtime dispatch.
-pub struct FastSha256(Engine);
+#[inline]
+fn detect_backend() -> Backend {
+    if let Some(cached) = backend_from_tag(CACHED_BACKEND.load(Ordering::Relaxed)) {
+        return cached;
+    }
+    detect_backend_slow()
+}
+
+fn compress_blocks_with_backend(backend: Backend, state: &mut [u32; 8], blocks: &[u8]) {
+    match backend {
+        #[cfg(target_arch = "x86_64")]
+        Backend::ShaNi => {
+            // SAFETY: `Backend::ShaNi` is selected only after `has_x86_sha_ni()` confirms `SHA` + `SSE2/SSSE3/SSE4.1`.
+            unsafe { compress_blocks_shani(state, blocks) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Avx2Bmi2 => {
+            // SAFETY: `Backend::Avx2Bmi2` is selected only after `probe_x86_features()` confirms `X86_AVX2_BMI2_MASK` (`OSXSAVE`, `XCR0[2:1]`, `AVX`, `AVX2`, `BMI2`, `SSSE3`, `SSE4.1`).
+            unsafe { compress_blocks_avx2_bmi2(state, blocks) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        Backend::Ssse3 => {
+            // SAFETY: `Backend::Ssse3` is selected only after `probe_x86_features()` confirms `SSSE3`.
+            unsafe { compress_blocks_ssse3(state, blocks) };
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        Backend::Arm64Sha2 => {
+            // SAFETY: `Backend::Arm64Sha2` is selected only after `has_arm64_sha2()` confirms `ASIMD` + `SHA2`.
+            unsafe { compress_blocks_arm64_sha2(state, blocks) };
+        }
+        Backend::Scalar => {
+            compress_blocks_scalar(state, blocks);
+        }
+    }
+}
+
+/// Streaming SHA-256 with automatic x86-64 SHA-NI / AVX2+BMI2 / SSSE3 and ARM64 SHA2 runtime dispatch.
+pub struct FastSha256 {
+    backend: Backend,
+    state: [u32; 8],
+    total_bytes: u64,
+    buf: [u8; 64],
+    buf_len: usize,
+}
 
 impl FastSha256 {
     pub fn new() -> Self {
-        #[cfg(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        ))]
-        if has_hw_sha256() {
-            return Self(Engine::Hardware {
-                state: IV,
-                total_bytes: 0,
-                buf: [0u8; 64],
-                buf_len: 0,
-            });
+        Self::with_backend(detect_backend())
+    }
+
+    const fn with_backend(backend: Backend) -> Self {
+        Self {
+            backend,
+            state: IV,
+            total_bytes: 0,
+            buf: [0u8; 64],
+            buf_len: 0,
         }
-        Self(Engine::Software(Sha256::new()))
     }
 
     #[cfg(test)]
     pub(crate) fn is_hardware_accelerated(&self) -> bool {
-        #[cfg(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        ))]
-        {
-            matches!(self.0, Engine::Hardware { .. })
-        }
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
-        )))]
-        {
-            false
-        }
+        !matches!(self.backend, Backend::Scalar)
     }
 
     pub fn digest(data: &[u8]) -> [u8; 32] {
@@ -398,79 +236,47 @@ impl FastSha256 {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        match &mut self.0 {
-            #[cfg(any(
-                target_arch = "x86_64",
-                all(target_arch = "aarch64", target_endian = "little")
-            ))]
-            Engine::Hardware {
-                state,
-                total_bytes,
-                buf,
-                buf_len,
-            } => {
-                *total_bytes = total_bytes.wrapping_add(data.len() as u64);
-                let mut rest = data;
-                if *buf_len > 0 {
-                    let take = core::cmp::min(64 - *buf_len, rest.len());
-                    buf[*buf_len..*buf_len + take].copy_from_slice(&rest[..take]);
-                    *buf_len += take;
-                    rest = &rest[take..];
-                    if *buf_len == 64 {
-                        // SAFETY: Constructor verified runtime hardware SHA-256 support before choosing `Engine::Hardware`.
-                        unsafe { compress_blocks_hw(state, buf) };
-                        *buf_len = 0;
-                    }
-                }
-                let full_len = rest.len() & !63;
-                if full_len > 0 {
-                    // SAFETY: Constructor verified runtime hardware SHA-256 support before choosing `Engine::Hardware`.
-                    unsafe { compress_blocks_hw(state, &rest[..full_len]) };
-                    rest = &rest[full_len..];
-                }
-                if !rest.is_empty() {
-                    buf[..rest.len()].copy_from_slice(rest);
-                    *buf_len = rest.len();
-                }
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        let mut rest = data;
+        if self.buf_len > 0 {
+            let take = core::cmp::min(64 - self.buf_len, rest.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&rest[..take]);
+            self.buf_len += take;
+            rest = &rest[take..];
+            if self.buf_len == 64 {
+                compress_blocks_with_backend(self.backend, &mut self.state, &self.buf);
+                self.buf_len = 0;
             }
-            Engine::Software(inner) => inner.update(data),
+        }
+        let full_len = rest.len() & !63;
+        if full_len > 0 {
+            compress_blocks_with_backend(self.backend, &mut self.state, &rest[..full_len]);
+            rest = &rest[full_len..];
+        }
+        if !rest.is_empty() {
+            self.buf[..rest.len()].copy_from_slice(rest);
+            self.buf_len = rest.len();
         }
     }
 
-    pub fn finalize(self) -> [u8; 32] {
-        match self.0 {
-            #[cfg(any(
-                target_arch = "x86_64",
-                all(target_arch = "aarch64", target_endian = "little")
-            ))]
-            Engine::Hardware {
-                mut state,
-                total_bytes,
-                mut buf,
-                mut buf_len,
-            } => {
-                let bit_len = total_bytes.wrapping_mul(8);
-                buf[buf_len] = 0x80;
-                buf_len += 1;
-                if buf_len > 56 {
-                    buf[buf_len..64].fill(0);
-                    // SAFETY: Constructor verified runtime hardware SHA-256 support before choosing `Engine::Hardware`.
-                    unsafe { compress_blocks_hw(&mut state, &buf) };
-                    buf_len = 0;
-                }
-                buf[buf_len..56].fill(0);
-                buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-                // SAFETY: Constructor verified runtime hardware SHA-256 support before choosing `Engine::Hardware`.
-                unsafe { compress_blocks_hw(&mut state, &buf) };
-
-                let mut out = [0u8; 32];
-                for (i, w) in state.iter().enumerate() {
-                    out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
-                }
-                out
-            }
-            Engine::Software(inner) => inner.finalize(),
+    pub fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            compress_blocks_with_backend(self.backend, &mut self.state, &self.buf);
+            self.buf_len = 0;
         }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        compress_blocks_with_backend(self.backend, &mut self.state, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
     }
 }
 
@@ -483,8 +289,39 @@ impl Default for FastSha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microfat_stub_core::sha256::{decode_hex_digest, encode_hex_lower};
+    use microfat_stub_core::sha256::{decode_hex_digest, encode_hex_lower, Sha256};
     use std::path::Path;
+
+    fn supported_host_backends() -> Vec<Backend> {
+        let mut out = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_x86_sha_ni() {
+                out.push(Backend::ShaNi);
+            }
+            let features = crate::cpuid::probe_x86_features();
+            if features.has_all(X86_AVX2_BMI2_MASK) {
+                out.push(Backend::Avx2Bmi2);
+            }
+            if features.has_all(BIT_SSSE3) {
+                out.push(Backend::Ssse3);
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            if has_arm64_sha2() {
+                out.push(Backend::Arm64Sha2);
+            }
+        }
+        out.push(Backend::Scalar);
+        out
+    }
+
+    fn digest_with_backend(backend: Backend, data: &[u8]) -> [u8; 32] {
+        let mut h = FastSha256::with_backend(backend);
+        h.update(data);
+        h.finalize()
+    }
 
     fn unhex_bytes(hex: &str) -> Vec<u8> {
         hex.as_bytes()
@@ -502,12 +339,16 @@ mod tests {
         Some(&block[start..end])
     }
 
-    fn verify_hw_streaming(msg: &[u8], expected_hex: &str) {
+    fn verify_backend_streaming(backend: Backend, msg: &[u8], expected_hex: &str) {
         let expected = decode_hex_digest(expected_hex.as_bytes()).expect("valid sha256 hex");
-        assert_eq!(FastSha256::digest(msg), expected);
+        assert_eq!(
+            digest_with_backend(backend, msg),
+            expected,
+            "one-shot mismatch on {backend:?}"
+        );
 
         let steps = [1usize, 3, 7, 13, 31, 63, 64, 65, 129];
-        let mut h = FastSha256::new();
+        let mut h = FastSha256::with_backend(backend);
         let mut off = 0usize;
         let mut idx = 0usize;
         while off < msg.len() {
@@ -516,7 +357,47 @@ mod tests {
             off += take;
             idx += 1;
         }
-        assert_eq!(h.finalize(), expected);
+        assert_eq!(h.finalize(), expected, "streaming mismatch on {backend:?}");
+    }
+
+    #[test]
+    fn x86_tier_selection_requires_osxsave_for_avx2() {
+        assert_eq!(
+            select_x86_sha256_tier(true, X86Features::new(X86_AVX2_BMI2_MASK)),
+            X86Sha256Tier::ShaNi
+        );
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK)),
+            X86Sha256Tier::Avx2Bmi2
+        );
+        // Missing any required AVX2/BMI2 ecosystem bit must fall back safely (SIGILL safety).
+        for missing in [BIT_OSXSAVE, BIT_AVX, BIT_AVX2, BIT_SSE41] {
+            assert_eq!(
+                select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !missing)),
+                X86Sha256Tier::Ssse3,
+                "expected Ssse3 fallback when bit {missing:#x} missing"
+            );
+        }
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !BIT_SSSE3)),
+            X86Sha256Tier::Scalar
+        );
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(BIT_AVX2 | BIT_BMI2)),
+            X86Sha256Tier::Scalar
+        );
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(X86_AVX2_BMI2_MASK & !BIT_BMI2)),
+            X86Sha256Tier::Ssse3
+        );
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(BIT_SSSE3)),
+            X86Sha256Tier::Ssse3
+        );
+        assert_eq!(
+            select_x86_sha256_tier(false, X86Features::new(0)),
+            X86Sha256Tier::Scalar
+        );
     }
 
     #[test]
@@ -532,27 +413,13 @@ mod tests {
         let (vectors_part, rest) = raw
             .split_once("\"million_a_vector\"")
             .expect("million_a_vector section");
-        let mut vector_count = 0usize;
-        for chunk in vectors_part.split('{').skip(1) {
-            if let (Some(msg_hex), Some(want)) = (
-                extract_quoted_field(chunk, "msg_hex"),
-                extract_quoted_field(chunk, "sha256"),
-            ) {
-                let msg = unhex_bytes(msg_hex);
-                verify_hw_streaming(&msg, want);
-                vector_count += 1;
-            }
-        }
-        assert!(vector_count >= 25, "expected FIPS 180-4 + CAVP vectors");
-
         let (million_part, monte_part) = rest
             .split_once("\"shavs_monte_carlo\"")
             .expect("shavs_monte_carlo section");
         let million_sha = extract_quoted_field(million_part, "sha256").expect("million sha256");
-        verify_hw_streaming(&vec![b'a'; 1_000_000], million_sha);
-
+        let million_payload = vec![b'a'; 1_000_000];
         let seed_hex = extract_quoted_field(monte_part, "seed_hex").expect("seed_hex");
-        let mut cur_seed = decode_hex_digest(seed_hex.as_bytes()).expect("32-byte seed");
+        let initial_seed = decode_hex_digest(seed_hex.as_bytes()).expect("32-byte seed");
         let mut checkpoints = std::collections::BTreeMap::new();
         for chunk in monte_part.split('{').skip(1) {
             if let (Some(round_pos), Some(sha)) = (
@@ -569,40 +436,55 @@ mod tests {
         }
         assert!(!checkpoints.is_empty());
 
-        let mut verified = 0usize;
-        let mut buf = [0u8; 96];
-        for round in 0..100usize {
-            let mut md0 = cur_seed;
-            let mut md1 = cur_seed;
-            let mut md2 = cur_seed;
-            for _ in 0..1000usize {
-                buf[0..32].copy_from_slice(&md0);
-                buf[32..64].copy_from_slice(&md1);
-                buf[64..96].copy_from_slice(&md2);
-                let next = FastSha256::digest(&buf);
-                md0 = md1;
-                md1 = md2;
-                md2 = next;
+        for backend in supported_host_backends() {
+            let mut vector_count = 0usize;
+            for chunk in vectors_part.split('{').skip(1) {
+                if let (Some(msg_hex), Some(want)) = (
+                    extract_quoted_field(chunk, "msg_hex"),
+                    extract_quoted_field(chunk, "sha256"),
+                ) {
+                    let msg = unhex_bytes(msg_hex);
+                    verify_backend_streaming(backend, &msg, want);
+                    vector_count += 1;
+                }
             }
-            cur_seed = md2;
-            if let Some(want) = checkpoints.get(&round) {
-                let got = encode_hex_lower(&cur_seed);
-                assert_eq!(
-                    core::str::from_utf8(&got).unwrap(),
-                    want.as_str(),
-                    "hw monte carlo round {round} mismatch"
-                );
-                verified += 1;
+            assert!(vector_count >= 25, "expected FIPS 180-4 + CAVP vectors");
+
+            verify_backend_streaming(backend, &million_payload, million_sha);
+
+            let mut cur_seed = initial_seed;
+            let mut verified = 0usize;
+            let mut buf = [0u8; 96];
+            for round in 0..100usize {
+                let mut md0 = cur_seed;
+                let mut md1 = cur_seed;
+                let mut md2 = cur_seed;
+                for _ in 0..1000usize {
+                    buf[0..32].copy_from_slice(&md0);
+                    buf[32..64].copy_from_slice(&md1);
+                    buf[64..96].copy_from_slice(&md2);
+                    let next = digest_with_backend(backend, &buf);
+                    md0 = md1;
+                    md1 = md2;
+                    md2 = next;
+                }
+                cur_seed = md2;
+                if let Some(want) = checkpoints.get(&round) {
+                    let got = encode_hex_lower(&cur_seed);
+                    assert_eq!(
+                        core::str::from_utf8(&got).unwrap(),
+                        want.as_str(),
+                        "{backend:?} monte carlo round {round} mismatch"
+                    );
+                    verified += 1;
+                }
             }
+            assert_eq!(verified, checkpoints.len());
         }
-        assert_eq!(verified, checkpoints.len());
     }
 
     #[test]
     fn differential_against_core_sha256() {
-        assert_eq!(FastSha256::digest(b""), Sha256::digest(b""));
-        assert_eq!(FastSha256::digest(b"abc"), Sha256::digest(b"abc"));
-
         let mut payload = vec![0u8; 1024 * 1024 + 137];
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         for b in &mut payload {
@@ -610,33 +492,51 @@ mod tests {
             *b = (seed >> 24) as u8;
         }
 
-        for len in 0..=257 {
+        for backend in supported_host_backends() {
+            assert_eq!(digest_with_backend(backend, b""), Sha256::digest(b""));
+            assert_eq!(digest_with_backend(backend, b"abc"), Sha256::digest(b"abc"));
+
+            for len in 0..=257 {
+                assert_eq!(
+                    digest_with_backend(backend, &payload[..len]),
+                    Sha256::digest(&payload[..len]),
+                    "{backend:?} mismatch at length {len}"
+                );
+            }
+
+            // Cover exact single/pair/odd multi-block boundaries (notably 128B+64B AVX2 tail).
+            for len in [64usize, 128, 192, 256, 320, 384, 512, 1024] {
+                assert_eq!(
+                    digest_with_backend(backend, &payload[..len]),
+                    Sha256::digest(&payload[..len]),
+                    "{backend:?} multi-block mismatch at length {len}"
+                );
+            }
+
+            // Streaming misaligned chunk boundaries over 1 MiB+.
+            let mut fast = FastSha256::with_backend(backend);
+            let mut slow = Sha256::new();
+            let mut off = 0usize;
+            for step in [1usize, 7, 63, 64, 65, 191, 4093, 32771]
+                .into_iter()
+                .cycle()
+            {
+                if off >= payload.len() {
+                    break;
+                }
+                let take = core::cmp::min(step, payload.len() - off);
+                fast.update(&payload[off..off + take]);
+                slow.update(&payload[off..off + take]);
+                off += take;
+            }
             assert_eq!(
-                FastSha256::digest(&payload[..len]),
-                Sha256::digest(&payload[..len]),
-                "mismatch at length {len}"
+                fast.finalize(),
+                slow.finalize(),
+                "{backend:?} stream mismatch"
             );
         }
 
-        // Streaming misaligned chunk boundaries over 1 MiB+.
-        let mut fast = FastSha256::new();
-        let mut slow = Sha256::new();
-        let mut off = 0usize;
-        for step in [1usize, 7, 63, 64, 65, 191, 4093, 32771]
-            .into_iter()
-            .cycle()
-        {
-            if off >= payload.len() {
-                break;
-            }
-            let take = core::cmp::min(step, payload.len() - off);
-            fast.update(&payload[off..off + take]);
-            slow.update(&payload[off..off + take]);
-            off += take;
-        }
-        assert_eq!(fast.finalize(), slow.finalize());
-
-        let mut sw = FastSha256(Engine::Software(Sha256::new()));
+        let mut sw = FastSha256::with_backend(Backend::Scalar);
         assert!(!sw.is_hardware_accelerated());
         sw.update(&payload[..128]);
         sw.update(&payload[128..]);
@@ -657,21 +557,31 @@ mod tests {
     #[test]
     fn hw_dispatch_active_when_supported() {
         let fast = FastSha256::default();
+        let cached = detect_backend();
+        assert_eq!(fast.backend, cached);
+        assert_eq!(detect_backend(), cached);
+        assert_eq!(
+            fast.is_hardware_accelerated(),
+            !matches!(cached, Backend::Scalar)
+        );
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(fast.is_hardware_accelerated(), has_x86_sha_ni());
-            eprintln!(
-                "sha256_hw x86_64 hardware={}",
-                fast.is_hardware_accelerated()
-            );
+            let expected = match select_x86_sha256_tier(
+                has_x86_sha_ni(),
+                crate::cpuid::probe_x86_features(),
+            ) {
+                X86Sha256Tier::ShaNi => Backend::ShaNi,
+                X86Sha256Tier::Avx2Bmi2 => Backend::Avx2Bmi2,
+                X86Sha256Tier::Ssse3 => Backend::Ssse3,
+                X86Sha256Tier::Scalar => Backend::Scalar,
+            };
+            assert_eq!(fast.backend, expected);
+            eprintln!("sha256_hw x86_64 backend={:?}", fast.backend);
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             assert_eq!(fast.is_hardware_accelerated(), has_arm64_sha2());
-            eprintln!(
-                "sha256_hw aarch64 hardware={}",
-                fast.is_hardware_accelerated()
-            );
+            eprintln!("sha256_hw aarch64 backend={:?}", fast.backend);
         }
     }
 }
