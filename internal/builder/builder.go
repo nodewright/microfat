@@ -23,7 +23,7 @@ const (
 	tempDirPattern  = ".microfat-pgo-*"
 	pgoOffFlag      = "-pgo=off"
 	defaultPGOFile  = "default.pgo"
-	defaultFileMode = 0o755
+	defaultDirMode  = 0o750
 )
 
 // BuildOptions contains configuration parameters for building and packaging PGO variants.
@@ -173,7 +173,7 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 	if err != nil {
 		return nil, fmt.Errorf("resolving absolute output directory %s: %w", outDir, err)
 	}
-	if err := os.MkdirAll(absOutDir, defaultFileMode); err != nil {
+	if err := os.MkdirAll(absOutDir, defaultDirMode); err != nil {
 		return nil, fmt.Errorf("creating output directory %s: %w", absOutDir, err)
 	}
 

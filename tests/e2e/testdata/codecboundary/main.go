@@ -56,6 +56,7 @@ func generate(architecture, output string) error {
 		if err != nil {
 			return err
 		}
+		// #nosec G306 -- synthetic ELF boundary fixture requires executable permissions.
 		if err := os.WriteFile(filepath.Join(output, "boundary-"+profile.name), image, fileMode); err != nil {
 			return fmt.Errorf("write %s: %w", profile.name, err)
 		}

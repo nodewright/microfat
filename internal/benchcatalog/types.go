@@ -48,7 +48,7 @@ const (
 	nsPerMillisecond = 1e6
 	bytesPerMiB      = 1024 * 1024
 	msPerSecond      = 1000.0
-	dirPerm          = 0o755
+	dirPerm          = 0o750
 	filePerm         = 0o644
 
 	manifestPathInTar = "verified-manifest.json"

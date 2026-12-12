@@ -13,7 +13,7 @@ import (
 const (
 	stagingFilePattern = ".microfat-tx-*.tmp"
 	defaultStagingMode = 0o600
-	defaultDirMode     = 0o755
+	defaultDirMode     = 0o750
 	standardExecMask   = 0o755
 	ownerExecuteMask   = 0o100
 	chmodModeMask      = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky

@@ -18,6 +18,7 @@ const (
 	stubProfileMinimal = "minimal"
 	rustTargetAMD64    = "x86_64-unknown-linux-musl"
 	rustTargetARM64    = "aarch64-unknown-linux-musl"
+	dirMode            = 0o750
 	execMode           = 0o755
 )
 
@@ -98,7 +99,7 @@ func BuildRustStub(repoRoot, arch, profile, destPath string) error {
 		builtTargets[key] = true
 	}
 
-	if err := os.MkdirAll(filepath.Dir(destPath), execMode); err != nil {
+	if err := os.MkdirAll(filepath.Dir(destPath), dirMode); err != nil {
 		return fmt.Errorf("creating stub output dir: %w", err)
 	}
 	return copyExecutable(srcPath, destPath)
@@ -112,7 +113,7 @@ func copyExecutable(srcPath, dstPath string) error {
 	}
 	defer func() { _ = in.Close() }()
 
-	// #nosec G304 -- dstPath is controlled by the test fixture.
+	// #nosec G302,G304 -- dstPath is an executable Rust stub test fixture.
 	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, execMode)
 	if err != nil {
 		return err

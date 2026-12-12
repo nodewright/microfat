@@ -57,7 +57,7 @@ func attempt(output string, step scheduled, item artifacts) observation {
 	if step.Path == warm {
 		data, err := os.ReadFile(item.Native)
 		if err == nil {
-			// #nosec G703 -- fixture checksum filename in a newly created private attempt directory.
+			// #nosec G306,G703 -- executable (0o700) warm-cache payload in private attempt dir.
 			err = os.WriteFile(filepath.Join(cacheDir, item.SelectedSHA256), data, privateDirectory)
 		}
 		if err != nil {

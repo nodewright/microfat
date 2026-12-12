@@ -82,7 +82,7 @@ func resolveOutput(format, output string) (string, string, error) {
 }
 
 func writeAtomic(path string, data []byte) error {
-	const dirMode, fileMode = 0o755, 0o644
+	const dirMode, fileMode = 0o750, 0o644
 	// #nosec G703 -- the CLI caller explicitly chooses the output directory.
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return err
@@ -105,7 +105,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	// #nosec G703 -- set permissions only on the newly created owned temporary file.
+	// #nosec G302,G703 -- public release SBOM uses 0o644 on owned temporary file.
 	if err := os.Chmod(file.Name(), fileMode); err != nil {
 		return err
 	}
