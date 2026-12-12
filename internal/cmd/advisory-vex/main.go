@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	dirMode        = 0o755
+	dirMode        = 0o750
 	fileMode       = 0o644
 	decimalBase    = 10
 	bitSize64      = 64
@@ -86,7 +86,7 @@ func writeAtomic(path string, data []byte) error {
 		_ = os.Remove(file.Name()) // #nosec G703 -- removes only owned temporary file.
 	}()
 	_, writeErr := file.Write(data)
-	// #nosec G703 -- sets permissions only on owned temporary file before atomic rename.
+	// #nosec G302,G703 -- public OpenVEX artifact uses 0o644 on owned temp file before atomic rename.
 	chmodErr := os.Chmod(file.Name(), fileMode)
 	if err := errors.Join(writeErr, chmodErr, file.Close()); err != nil {
 		return err

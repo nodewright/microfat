@@ -49,6 +49,7 @@ func (c *Client) PrepareVerifier(ctx context.Context, arch, staging string, over
 	if err := VerifyDigest(path, pin, maxDownloadBytes); err != nil {
 		return Cosign{}, err
 	}
+	// #nosec G302 -- owner-only executable permissions (0o700) for verified cosign verifier.
 	if err := os.Chmod(path, privateMode); err != nil {
 		return Cosign{}, err
 	}

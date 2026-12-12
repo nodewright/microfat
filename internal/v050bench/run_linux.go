@@ -84,6 +84,7 @@ func (linuxPlatformDeps) prepareEnvironment(ctx context.Context, cfg Config, wor
 		return info, products, fmt.Errorf("build peakmem trampoline: %w", err)
 	}
 	trampolinePath := filepath.Join(workDir, "trampoline")
+	// #nosec G306 -- executable peak-memory trampoline inside private temporary workDir.
 	if err := os.WriteFile(trampolinePath, trampolineBytes, execPerm); err != nil {
 		return info, products, fmt.Errorf("write trampoline: %w", err)
 	}
@@ -223,7 +224,7 @@ func buildRustStub(ctx context.Context, cargoBin, repoDir, output, arch, profile
 	if err != nil {
 		return fmt.Errorf("read built stub %s: %w", built, err)
 	}
-	return os.WriteFile(output, data, execPerm) // #nosec G703 -- output path is inside controlled temporary workspace
+	return os.WriteFile(output, data, execPerm) // #nosec G306,G703 -- executable stub in controlled temp workspace.
 }
 
 func (linuxPlatformDeps) execMeasured(ctx context.Context, cfg Config, products buildProductSet, req execRequest) execOutcome {

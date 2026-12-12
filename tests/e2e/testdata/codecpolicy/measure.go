@@ -257,7 +257,7 @@ func launchAttempt(output string, visit step, items prepared, artifacts map[arti
 	if visit.Mode == "warm-cache" && visit.Setting != nativeSetting {
 		data, err := os.ReadFile(selected.Path)
 		if err == nil {
-			// #nosec G703 -- selected SHA-256 was checked against frozen bytes; cache is new and private.
+			// #nosec G306,G703 -- executable (0o700) warm-cache payload in new private attempt dir.
 			err = os.WriteFile(filepath.Join(cache, selected.SHA256), data, privateDir)
 		}
 		if err != nil {

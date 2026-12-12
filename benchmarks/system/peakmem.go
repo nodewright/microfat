@@ -225,6 +225,7 @@ func WriteTrampolineELF(dir, arch string) (string, error) {
 		return "", err
 	}
 	outPath := filepath.Join(dir, trampolineBinaryName+"-"+arch)
+	// #nosec G306 -- owner-only executable (0o700) peak-memory measurement trampoline.
 	if err := os.WriteFile(outPath, image, trampolineMode); err != nil {
 		return "", err
 	}

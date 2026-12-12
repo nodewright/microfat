@@ -103,6 +103,7 @@ func configureScenario(c *controller, item Case, lineage Lineage, req *mountfixt
 	}
 	switch item.Scenario {
 	case corruptCache:
+		// #nosec G306 -- corrupt cache fixture preserves 0o700 mode to test digest rejection.
 		return os.WriteFile(cacheImage, []byte("invalid cache image"), privateMode)
 	case insecure:
 		// #nosec G302 -- deliberately unsafe private fixture used to prove rejection.

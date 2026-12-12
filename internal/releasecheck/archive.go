@@ -28,7 +28,7 @@ const (
 	maxArchiveBytes      = 512 * 1024 * 1024 // Includes tar headers and padding.
 	maxArchivePadding    = 1024 * 1024
 	maxArchiveEntries    = 1024
-	dirPerms             = 0o755
+	dirPerms             = 0o750
 	filePerms            = 0o644
 	execPerms            = 0o755
 	drainBufferSize      = 4096
