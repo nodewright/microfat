@@ -347,6 +347,7 @@ SOURCE_DATE_EPOCH=1787884200 microfat sbom bin/myapp --format spdx-json -o bin/m
 | `--output` | `-o` | `string` | `"-"` | Destination file path (`0644`, atomic replace) or `'-'` for stdout. |
 | `--supplier` | | `string` | `""` | Explicit supplier organization name for the packaged application (first-party `nodewright` is stamped automatically only for `microfat` modules and the embedded launcher stub). |
 | `--supplier-url` | | `string` | `""` | Explicit supplier website URL (`http` or `https`) for the packaged application. |
+| `--app-version` | | `string` | `""` | Explicit application version override for the root component (`Version`, `microfat:release_version`) and embedded variants (`Version`, `PackageURL`), e.g., when `-buildvcs=false` reports `(devel)`. |
 
 Set `SOURCE_DATE_EPOCH` (signed integer Unix seconds within UTC RFC3339 4-digit year bounds) for deterministic timestamps and `serialNumber` / SPDX IRIs.
 

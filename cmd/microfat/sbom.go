@@ -25,6 +25,7 @@ func newSbomCmd() *cobra.Command {
 		outputPath   string
 		supplierName string
 		supplierURL  string
+		appVersion   string
 	)
 
 	cmd := &cobra.Command{
@@ -49,6 +50,14 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 			if cmd.Flags().Changed("supplier-url") {
 				if err := validateSBOMSupplierURL(supplierURL); err != nil {
 					return err
+				}
+			}
+			var validatedAppVersion string
+			if cmd.Flags().Changed("app-version") {
+				var vErr error
+				validatedAppVersion, vErr = sbom.ValidateAppVersion(appVersion)
+				if vErr != nil {
+					return fmt.Errorf("flag --app-version: %w", vErr)
 				}
 			}
 
@@ -95,6 +104,7 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 				Created:      created,
 				SupplierName: strings.TrimSpace(supplierName),
 				SupplierURL:  strings.TrimSpace(supplierURL),
+				AppVersion:   validatedAppVersion,
 			}
 
 			payload, err := renderBinarySBOM(formatName, artifact, meta)
@@ -126,6 +136,8 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 		"Explicit supplier organization name for the packaged application")
 	cmd.Flags().StringVar(&supplierURL, "supplier-url", "",
 		"Explicit supplier website URL (http or https) for the packaged application")
+	cmd.Flags().StringVar(&appVersion, "app-version", "",
+		"Explicit version override for the packaged application and embedded variants")
 	return cmd
 }
 

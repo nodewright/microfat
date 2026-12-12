@@ -618,9 +618,7 @@ mod tests {
     #[test]
     fn prewarm_extraction_enforces_cgroup_memory_and_v3_cpu_quota() {
         use microfat_stub_core::format::{Compression, SelectedVariant};
-        use microfat_stub_core::format_v3::{
-            parse_v3_index_all, V3BlockCodec, FORMAT_VERSION_3, INDEX_MAGIC_V3, V3_MACHINE_X86_64,
-        };
+        use microfat_stub_core::format_v3::parse_v3_index_all;
         use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
         use std::os::unix::ffi::OsStrExt;
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -668,40 +666,7 @@ mod tests {
         assert!(err.contains("exceeds") || err.contains("window"));
 
         // Format v3 extraction under a 1-CPU quota must cap decode workers to 1.
-        let mut raw_v3 = Vec::new();
-        raw_v3.extend_from_slice(INDEX_MAGIC_V3);
-        raw_v3.extend_from_slice(&FORMAT_VERSION_3.to_le_bytes());
-        raw_v3.extend_from_slice(&3u16.to_le_bytes());
-        raw_v3.extend_from_slice(b"app");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"linux");
-        raw_v3.push(5);
-        raw_v3.extend_from_slice(b"amd64");
-        raw_v3.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        raw_v3.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        raw_v3.push(0); // no dict
-        raw_v3.extend_from_slice(&4u32.to_le_bytes()); // 4 blocks
-        for i in 0..4u64 {
-            raw_v3.extend_from_slice(&(i * 256).to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.push(V3BlockCodec::None as u8);
-            raw_v3.extend_from_slice(&[0x22; 32]);
-        }
-        raw_v3.extend_from_slice(&1u32.to_le_bytes()); // 1 variant
-        raw_v3.push(2);
-        raw_v3.extend_from_slice(b"v1");
-        raw_v3.push(0);
-        raw_v3.extend_from_slice(&1024u64.to_le_bytes());
-        raw_v3.extend_from_slice(&[0x33; 32]);
-        raw_v3.extend_from_slice(&0u32.to_le_bytes());
-        raw_v3.extend_from_slice(&4u32.to_le_bytes());
-        for i in 0..4u32 {
-            raw_v3.extend_from_slice(&i.to_le_bytes());
-            raw_v3.extend_from_slice(&((i as u64) * 256).to_le_bytes());
-            raw_v3.extend_from_slice(&256u32.to_le_bytes());
-            raw_v3.push(0);
-        }
+        let raw_v3 = crate::test_fixtures::synthetic_v3_four_block_index();
         let mut vars_v3 = Vec::new();
         let parsed_v3 = parse_v3_index_all(&raw_v3, 2048, |v| vars_v3.push(v)).unwrap();
         let v3_sel = SelectedIndex::V3(parsed_v3.into_validated(vars_v3[0]));

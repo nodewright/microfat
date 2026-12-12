@@ -41,10 +41,15 @@ dependencies = [
  "libc",
  "lz4_flex",
  "microfat-stub-core",
+ "microfat-stub-sha256",
  "twox-hash",
  "zrip-core",
  "zrip-decode",
 ]
+
+[[package]]
+name = "microfat-stub-sha256"
+version = "0.1.0"
 
 [[package]]
 name = "twox-hash"

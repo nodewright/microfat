@@ -735,3 +735,185 @@ func TestBinarySBOMAttributionFirstPartyVsThirdPartyAndExplicitSupplier(t *testi
 		assert.False(t, isFirstPartyMicrofatArtifact(BinaryArtifact{}))
 	})
 }
+
+func TestGenerateBinarySBOMAppVersionOverride(t *testing.T) {
+	t.Parallel()
+
+	fixedTime := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	const (
+		cliToolName    = "microfat"
+		cliAppName     = "cli"
+		cliFileName    = "cli.fat"
+		cliMod         = "github.com/acme/cli"
+		overrideVer140 = "v1.4.0"
+		overrideVer141 = "v1.4.1"
+	)
+	baseStub := StubInventory{
+		Engine:       "rust-minimal",
+		Impl:         "rust",
+		Profile:      "minimal",
+		SHA256:       digestFor("appver-stub"),
+		CrateVersion: testTR03183Version,
+	}
+
+	t.Run("devel_and_empty_variants", func(t *testing.T) {
+		t.Parallel()
+
+		artifact := BinaryArtifact{
+			FileName:        cliFileName,
+			AppName:         cliAppName,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v3",
+			BinarySHA256:    digestFor("appver-devel-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{
+				{
+					Level:        "v1",
+					SHA256:       digestFor("appver-v1"),
+					HasBuildInfo: true,
+					MainModule:   cliMod,
+					MainVersion:  "(devel)",
+				},
+				{
+					Level:        "v3",
+					SHA256:       digestFor("appver-v3"),
+					HasBuildInfo: false,
+				},
+			},
+		}
+
+		// Baseline without override keeps root blank and Go (devel) variant raw.
+		baseMeta := GeneratorMetadata{ToolName: cliToolName, Version: testTR03183Version, Created: fixedTime}
+		baseBytes, err := GenerateBinaryCycloneDX(artifact, baseMeta)
+		require.NoError(t, err)
+		baseCat, err := ReadCycloneDX(baseBytes)
+		require.NoError(t, err)
+		assert.Empty(t, baseCat.Components[baseCat.Root].Version)
+		assert.Equal(t, "(devel)", baseCat.Components["variant-v1"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v1@%28devel%29", baseCat.Components["variant-v1"].PackageURL)
+		assert.Empty(t, baseCat.Components["variant-v3"].Version)
+		assert.Empty(t, baseCat.Components["variant-v3"].PackageURL)
+
+		overrideMeta := GeneratorMetadata{
+			ToolName:   cliToolName,
+			Version:    testTR03183Version,
+			Created:    fixedTime,
+			AppVersion: overrideVer140,
+		}
+		cdxBytes1, err := GenerateBinaryCycloneDX(artifact, overrideMeta)
+		require.NoError(t, err)
+		cdxBytes2, err := GenerateBinaryCycloneDX(artifact, overrideMeta)
+		require.NoError(t, err)
+		assert.Equal(t, cdxBytes1, cdxBytes2)
+
+		cat, err := ReadCycloneDX(cdxBytes1)
+		require.NoError(t, err)
+		root := cat.Components[cat.Root]
+		assert.Equal(t, overrideVer140, root.Version)
+		rootProps, err := Properties(root)
+		require.NoError(t, err)
+		assert.Equal(t, overrideVer140, rootProps["microfat:release_version"])
+
+		assert.Equal(t, overrideVer140, cat.Components["variant-v1"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v1@"+overrideVer140, cat.Components["variant-v1"].PackageURL)
+		assert.Equal(t, overrideVer140, cat.Components["variant-v3"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v3@"+overrideVer140, cat.Components["variant-v3"].PackageURL)
+
+		v1Props, err := Properties(cat.Components["variant-v1"])
+		require.NoError(t, err)
+		assert.Equal(t, "(devel)", v1Props["microfat:main_version"])
+		assert.Equal(t, testTR03183Version, cat.Components["stub"].Version)
+
+		// Distinct AppVersion yields distinct deterministic serialNumber.
+		otherMeta := overrideMeta
+		otherMeta.AppVersion = overrideVer141
+		otherCDX, err := GenerateBinaryCycloneDX(artifact, otherMeta)
+		require.NoError(t, err)
+		otherCat, err := ReadCycloneDX(otherCDX)
+		require.NoError(t, err)
+		assert.NotEqual(t, baseCat.BOM.SerialNumber, cat.BOM.SerialNumber)
+		assert.NotEqual(t, cat.BOM.SerialNumber, otherCat.BOM.SerialNumber)
+
+		// SPDX 3.0.1 preserves root release_version and variant version + PackageURL.
+		spdxBytes, err := GenerateBinarySPDX(artifact, overrideMeta)
+		require.NoError(t, err)
+		graph, err := ReadSPDX(spdxBytes)
+		require.NoError(t, err)
+		recovered, err := graph.Catalog()
+		require.NoError(t, err)
+		assert.Equal(t, overrideVer140, recovered.Components[recovered.Root].Version)
+		assert.Equal(t, overrideVer140, recovered.Components["variant-v1"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v1@"+overrideVer140, recovered.Components["variant-v1"].PackageURL)
+		assert.Equal(t, overrideVer140, recovered.Components["variant-v3"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v3@"+overrideVer140, recovered.Components["variant-v3"].PackageURL)
+	})
+
+	t.Run("trimmed_explicit_override_replaces_existing_version", func(t *testing.T) {
+		t.Parallel()
+
+		const wantTrimmed = "v2.0.0-rc.1"
+		artifact := BinaryArtifact{
+			FileName:        cliFileName,
+			AppName:         cliAppName,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("appver-trim-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:        "v1",
+				SHA256:       digestFor("appver-trim-v1"),
+				HasBuildInfo: true,
+				MainModule:   cliMod,
+				MainVersion:  "v1.0.0",
+			}},
+		}
+		meta := GeneratorMetadata{
+			ToolName:   cliToolName,
+			Version:    testTR03183Version,
+			Created:    fixedTime,
+			AppVersion: "  " + wantTrimmed + "  ",
+		}
+		cdxBytes, err := GenerateBinaryCycloneDX(artifact, meta)
+		require.NoError(t, err)
+		cat, err := ReadCycloneDX(cdxBytes)
+		require.NoError(t, err)
+		assert.Equal(t, wantTrimmed, cat.Components[cat.Root].Version)
+		assert.Equal(t, wantTrimmed, cat.Components["variant-v1"].Version)
+		assert.Equal(t, "pkg:generic/cli-variant-v1@"+wantTrimmed, cat.Components["variant-v1"].PackageURL)
+		v1Props, err := Properties(cat.Components["variant-v1"])
+		require.NoError(t, err)
+		assert.Equal(t, "v1.0.0", v1Props["microfat:main_version"])
+	})
+
+	t.Run("rejects_invalid_app_version", func(t *testing.T) {
+		t.Parallel()
+
+		artifact := BinaryArtifact{
+			FileName:        cliFileName,
+			AppName:         cliAppName,
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v2",
+			BinarySHA256:    digestFor("appver-bad-fat"),
+			Stub:            baseStub,
+			Variants: []VariantInventory{{
+				Level:  "v1",
+				SHA256: digestFor("appver-bad-v1"),
+			}},
+		}
+		for _, badVer := range []string{"   ", "v1.0 2.0", "v1.0\nbad", "v1.0\t1", "v1.0\x00", "\xff", "v1.0\xfe"} {
+			meta := GeneratorMetadata{
+				ToolName:   cliToolName,
+				Version:    testTR03183Version,
+				Created:    fixedTime,
+				AppVersion: badVer,
+			}
+			_, cdxErr := GenerateBinaryCycloneDX(artifact, meta)
+			require.Error(t, cdxErr, "expected CycloneDX error for %q", badVer)
+			_, spdxErr := GenerateBinarySPDX(artifact, meta)
+			require.Error(t, spdxErr, "expected SPDX error for %q", badVer)
+		}
+	})
+}

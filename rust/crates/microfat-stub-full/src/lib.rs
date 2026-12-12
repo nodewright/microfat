@@ -10,6 +10,9 @@ pub mod lifecycle;
 pub mod prewarm;
 pub mod trim;
 
+#[cfg(test)]
+pub(crate) mod test_fixtures;
+
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;

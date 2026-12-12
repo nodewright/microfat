@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["fuzz"]
 members = [
     "crates/microfat-stub-core",
+    "crates/microfat-stub-sha256",
     "crates/microfat-stub-runtime",
     "crates/microfat-stub-minimal",
     "crates/microfat-stub-full",
@@ -44,4 +45,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.twox-hash]
+opt-level = 3
+
+[profile.release.package.microfat-stub-sha256]
 opt-level = 3

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 microfat-stub-core = { version = "=0.1.0", path = "../microfat-stub-core" }
+microfat-stub-sha256 = { version = "=0.1.0", path = "../microfat-stub-sha256" }
 libc.workspace = true
 zrip-core.workspace = true
 zrip-decode.workspace = true
