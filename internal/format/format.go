@@ -76,6 +76,7 @@ const (
 	EnvLog                       = "MICROFAT_LOG"
 	EnvAutotune                  = "MICROFAT_AUTOTUNE"
 	EnvCPUPolicy                 = "MICROFAT_CPU_POLICY"
+	EnvV3Workers                 = "MICROFAT_V3_WORKERS"
 	EnvDryRun                    = "MICROFAT_DRY_RUN"
 	EnvMemRatio                  = "MICROFAT_MEM_RATIO"
 	EnvGCProfile                 = "MICROFAT_GC_PROFILE"
