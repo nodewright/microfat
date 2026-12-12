@@ -421,7 +421,8 @@ Policy Environment Variables:\n\
   MICROFAT_AVX512_DOWNCLOCK_PROTECTION  Enable Intel Skylake-X/Cascade Lake downclock mitigation (1/true)\n\
   MICROFAT_CACHE_DIR           Custom destination cache directory\n\
   MICROFAT_EXEC_MODE           Execution policy: auto (default, cache-first), memfd or cache\n\
-  MICROFAT_CPU_POLICY          CPU tuning: native (default, Go 1.25+ adaptation) or static floor quota\n\n\
+  MICROFAT_CPU_POLICY          CPU tuning: native (default, Go 1.25+ adaptation) or static floor quota\n\
+  MICROFAT_V3_WORKERS          Override Format v3 parallel decode workers (1..=4, memory-bounded)\n\n\
 All other arguments and flags are forwarded directly to the application.\n",
     );
     if let Some(err_msg) = selection_err {
