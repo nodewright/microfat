@@ -1028,19 +1028,26 @@ func PrewarmVariantWithDict(
 	})
 }
 
+func validatePrewarmVariantEntry(entry *format.VariantEntry) error {
+	if entry == nil {
+		return errors.New("nil variant entry")
+	}
+	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
+		return fmt.Errorf("%w: invalid or missing variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
+	}
+	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
+		return fmt.Errorf("%w: invalid variant uncompressed size %d", format.ErrPayloadTooLarge, entry.UncompressedSize)
+	}
+	return nil
+}
+
 func prewarmVariantWithExtractor(
 	entry *format.VariantEntry,
 	cacheDir string,
 	extract func(io.Writer) error,
 ) (cachedPath string, alreadyCached bool, duration time.Duration, err error) {
-	if entry == nil {
-		return "", false, 0, errors.New("nil variant entry")
-	}
-	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
-		return "", false, 0, fmt.Errorf("%w: invalid or missing variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
-	}
-	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
-		return "", false, 0, fmt.Errorf("%w: invalid variant uncompressed size %d", format.ErrPayloadTooLarge, entry.UncompressedSize)
+	if err := validatePrewarmVariantEntry(entry); err != nil {
+		return "", false, 0, err
 	}
 
 	dirFD, cleanDir, err := format.ResolveCacheDirFD(cacheDir)
@@ -1051,6 +1058,15 @@ func prewarmVariantWithExtractor(
 		defer func() { _ = cache.CloseFD(dirFD) }()
 	}
 
+	return prewarmVariantAtFD(dirFD, cleanDir, entry, extract)
+}
+
+func prewarmVariantAtFD(
+	dirFD int,
+	cleanDir string,
+	entry *format.VariantEntry,
+	extract func(io.Writer) error,
+) (cachedPath string, alreadyCached bool, duration time.Duration, err error) {
 	cachedName := filepath.Clean(entry.SHA256)
 	cachedBinary := filepath.Join(cleanDir, cachedName)
 
@@ -1123,42 +1139,60 @@ func PrewarmBinaryWithOptions(
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading index: %w", err)
 	}
+	results, err := PrewarmBinaryWithIndex(r, idx, targetLevels, cacheDir, opts)
+	if err != nil && len(results) == 0 {
+		return nil, nil, err
+	}
+	return idx, results, err
+}
+
+// PrewarmBinaryWithIndex checks admission against an already-verified index, pins one validated cache
+// directory descriptor, deduplicates identical variant digests within the invocation, and materializes entries.
+func PrewarmBinaryWithIndex(
+	r io.ReaderAt,
+	idx *format.Index,
+	targetLevels []string,
+	cacheDir string,
+	opts PrewarmOptions,
+) ([]format.PrewarmResult, error) {
+	if r == nil {
+		return nil, errors.New("nil binary reader")
+	}
 	selected, _, err := selectPrewarmVariants(idx, targetLevels, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	dictBytes, err := readVerifiedDictionary(r, idx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	if cacheDir == "" {
-		resolved, err := format.ResolveCacheDir("")
-		if err != nil {
-			return nil, nil, fmt.Errorf("resolving cache directory: %w", err)
-		}
-		cacheDir = resolved
+	dirFD, cleanDir, err := format.ResolveCacheDirFD(cacheDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolving cache directory: %w", err)
+	}
+	if dirFD >= 0 {
+		defer func() { _ = cache.CloseFD(dirFD) }()
 	}
 
 	results := make([]format.PrewarmResult, 0, len(selected))
+	seenDigests := make(map[string]string, len(selected))
 	for _, entry := range selected {
-		var (
-			path          string
-			alreadyCached bool
-			duration      time.Duration
-			pErr          error
-		)
-		if idx.Version == format.FormatVersion3 && idx.V3 != nil {
-			level := entry.Level
-			path, alreadyCached, duration, pErr = prewarmVariantWithExtractor(&entry, cacheDir, func(w io.Writer) error {
-				return format.ReconstructV3Variant(r, idx.V3, level, w, dictBytes, 0)
+		if cachedPath, dup := seenDigests[entry.SHA256]; dup {
+			results = append(results, format.PrewarmResult{
+				Level: entry.Level, SHA256: entry.SHA256, UncompressedSize: entry.UncompressedSize,
+				CachedPath: cachedPath, AlreadyCached: true, DecompressionUs: 0,
+				Valid: true, Status: format.PrewarmStatusAlreadyCached,
 			})
-		} else {
-			path, alreadyCached, duration, pErr = PrewarmVariantWithDict(r, &entry, cacheDir, dictBytes)
+			continue
 		}
+
+		extract := buildPrewarmExtractor(r, idx, entry, dictBytes)
+		path, alreadyCached, duration, pErr := prewarmVariantAtFD(dirFD, cleanDir, &entry, extract)
 		if pErr != nil {
-			return idx, results, fmt.Errorf("prewarming variant %s: %w", entry.Level, pErr)
+			return results, fmt.Errorf("prewarming variant %s: %w", entry.Level, pErr)
 		}
+		seenDigests[entry.SHA256] = path
 		status := format.PrewarmStatusExtracted
 		if alreadyCached {
 			status = format.PrewarmStatusAlreadyCached
@@ -1169,7 +1203,30 @@ func PrewarmBinaryWithOptions(
 			Valid: true, Status: status,
 		})
 	}
-	return idx, results, nil
+	return results, nil
+}
+
+func buildPrewarmExtractor(
+	r io.ReaderAt,
+	idx *format.Index,
+	entry format.VariantEntry,
+	dictBytes []byte,
+) func(io.Writer) error {
+	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+		level := entry.Level
+		return func(w io.Writer) error {
+			return format.ReconstructV3Variant(r, idx.V3, level, w, dictBytes, 0)
+		}
+	}
+	return func(w io.Writer) error {
+		c, lookupErr := codec.Get(entry.Compression)
+		if lookupErr != nil {
+			return fmt.Errorf("lookup codec %q for %s: %w", entry.Compression, entry.Level, lookupErr)
+		}
+		return codec.DecompressSectionWithOptionalDict(
+			c, w, r, entry.Offset, entry.CompressedSize, entry.UncompressedSize, dictBytes,
+		)
+	}
 }
 
 // VerifyCacheVariant inspects the cache directory for an existing variant binary, validating
@@ -1193,42 +1250,109 @@ func VerifyCacheBinary(
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading index: %w", err)
 	}
-
-	if cacheDir == "" {
-		resolved, err := format.ResolveExistingCacheDir("")
-		if err != nil {
-			return nil, nil, fmt.Errorf("resolving cache directory: %w", err)
-		}
-		cacheDir = resolved
+	results, err := VerifyCacheBinaryWithIndex(idx, targetLevels, cacheDir)
+	if err != nil {
+		return nil, nil, err
 	}
+	return idx, results, nil
+}
 
-	targetCap := len(idx.Variants)
+func selectVerifyCacheVariants(idx *format.Index, targetLevels []string) ([]format.VariantEntry, error) {
+	if idx == nil {
+		return nil, errors.New("nil binary index")
+	}
 	var targetSet map[string]struct{}
 	if len(targetLevels) > 0 {
 		targetSet = make(map[string]struct{}, len(targetLevels))
 		for _, lvl := range targetLevels {
 			entry, found := idx.FindVariant(lvl)
 			if !found {
-				return nil, nil, fmt.Errorf("variant level %q not found in binary manifest", lvl)
+				return nil, fmt.Errorf("variant level %q not found in binary manifest", lvl)
 			}
 			targetSet[entry.Level] = struct{}{}
 		}
-		if len(targetSet) < targetCap {
-			targetCap = len(targetSet)
-		}
 	}
-
-	results := make([]format.PrewarmResult, 0, targetCap)
+	selected := make([]format.VariantEntry, 0, len(idx.Variants))
 	for _, v := range idx.Variants {
 		if targetSet != nil {
 			if _, ok := targetSet[v.Level]; !ok {
 				continue
 			}
 		}
+		selected = append(selected, v)
+	}
+	return selected, nil
+}
 
-		res := VerifyCacheVariant(&v, cacheDir)
+// VerifyCacheBinaryWithIndex validates cache presence and integrity for selected variants in idx,
+// pinning a single validated cache directory descriptor and deduplicating identical digests within the run.
+func VerifyCacheBinaryWithIndex(
+	idx *format.Index,
+	targetLevels []string,
+	cacheDir string,
+) ([]format.PrewarmResult, error) {
+	if idx == nil {
+		return nil, errors.New("nil binary index")
+	}
+	dirFD, cleanDir, dirErr := cache.OpenCacheDirForVerify(cacheDir)
+	if dirErr != nil {
+		if cacheDir == "" {
+			return nil, fmt.Errorf("resolving cache directory: %w", dirErr)
+		}
+		selected, selErr := selectVerifyCacheVariants(idx, targetLevels)
+		if selErr != nil {
+			return nil, selErr
+		}
+		results := make([]format.PrewarmResult, 0, len(selected))
+		for i := range selected {
+			results = append(results, cache.VerifyVariantDirError(&selected[i], cacheDir, dirErr))
+		}
+		return results, nil
+	}
+	if dirFD >= 0 {
+		defer func() { _ = cache.CloseFD(dirFD) }()
+	}
+	return VerifyCacheBinaryAtFD(idx, targetLevels, dirFD, cleanDir)
+}
+
+type verifyCacheDigestKey struct {
+	sha256 string
+	size   int64
+}
+
+// VerifyCacheBinaryAtFD validates cache presence and integrity using an already-validated cache dirFD.
+// Variants sharing identical validated (SHA256, UncompressedSize) pairs reuse the first verification result.
+func VerifyCacheBinaryAtFD(
+	idx *format.Index,
+	targetLevels []string,
+	dirFD int,
+	cleanDir string,
+) ([]format.PrewarmResult, error) {
+	selected, err := selectVerifyCacheVariants(idx, targetLevels)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]format.PrewarmResult, 0, len(selected))
+	seen := make(map[verifyCacheDigestKey]format.PrewarmResult, len(selected))
+	for i := range selected {
+		v := selected[i]
+		hasKey := v.SHA256 != "" && format.ValidateChecksum(v.SHA256)
+		key := verifyCacheDigestKey{sha256: v.SHA256, size: v.UncompressedSize}
+		if hasKey {
+			if cachedRes, dup := seen[key]; dup {
+				cachedRes.Level = v.Level
+				results = append(results, cachedRes)
+				continue
+			}
+		}
+
+		res := cache.VerifyVariantAtFD(dirFD, cleanDir, &v)
+		if hasKey {
+			seen[key] = res
+		}
 		results = append(results, res)
 	}
 
-	return idx, results, nil
+	return results, nil
 }

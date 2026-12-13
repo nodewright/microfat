@@ -309,3 +309,29 @@ func TestClassifyObservationError(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveVariantAtFDInvalidInputs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fd, resolved, failure := OpenCacheDirForObserve(dir)
+	require.Nil(t, failure)
+	require.GreaterOrEqual(t, fd, 0)
+	defer func() { _ = CloseFD(fd) }()
+
+	nilObs := ObserveVariantAtFD(fd, resolved, nil)
+	require.Equal(t, ObservationUnavailable, nilObs.Status)
+	require.Contains(t, nilObs.Error, "nil variant")
+
+	badObs := ObserveVariantAtFD(fd, resolved, &format.VariantEntry{SHA256: "invalid"})
+	require.Equal(t, ObservationUnavailable, badObs.Status)
+	require.Contains(t, badObs.Error, "SHA-256 identity")
+
+	entry, _ := observationFixture()
+	badFD := ObserveVariantAtFD(-1, resolved, entry)
+	require.Equal(t, ObservationUnavailable, badFD.Status)
+	require.Contains(t, badFD.Error, "invalid cache directory descriptor")
+
+	emptyDir := ObserveVariantAtFD(fd, "", entry)
+	require.Equal(t, ObservationUnavailable, emptyDir.Status)
+	require.Contains(t, emptyDir.Error, "invalid cache directory descriptor")
+}

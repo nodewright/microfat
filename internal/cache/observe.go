@@ -35,6 +35,28 @@ type VariantObservation struct {
 	Error      string
 }
 
+// OpenCacheDirForObserve opens an existing secure cache directory read-only for batch observation.
+// If opening fails, dirFD is -1 and failure describes the observation status and requested path.
+func OpenCacheDirForObserve(cacheDir string) (dirFD int, resolvedDir string, failure *VariantObservation) {
+	var fallbackPath string
+	requestedDir := cacheDir
+	if requestedDir == "" {
+		requestedDir = strings.TrimSpace(os.Getenv(format.EnvCacheDir))
+	}
+	if requestedDir != "" {
+		fallbackPath = filepath.Clean(requestedDir)
+	}
+	fd, dir, err := format.ResolveExistingCacheDirFD(cacheDir)
+	if err != nil {
+		return -1, fallbackPath, &VariantObservation{
+			Status:     classifyObservationError(err),
+			CachedPath: fallbackPath,
+			Error:      fmt.Sprintf("observing cache directory: %v", err),
+		}
+	}
+	return fd, dir, nil
+}
+
 // ObserveVariant reads and hashes an existing entry using descriptor-bound validation.
 // It never creates directories, repairs permissions, removes entries or materializes payloads.
 // Automatic discovery follows the existing read-only fallback cascade, which can differ
@@ -43,38 +65,71 @@ func ObserveVariant(entry *format.VariantEntry, cacheDir string) VariantObservat
 	return observeVariantWithOpener(entry, cacheDir, nil)
 }
 
+// ObserveVariantAtFD observes a variant entry relative to a pre-validated directory descriptor.
+func ObserveVariantAtFD(dirFD int, resolvedDir string, entry *format.VariantEntry) VariantObservation {
+	return observeVariantAtFDWithOpener(dirFD, resolvedDir, entry, nil)
+}
+
+// ObserveVariantDirError maps a directory-level observation failure onto a variant entry path.
+func ObserveVariantDirError(dirFailure VariantObservation, entry *format.VariantEntry) VariantObservation {
+	res := VariantObservation{
+		Status: dirFailure.Status,
+		Error:  dirFailure.Error,
+	}
+	if entry != nil && dirFailure.CachedPath != "" {
+		res.CachedPath = filepath.Join(dirFailure.CachedPath, entry.SHA256)
+	}
+	return res
+}
+
 func observeVariantWithOpener(
 	entry *format.VariantEntry,
 	cacheDir string,
 	opener func(int, string) (int, error),
 ) VariantObservation {
+	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
+		return invalidObserveVariant(entry)
+	}
+
+	dirFD, resolvedDir, dirFailure := OpenCacheDirForObserve(cacheDir)
+	if dirFailure != nil {
+		return ObserveVariantDirError(*dirFailure, entry)
+	}
+	defer func() { _ = CloseFD(dirFD) }()
+
+	return observeVariantAtFDWithOpener(dirFD, resolvedDir, entry, opener)
+}
+
+func invalidObserveVariant(entry *format.VariantEntry) VariantObservation {
 	res := VariantObservation{Status: ObservationUnavailable}
 	if entry == nil {
 		res.Error = "cannot observe a nil variant entry"
 		return res
 	}
-	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
-		res.Error = "variant must declare a valid SHA-256 identity and nonnegative raw size"
-		return res
+	res.Error = "variant must declare a valid SHA-256 identity and nonnegative raw size"
+	return res
+}
+
+func observeVariantAtFDWithOpener(
+	dirFD int,
+	resolvedDir string,
+	entry *format.VariantEntry,
+	opener func(int, string) (int, error),
+) VariantObservation {
+	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
+		return invalidObserveVariant(entry)
+	}
+	if resolvedDir == "" || (requiresCacheDirFD && dirFD < 0 && opener == nil) {
+		return VariantObservation{
+			Status: ObservationUnavailable,
+			Error:  "invalid cache directory descriptor",
+		}
 	}
 
-	// Keep the caller's explicit destination visible even when it does not exist.
-	requestedDir := cacheDir
-	if requestedDir == "" {
-		requestedDir = strings.TrimSpace(os.Getenv(format.EnvCacheDir))
+	res := VariantObservation{
+		Status:     ObservationUnavailable,
+		CachedPath: filepath.Join(resolvedDir, entry.SHA256),
 	}
-	if requestedDir != "" {
-		res.CachedPath = filepath.Join(filepath.Clean(requestedDir), entry.SHA256)
-	}
-
-	dirFD, resolvedDir, err := format.ResolveExistingCacheDirFD(cacheDir)
-	if err != nil {
-		res.Status = classifyObservationError(err)
-		res.Error = fmt.Sprintf("observing cache directory: %v", err)
-		return res
-	}
-	defer func() { _ = CloseFD(dirFD) }()
-	res.CachedPath = filepath.Join(resolvedDir, entry.SHA256)
 
 	fd, err := OpenAndValidateVariantAtFDWithOpener(dirFD, entry.SHA256, entry, false, opener)
 	if err != nil {

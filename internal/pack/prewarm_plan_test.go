@@ -474,3 +474,81 @@ func TestReadPrewarmDictionaryErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestPrewarmAndVerifyDuplicateDigestDeduplication(t *testing.T) {
+	origStream := cache.StreamHashStartedFunc
+	origVerify := cache.VerifyHashStartedFunc
+	t.Cleanup(func() {
+		cache.StreamHashStartedFunc = origStream
+		cache.VerifyHashStartedFunc = origVerify
+	})
+
+	payload := []byte("shared-variant-binary-payload-for-single-hash-prewarm-test")
+	data, idx := prewarmPlanFixture(t, format.FormatVersion2, testArchAMD64, nil, [][]byte{payload, payload}, nil)
+	reader := bytes.NewReader(data)
+	cacheDir := t.TempDir()
+
+	var streamCount, verifyCount int
+	cache.StreamHashStartedFunc = func() { streamCount++ }
+	cache.VerifyHashStartedFunc = func() { verifyCount++ }
+
+	// Cold prewarm of 2 duplicate-digest variants hashes the stream once and skips re-hash on both.
+	results, err := PrewarmBinaryWithIndex(reader, idx, nil, cacheDir, PrewarmOptions{})
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+	assert.Equal(t, 1, streamCount, "duplicate SHA-256 variants extract and stream-hash once")
+	assert.Equal(t, 0, verifyCount, "non-executing prewarm skips redundant post-rename re-hash")
+	assert.False(t, results[0].AlreadyCached)
+	assert.Equal(t, format.PrewarmStatusExtracted, results[0].Status)
+	assert.True(t, results[1].AlreadyCached)
+	assert.Equal(t, format.PrewarmStatusAlreadyCached, results[1].Status)
+	assert.Equal(t, results[0].CachedPath, results[1].CachedPath)
+
+	// Warm VerifyCacheBinaryWithIndex hashes the shared file on disk once across duplicate variants.
+	streamCount, verifyCount = 0, 0
+	verifyRes, err := VerifyCacheBinaryWithIndex(idx, nil, cacheDir)
+	require.NoError(t, err)
+	require.Len(t, verifyRes, 2)
+	assert.Equal(t, 1, verifyCount, "duplicate SHA-256 variants verify disk file once per run")
+	assert.True(t, verifyRes[0].Valid && verifyRes[1].Valid)
+	assert.Equal(t, idx.Variants[0].Level, verifyRes[0].Level)
+	assert.Equal(t, idx.Variants[1].Level, verifyRes[1].Level)
+
+	// Nil and invalid-level error guards on WithIndex / AtFD helpers.
+	_, _, _, err = PrewarmVariant(reader, nil, cacheDir)
+	require.ErrorContains(t, err, "nil variant entry")
+	_, err = PrewarmBinaryWithIndex(nil, idx, nil, cacheDir, PrewarmOptions{})
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = PrewarmBinaryWithIndex(reader, idx, nil, "/dev/null/invalid-cache", PrewarmOptions{})
+	require.ErrorContains(t, err, "resolving cache directory")
+	_, err = PlanPrewarmBinaryWithIndex(nil, idx, nil, cacheDir, PrewarmOptions{})
+	require.ErrorContains(t, err, "nil binary reader")
+	_, _, err = VerifyCacheBinary(bytes.NewReader(nil), 0, nil, cacheDir)
+	require.ErrorContains(t, err, "reading index")
+	_, err = VerifyCacheBinaryAtFD(nil, nil, 0, cacheDir)
+	require.ErrorContains(t, err, "nil binary index")
+	_, err = VerifyCacheBinaryWithIndex(nil, nil, "")
+	require.ErrorContains(t, err, "nil binary index")
+	_, err = VerifyCacheBinaryWithIndex(idx, []string{"v99"}, filepath.Join(cacheDir, "missing-subdir"))
+	require.ErrorContains(t, err, "not found in binary manifest")
+
+	// Mixed-case SHA-256 hex does not falsely alias to a cached lowercase entry.
+	mixedIdx := &format.Index{
+		Version:    format.FormatVersion2,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{
+			idx.Variants[0],
+			{
+				Level:            "v3",
+				SHA256:           strings.ToUpper(idx.Variants[0].SHA256),
+				UncompressedSize: idx.Variants[0].UncompressedSize,
+			},
+		},
+	}
+	mixedRes, err := VerifyCacheBinaryWithIndex(mixedIdx, nil, cacheDir)
+	require.NoError(t, err)
+	require.Len(t, mixedRes, 2)
+	assert.True(t, mixedRes[0].Valid)
+	assert.False(t, mixedRes[1].Valid)
+}

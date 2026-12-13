@@ -121,3 +121,54 @@ func TestPrintPrewarmPlan(t *testing.T) {
 	require.ErrorIs(t, printPrewarmPlan(prewarmErrorWriter{}, idx, plan, true), io.ErrClosedPipe)
 	require.ErrorIs(t, printPrewarmPlan(prewarmErrorWriter{}, idx, plan, false), io.ErrClosedPipe)
 }
+
+func TestCLIPrewarmDuplicateDigestAndVerify(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stub, payload := filepath.Join(dir, "stub"), filepath.Join(dir, "payload")
+	require.NoError(t, os.WriteFile(stub, []byte("stub"), 0o700))
+	require.NoError(t, os.WriteFile(payload, []byte("cli-shared-prewarm-payload"), 0o700))
+	source := filepath.Join(dir, "packed")
+	_, err := pack.Pack(pack.Options{
+		StubPath: stub, OutputPath: source, TargetArch: testArchAMD64, SkipELFValidation: true,
+		Variants: map[string]string{"v1": payload, "v3": payload},
+	})
+	require.NoError(t, err)
+
+	cacheDir := filepath.Join(dir, "cache")
+	run := func(flags ...string) (string, error) {
+		cmd := newPrewarmCmd()
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{source, flagAll, flagCacheDir, cacheDir}, flags...))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	// Verify against nonexistent cache directory fails fast before verification.
+	_, err = run(flagVerify)
+	require.ErrorContains(t, err, "resolving cache directory")
+
+	// Cold prewarm materializes once and deduplicates second variant.
+	out, err := run(flagJSON)
+	require.NoError(t, err)
+	var prewarmReport format.PrewarmTelemetry
+	require.NoError(t, json.Unmarshal([]byte(out), &prewarmReport))
+	require.Len(t, prewarmReport.Results, 2)
+	assert.False(t, prewarmReport.Results[0].AlreadyCached)
+	assert.True(t, prewarmReport.Results[1].AlreadyCached)
+
+	// Verify against populated cache reports both valid in text and JSON.
+	out, err = run(flagVerify)
+	require.NoError(t, err)
+	assert.Contains(t, out, "All specified cache entries are valid")
+
+	out, err = run(flagVerify, flagJSON)
+	require.NoError(t, err)
+	var verReport format.PrewarmTelemetry
+	require.NoError(t, json.Unmarshal([]byte(out), &verReport))
+	require.Len(t, verReport.Results, 2)
+	assert.True(t, verReport.Results[0].Valid && verReport.Results[1].Valid)
+}
