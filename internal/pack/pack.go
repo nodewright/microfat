@@ -1265,6 +1265,9 @@ func VerifyCacheBinaryWithIndex(
 	targetLevels []string,
 	cacheDir string,
 ) ([]format.PrewarmResult, error) {
+	if idx == nil {
+		return nil, errors.New("nil binary index")
+	}
 	dirFD, cleanDir, dirErr := cache.OpenCacheDirForVerify(cacheDir)
 	if dirErr != nil {
 		if cacheDir == "" {
@@ -1308,13 +1311,11 @@ func VerifyCacheBinaryAtFD(
 	seen := make(map[verifyCacheDigestKey]format.PrewarmResult, len(selected))
 	for i := range selected {
 		v := selected[i]
-		normSHA := strings.ToLower(v.SHA256)
 		hasKey := v.SHA256 != "" && format.ValidateChecksum(v.SHA256)
-		key := verifyCacheDigestKey{sha256: normSHA, size: v.UncompressedSize}
+		key := verifyCacheDigestKey{sha256: v.SHA256, size: v.UncompressedSize}
 		if hasKey {
 			if cachedRes, dup := seen[key]; dup {
 				cachedRes.Level = v.Level
-				cachedRes.SHA256 = v.SHA256
 				results = append(results, cachedRes)
 				continue
 			}

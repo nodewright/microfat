@@ -17,7 +17,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxTempFileAttempts = 1000
+const (
+	maxTempFileAttempts = 1000
+	requiresCacheDirFD  = true
+)
 
 // OpenFileFunc defines the default file descriptor opener enforcing O_NOFOLLOW and O_CLOEXEC.
 var OpenFileFunc = func(path string) (int, error) {
@@ -173,6 +176,17 @@ func OpenAndValidateFDWithOpener(
 	return validateOpenedDescriptor(fd, path, expectedSize, expectedSHA256, onCorrupt)
 }
 
+func formatCacheEntryFieldErr(err error, label string, stat unix.Stat_t, expectedSize int64) error {
+	switch {
+	case errors.Is(err, ErrNonRegularFile):
+		return fmt.Errorf("%w: %s (mode 0o%o)", ErrNonRegularFile, label, stat.Mode)
+	case errors.Is(err, ErrSizeMismatch):
+		return fmt.Errorf("%w: %s (expected %d bytes, got %d bytes)", ErrSizeMismatch, label, expectedSize, stat.Size)
+	default:
+		return fmt.Errorf("%w: %s", err, label)
+	}
+}
+
 func validateOpenedDescriptor(fd int, label string, expectedSize int64, expectedSHA256 string, onCorrupt func()) (int, error) {
 	var stat unix.Stat_t
 	if statErr := unix.Fstat(fd, &stat); statErr != nil {
@@ -192,17 +206,10 @@ func validateOpenedDescriptor(fd int, label string, expectedSize int64, expected
 		true,
 	); err != nil {
 		_ = unix.Close(fd)
-		switch {
-		case errors.Is(err, ErrNonRegularFile):
-			return -1, fmt.Errorf("%w: %s (mode 0o%o)", ErrNonRegularFile, label, stat.Mode)
-		case errors.Is(err, ErrSizeMismatch):
-			if onCorrupt != nil {
-				onCorrupt()
-			}
-			return -1, fmt.Errorf("%w: %s (expected %d bytes, got %d bytes)", ErrSizeMismatch, label, expectedSize, stat.Size)
-		default:
-			return -1, fmt.Errorf("%w: %s", err, label)
+		if errors.Is(err, ErrSizeMismatch) && onCorrupt != nil {
+			onCorrupt()
 		}
+		return -1, formatCacheEntryFieldErr(err, label, stat, expectedSize)
 	}
 
 	if !verifyCachedFD(fd, expectedSHA256) {
@@ -587,6 +594,9 @@ func validatePublishedNonExecAtFD(
 	}
 	fd, openErr := opener(dirFD, pub.cachedName)
 	if openErr != nil {
+		if isNotExistErr(openErr) {
+			return fmt.Errorf("%w: opening verified cache file %s: %w", format.ErrCacheWrite, pub.cachedBinary, openErr)
+		}
 		var stat unix.Stat_t
 		statErr := unix.Fstatat(dirFD, pub.cachedName, &stat, unix.AT_SYMLINK_NOFOLLOW)
 		classified := classifyFailedCacheOpen(pub.cachedName, openErr, stat, statErr)
@@ -613,8 +623,8 @@ func validatePublishedNonExecAtFD(
 		true,
 	); err != nil {
 		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
-		return fmt.Errorf("%w: opening verified cache file %s: %w: %s",
-			format.ErrCacheWrite, pub.cachedBinary, err, pub.cachedName)
+		return fmt.Errorf("%w: opening verified cache file %s: %w",
+			format.ErrCacheWrite, pub.cachedBinary, formatCacheEntryFieldErr(err, pub.cachedName, stat, entry.UncompressedSize))
 	}
 	// Non-executing prewarm can skip a redundant full-file re-hash when renameat
 	// resolved to the exact synced inode we just streamed and hashed.

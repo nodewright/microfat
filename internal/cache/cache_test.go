@@ -927,9 +927,28 @@ func TestMaterializeVariantAtFD_SingleHashAndConcurrentSwap(t *testing.T) {
 				})
 				require.ErrorIs(t, err, format.ErrCacheWrite)
 				require.ErrorIs(t, err, tc.want)
+				if errors.Is(tc.want, ErrSizeMismatch) {
+					assert.Contains(t, err.Error(), "expected ")
+					assert.Contains(t, err.Error(), "got ")
+				}
 				require.NoFileExists(t, filepath.Join(dir, entry.SHA256))
 			})
 		}
+	})
+
+	t.Run("PostRenameVanishedReturnsNotExistNotUnsafe", func(t *testing.T) {
+		dir := t.TempDir()
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(dirFD) }()
+
+		_, err = materializeVariantAtFD(dirFD, dir, entry, writer, func(d int, name string) (int, error) {
+			require.NoError(t, os.Remove(filepath.Join(dir, name)))
+			return OpenFileAtFunc(d, name)
+		})
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		require.ErrorIs(t, err, unix.ENOENT)
+		assert.NotErrorIs(t, err, ErrUnsafeFile)
 	})
 }
 

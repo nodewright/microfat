@@ -325,4 +325,13 @@ func TestObserveVariantAtFDInvalidInputs(t *testing.T) {
 	badObs := ObserveVariantAtFD(fd, resolved, &format.VariantEntry{SHA256: "invalid"})
 	require.Equal(t, ObservationUnavailable, badObs.Status)
 	require.Contains(t, badObs.Error, "SHA-256 identity")
+
+	entry, _ := observationFixture()
+	badFD := ObserveVariantAtFD(-1, resolved, entry)
+	require.Equal(t, ObservationUnavailable, badFD.Status)
+	require.Contains(t, badFD.Error, "invalid cache directory descriptor")
+
+	emptyDir := ObserveVariantAtFD(fd, "", entry)
+	require.Equal(t, ObservationUnavailable, emptyDir.Status)
+	require.Contains(t, emptyDir.Error, "invalid cache directory descriptor")
 }

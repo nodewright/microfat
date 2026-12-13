@@ -527,6 +527,28 @@ func TestPrewarmAndVerifyDuplicateDigestDeduplication(t *testing.T) {
 	require.ErrorContains(t, err, "reading index")
 	_, err = VerifyCacheBinaryAtFD(nil, nil, 0, cacheDir)
 	require.ErrorContains(t, err, "nil binary index")
+	_, err = VerifyCacheBinaryWithIndex(nil, nil, "")
+	require.ErrorContains(t, err, "nil binary index")
 	_, err = VerifyCacheBinaryWithIndex(idx, []string{"v99"}, filepath.Join(cacheDir, "missing-subdir"))
 	require.ErrorContains(t, err, "not found in binary manifest")
+
+	// Mixed-case SHA-256 hex does not falsely alias to a cached lowercase entry.
+	mixedIdx := &format.Index{
+		Version:    format.FormatVersion2,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{
+			idx.Variants[0],
+			{
+				Level:            "v3",
+				SHA256:           strings.ToUpper(idx.Variants[0].SHA256),
+				UncompressedSize: idx.Variants[0].UncompressedSize,
+			},
+		},
+	}
+	mixedRes, err := VerifyCacheBinaryWithIndex(mixedIdx, nil, cacheDir)
+	require.NoError(t, err)
+	require.Len(t, mixedRes, 2)
+	assert.True(t, mixedRes[0].Valid)
+	assert.False(t, mixedRes[1].Valid)
 }

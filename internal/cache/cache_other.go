@@ -14,6 +14,8 @@ import (
 	"github.com/nodewright/microfat/internal/format"
 )
 
+const requiresCacheDirFD = false
+
 // OpenFileFunc returns ErrUnsupportedPlatform on non-Unix platforms where file descriptors are not supported.
 var OpenFileFunc = func(path string) (int, error) {
 	return -1, fmt.Errorf("%w: cannot open file descriptor on this OS", ErrUnsupportedPlatform)
@@ -296,7 +298,7 @@ func MaterializeVariantAtFD(
 	}
 	tmpPath = ""
 
-	fi, err := os.Stat(cachedBinary)
+	fi, err := os.Lstat(cachedBinary)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() != entry.UncompressedSize {
 		_ = os.Remove(cachedBinary)
 		return "", fmt.Errorf("%w: failed to verify cached binary %s post-extraction", format.ErrCacheWrite, cachedBinary)

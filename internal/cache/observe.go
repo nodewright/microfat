@@ -119,6 +119,12 @@ func observeVariantAtFDWithOpener(
 	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
 		return invalidObserveVariant(entry)
 	}
+	if resolvedDir == "" || (requiresCacheDirFD && dirFD < 0 && opener == nil) {
+		return VariantObservation{
+			Status: ObservationUnavailable,
+			Error:  "invalid cache directory descriptor",
+		}
+	}
 
 	res := VariantObservation{
 		Status:     ObservationUnavailable,
