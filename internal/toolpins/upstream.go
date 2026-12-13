@@ -47,13 +47,9 @@ var sidecarExtensions = []string{
 
 var reZ3Asset = regexp.MustCompile(`^z3-(\d+\.\d+\.\d+)-x64-glibc-(\d+\.\d+)\.zip$`)
 
-// PairedDigestManagedTools lists tools with paired/multi-arch/slash-tagged/sidecar
-// binary pins monitored by tool-pin-updates.yml and refreshed via task refresh-tool-pin.
+// PairedDigestManagedTools lists non-Renovate tools whose secondary source-tarball
+// digests lack upstream API metadata and are monitored by tool-pin-updates.yml.
 var PairedDigestManagedTools = []string{
-	"verus",
-	"z3",
-	"cargo-audit",
-	"cargo-deny",
 	toolNameHextra,
 }
 
@@ -133,19 +129,19 @@ var supportedTools = []toolDefinition{
 	{
 		name:          "z3",
 		repo:          "Z3Prover/z3",
-		headerComment: managedHeaderComment("z3"),
-		pinKeys:       []string{pinKeyZ3LinuxAMD64, "Z3_LINUX_AMD64_GLIBC"},
+		headerComment: "# renovate: datasource=custom.z3-linux-amd64 depName=Z3Prover/z3",
+		pinKeys:       []string{pinKeyZ3LinuxAMD64, pinKeyZ3Glibc},
 		releaseTag: func(pinVer string) string {
 			return "z3-" + strings.TrimPrefix(pinVer, "z3-")
 		},
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			pin, ok := entryMap[pinKeyZ3LinuxAMD64]
 			if !ok {
-				return nil, errors.New("missing Z3_LINUX_AMD64")
+				return nil, errors.New("missing " + pinKeyZ3LinuxAMD64)
 			}
-			glibc, ok := entryMap["Z3_LINUX_AMD64_GLIBC"]
+			glibc, ok := entryMap[pinKeyZ3Glibc]
 			if !ok {
-				return nil, errors.New("missing Z3_LINUX_AMD64_GLIBC")
+				return nil, errors.New("missing " + pinKeyZ3Glibc)
 			}
 			tag, digest, _ := strings.Cut(pin.Value, "@")
 			ver := strings.TrimPrefix(tag, "z3-")
@@ -162,7 +158,7 @@ var supportedTools = []toolDefinition{
 	{
 		name:             "verus",
 		repo:             "verus-lang/verus",
-		headerComment:    managedHeaderComment("verus"),
+		headerComment:    "# renovate: datasource=custom.verus-linux depName=verus-lang/verus",
 		latestTagPrefix:  "release/",
 		latestTagPattern: regexp.MustCompile(`^release/0\.\d{4}\.\d{2}\.\d{2}\.[0-9a-f]+$`),
 		pinKeys:          []string{"VERUS_LINUX_AMD64", "VERUS_LINUX_ARM64"},
@@ -190,7 +186,7 @@ var supportedTools = []toolDefinition{
 	{
 		name:             "cargo-audit",
 		repo:             "rustsec/rustsec",
-		headerComment:    managedHeaderComment("cargo-audit"),
+		headerComment:    "# renovate: datasource=custom.cargo-audit-linux depName=rustsec/rustsec",
 		latestTagPrefix:  "cargo-audit/v",
 		latestTagPattern: regexp.MustCompile(`^cargo-audit/v\d+\.\d+\.\d+$`),
 		pinKeys:          []string{"CARGO_AUDIT_LINUX_AMD64", "CARGO_AUDIT_LINUX_ARM64"},
@@ -218,7 +214,7 @@ var supportedTools = []toolDefinition{
 	{
 		name:          "cargo-deny",
 		repo:          "EmbarkStudios/cargo-deny",
-		headerComment: managedHeaderComment("cargo-deny"),
+		headerComment: "# renovate: datasource=custom.cargo-deny-linux depName=EmbarkStudios/cargo-deny",
 		pinKeys:       []string{"CARGO_DENY_LINUX_AMD64", "CARGO_DENY_LINUX_ARM64"},
 		releaseTag: func(pinVer string) string {
 			return strings.TrimPrefix(pinVer, "v")
@@ -760,9 +756,10 @@ func resolveManagedUpdateTargets(toolFilter string) ([]string, error) {
 	if trimmed == "" {
 		return slices.Clone(PairedDigestManagedTools), nil
 	}
-	if !slices.Contains(PairedDigestManagedTools, trimmed) {
-		return nil, fmt.Errorf("unsupported managed tool %q (supported: %s)",
-			toolFilter, strings.Join(PairedDigestManagedTools, ", "))
+	supported := SupportedToolNames()
+	if !slices.Contains(supported, trimmed) {
+		return nil, fmt.Errorf("unsupported tool %q (supported: %s)",
+			toolFilter, strings.Join(supported, ", "))
 	}
 	return []string{trimmed}, nil
 }

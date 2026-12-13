@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tool:
-        description: Optional paired-digest tool to check (verus, z3, cargo-audit, cargo-deny, hextra)
+        description: 'Optional tool to check (defaults to non-Renovate paired-digest pins: hextra)'
         required: false
         type: string
         default: ''

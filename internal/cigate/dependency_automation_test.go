@@ -90,6 +90,16 @@ func TestRenovateAndToolchainPinsContract(t *testing.T) {
 		`'/^docs\\/benchmarks\\/go\\.mod$/'`,
 		`'/^site\\/go\\.mod$/'`,
 		`minimumGroupSize: 5`,
+		`'z3-linux-amd64'`,
+		`'verus-linux'`,
+		`'cargo-audit-linux'`,
+		`'cargo-deny-linux'`,
+		`depNameTemplate: 'Z3Prover/z3'`,
+		`depNameTemplate: 'verus-lang/verus'`,
+		`depNameTemplate: 'rustsec/rustsec'`,
+		`depNameTemplate: 'EmbarkStudios/cargo-deny'`,
+		`datasourceTemplate: 'custom.verus-linux'`,
+		`groupName: 'verus-lang/verus'`,
 		`depNameTemplate: 'model-checking/kani'`,
 		`depNameTemplate: 'ghcr.io/viperproject/gobra'`,
 		`depNameTemplate: 'leanprover/lean4'`,
@@ -123,6 +133,10 @@ func TestRenovateAndToolchainPinsContract(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["CHARTJS_JS"])
 	assert.Contains(t, string(pinsRaw), "# renovate: datasource=docker depName=ghcr.io/viperproject/gobra")
 	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-release-attachments depName=gohugoio/hugo")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.z3-linux-amd64 depName=Z3Prover/z3")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.verus-linux depName=verus-lang/verus")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.cargo-audit-linux depName=rustsec/rustsec")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.cargo-deny-linux depName=EmbarkStudios/cargo-deny")
 	assert.Contains(t, string(pinsRaw), "# managed-by: tool-pin-updates.yml")
 	for key := range toolpins.ManagedPairedDigestKeys {
 		if key == "HEXTRA_TARBALL_SHA256" {

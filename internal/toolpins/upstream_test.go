@@ -1169,6 +1169,8 @@ func TestRefreshToolWriteUpdatesAtomicallyAndPreservesOnFailure(t *testing.T) {
 
 		updatedEnv, err := os.ReadFile(envPath)
 		require.NoError(t, err)
+		assert.Contains(t, string(updatedEnv),
+			"# renovate: datasource=custom.verus-linux depName=verus-lang/verus\nVERUS_LINUX_AMD64=v0.2026.12.06.d8ac11a@"+sha256Hex(newVerusAmd))
 		assert.Contains(t, string(updatedEnv), "VERUS_LINUX_ARM64=v0.2026.12.06.d8ac11a@"+sha256Hex(newVerusArm))
 		assert.Contains(t, string(updatedEnv), "COSIGN_LINUX_ARM64=v3.2.0@"+sha256Hex(newCosignArm))
 
@@ -1200,12 +1202,12 @@ func TestRefreshToolWriteUpdatesAtomicallyAndPreservesOnFailure(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, brokenEnv, string(afterErr))
 
-		// Inject a # renovate: header above VERUS_LINUX_AMD64 so applyEnvUpdates rewrites the header or
-		// VERUS_LINUX_ARM64's stale # renovate: comment fails validateCandidateEnvBytes.
+		// Inject a # renovate: header above HEXTRA_SOURCE so validateCandidateEnvBytes rejects
+		// an unauthorized Renovate annotation on a workflow-managed paired-digest pin.
 		badHeaderEnv := strings.Replace(
 			string(origBytes),
-			"# managed-by: tool-pin-updates.yml (paired archive SHA-256; run: task refresh-tool-pin TOOL=verus)\nVERUS_LINUX_ARM64=",
-			"# renovate: datasource=github-releases depName=verus-lang/verus\nVERUS_LINUX_ARM64=",
+			"# managed-by: tool-pin-updates.yml (paired archive SHA-256; run: task refresh-tool-pin TOOL=hextra)\nHEXTRA_SOURCE=",
+			"# renovate: datasource=github-tags depName=imfing/hextra\nHEXTRA_SOURCE=",
 			1,
 		)
 		require.NotEqual(t, string(origBytes), badHeaderEnv)
@@ -1342,10 +1344,17 @@ func TestCheckManagedUpdates(t *testing.T) {
 
 		reportBytes, err := os.ReadFile(filepath.Join(outDir, "updates.txt"))
 		require.NoError(t, err)
-		assert.Contains(t, string(reportBytes), "verus: up to date")
 		assert.Contains(t, string(reportBytes), "hextra: up to date")
 		_, statErr := os.Stat(filepath.Join(outDir, "tool-versions.env.candidate"))
 		assert.True(t, os.IsNotExist(statErr))
+
+		verusOut := filepath.Join(t.TempDir(), "verus-out")
+		hasVerusUpdates, err := CheckManagedUpdates(context.Background(), dir, verusOut, "verus", testClientOpts(f))
+		require.NoError(t, err)
+		assert.False(t, hasVerusUpdates)
+		verusReport, err := os.ReadFile(filepath.Join(verusOut, "updates.txt"))
+		require.NoError(t, err)
+		assert.Contains(t, string(verusReport), "verus: up to date")
 	})
 
 	t.Run("detects_updates_and_writes_validated_candidate", func(t *testing.T) {
@@ -1406,15 +1415,14 @@ func TestCheckManagedUpdates(t *testing.T) {
 		f.tarballs["/imfing/hextra/archive/"+newHextraCommit+".tar.gz"] = newHextraTar
 		f.mu.Unlock()
 
-		outDir := filepath.Join(t.TempDir(), "all-updates")
+		// Default unfiltered check targets PairedDigestManagedTools (hextra).
+		outDir := filepath.Join(t.TempDir(), "hextra-updates")
 		hasUpdates, err := CheckManagedUpdates(context.Background(), dir, outDir, "", testClientOpts(f))
 		require.NoError(t, err)
 		assert.True(t, hasUpdates)
 
 		reportBytes, err := os.ReadFile(filepath.Join(outDir, "updates.txt"))
 		require.NoError(t, err)
-		assert.Contains(t, string(reportBytes), "verus: update available (v0.2026.11.29.f823b28 -> v0.2026.12.06.d8ac11a)")
-		assert.Contains(t, string(reportBytes), "z3: update available (z3-5.4.2 -> z3-5.5.0)")
 		assert.Contains(t, string(reportBytes), "hextra: update available (v0.13.0 -> v0.14.0)")
 
 		candBytes, err := os.ReadFile(filepath.Join(outDir, "tool-versions.env.candidate"))
@@ -1422,16 +1430,18 @@ func TestCheckManagedUpdates(t *testing.T) {
 		entries, entryMap, err := parseEnvEntries(string(candBytes))
 		require.NoError(t, err)
 		assert.Empty(t, validatePinSpecs(entries, entryMap))
-		assert.Equal(t, "v0.2026.12.06.d8ac11a@"+sha256Hex(newVerusAmd), entryMap["VERUS_LINUX_AMD64"].Value)
-		assert.Equal(t, "z3-5.5.0@"+sha256Hex(newZ3Body), entryMap["Z3_LINUX_AMD64"].Value)
 		assert.Equal(t, "v0.14.0@"+newHextraCommit, entryMap["HEXTRA_SOURCE"].Value)
 		assert.Equal(t, sha256Hex(newHextraTar), entryMap["HEXTRA_TARBALL_SHA256"].Value)
+		assert.Equal(t, "v0.2026.11.29.f823b28", strings.Split(entryMap["VERUS_LINUX_AMD64"].Value, "@")[0])
 
-		// Single-tool filter updates only Verus.
+		// Explicit tool filters work for custom-datasource tools (verus, z3).
 		verusOnlyDir := filepath.Join(t.TempDir(), "verus-only")
 		hasUpdates, err = CheckManagedUpdates(context.Background(), dir, verusOnlyDir, "verus", testClientOpts(f))
 		require.NoError(t, err)
 		assert.True(t, hasUpdates)
+		verusReport, err := os.ReadFile(filepath.Join(verusOnlyDir, "updates.txt"))
+		require.NoError(t, err)
+		assert.Contains(t, string(verusReport), "verus: update available (v0.2026.11.29.f823b28 -> v0.2026.12.06.d8ac11a)")
 		verusCand, err := os.ReadFile(filepath.Join(verusOnlyDir, "tool-versions.env.candidate"))
 		require.NoError(t, err)
 		_, verusMap, err := parseEnvEntries(string(verusCand))
@@ -1439,10 +1449,20 @@ func TestCheckManagedUpdates(t *testing.T) {
 		assert.Equal(t, "v0.2026.12.06.d8ac11a@"+sha256Hex(newVerusAmd), verusMap["VERUS_LINUX_AMD64"].Value)
 		assert.Equal(t, "z3-5.4.2", strings.Split(verusMap["Z3_LINUX_AMD64"].Value, "@")[0])
 
+		z3OnlyDir := filepath.Join(t.TempDir(), "z3-only")
+		hasUpdates, err = CheckManagedUpdates(context.Background(), dir, z3OnlyDir, "z3", testClientOpts(f))
+		require.NoError(t, err)
+		assert.True(t, hasUpdates)
+		z3Cand, err := os.ReadFile(filepath.Join(z3OnlyDir, "tool-versions.env.candidate"))
+		require.NoError(t, err)
+		_, z3Map, err := parseEnvEntries(string(z3Cand))
+		require.NoError(t, err)
+		assert.Equal(t, "z3-5.5.0@"+sha256Hex(newZ3Body), z3Map["Z3_LINUX_AMD64"].Value)
+
 		_, err = CheckManagedUpdates(context.Background(), dir, "", "verus", testClientOpts(f))
 		require.ErrorContains(t, err, "output directory is required")
-		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "hugo", testClientOpts(f))
-		require.ErrorContains(t, err, "unsupported managed tool")
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "unknown-tool", testClientOpts(f))
+		require.ErrorContains(t, err, "unsupported tool")
 	})
 }
 
