@@ -695,7 +695,7 @@ type v3CompressedPool struct {
 }
 
 func newV3CompressedPool(useSpool bool, spoolDir string, blockCount int) (*v3CompressedPool, error) {
-	if !useSpool {
+	if !useSpool || blockCount == 0 {
 		return &v3CompressedPool{
 			mem:   make([][]byte, blockCount),
 			sizes: make([]uint32, blockCount),

@@ -1096,19 +1096,12 @@ func TestPackV3RejectsLegacyGoStub(t *testing.T) {
 }
 
 func makeBenchmarkVariantELF(sharedCode, variantTail []byte, execOff uint64) []byte {
-	const (
-		ehdrSize = 64
-		shdrSize = 64
-	)
 	execSize := uint64(len(sharedCode))
 	tailOff := execOff + execSize
 	totalSize := int(tailOff) + len(variantTail)
-	shoff := ehdrSize
 	elfBuf := makeSyntheticELFWithExecSections(elf.EM_X86_64, totalSize, []struct{ off, size uint64 }{
 		{off: execOff, size: execSize},
 	})
-	_ = shdrSize
-	_ = shoff
 	copy(elfBuf[execOff:tailOff], sharedCode)
 	copy(elfBuf[tailOff:], variantTail)
 	return elfBuf
@@ -1599,7 +1592,15 @@ func TestPackV3RawReleaseAndCompressedPoolEdgeCases(t *testing.T) {
 		existingDir := t.TempDir()
 		assert.Equal(t, existingDir, v3SpoolDir(&Options{OutputPath: filepath.Join(existingDir, "out.fat")}))
 
-		_, err := newV3CompressedPool(true, filepath.Join(t.TempDir(), "does-not-exist"), 1)
+		emptyDir := t.TempDir()
+		emptyPool, emptyBytes, _, err := compressV3BlocksToPool(nil, nil, 1, nil, true, emptyDir, false)
+		require.NoError(t, err)
+		assert.Zero(t, emptyBytes)
+		assert.Empty(t, emptyPool.path)
+		assertNoV3SpoolFiles(t, emptyDir)
+		require.NoError(t, emptyPool.Close())
+
+		_, err = newV3CompressedPool(true, filepath.Join(t.TempDir(), "does-not-exist"), 1)
 		require.ErrorContains(t, err, "creating v3 spool file")
 
 		memPool, err := newV3CompressedPool(false, "", 1)
