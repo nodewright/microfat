@@ -1,0 +1,67 @@
+name: Tool Pin Updates
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      tool:
+        description: 'Optional tool to check (defaults to non-Renovate paired-digest pins: hextra)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check paired-digest tool pins
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check paired-digest tool pins for updates
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TOOL: ${{ inputs.tool }}
+        run: |
+          mkdir -p .work/tool-pin-updates
+          args=(--root . --check-updates .work/tool-pin-updates)
+          if [ -n "${INPUT_TOOL}" ]; then
+            args+=(--tool "${INPUT_TOOL}")
+          fi
+          go run ./internal/cmd/tool-pin-check "${args[@]}" 2>&1 |
+            tee .work/tool-pin-updates/check.log
+      - name: Summarize tool pin check
+        if: always()
+        shell: bash
+        run: |
+          {
+            printf '### Paired-digest tool pins\n\n'
+            if [ -f .work/tool-pin-updates/updates.txt ]; then
+              cat .work/tool-pin-updates/updates.txt
+            elif [ -f .work/tool-pin-updates/check.log ]; then
+              printf '```text\n'
+              cat .work/tool-pin-updates/check.log
+              printf '```\n'
+            fi
+            printf '\nMaintainers review updates and run %ctask refresh-tool-pin TOOL=<name>%c on a PR branch.\n' '`' '`'
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Retain candidate pin updates
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tool-pin-updates
+          retention-days: 7
+          path: |
+            .work/tool-pin-updates/check.log
+            .work/tool-pin-updates/updates.txt
+            .work/tool-pin-updates/tool-versions.env.candidate

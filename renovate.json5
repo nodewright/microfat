@@ -1,7 +1,10 @@
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   // Dependabot owns Go modules, Cargo workspace crates (/rust), GitHub Actions and Dockerfiles.
-  // Restrict Renovate to the gaps in those native ecosystems.
+  // Renovate owns the remaining toolchain pins, using custom datasources backed by GitHub Releases API
+  // assets[].digest for Z3, Verus, cargo-audit, and cargo-deny so versions and SHA-256 digests advance together.
+  // Only Hextra (imfing/hextra source tarball without an API digest per ADR-0015) is excluded from Renovate
+  // and monitored by .github/workflows/tool-pin-updates.yml + `task refresh-tool-pin`.
   enabledManagers: ['custom.regex'],
   dependencyDashboard: {
     enabled: true,
@@ -14,6 +17,40 @@
   semanticCommitScope: 'deps',
   automerge: false,
   pinDigests: false,
+  customDatasources: {
+    'z3-linux-amd64': {
+      description: 'Z3 Linux x64 release archives with glibc suffix and GitHub API SHA-256 digests',
+      defaultRegistryUrlTemplate: 'https://api.github.com/repos/Z3Prover/z3/releases?per_page=30',
+      format: 'json',
+      transformTemplates: [
+        '{"sourceUrl":"https://github.com/Z3Prover/z3","releases":[$[draft=false and prerelease=false and $match(tag_name,/^z3-\\d+\\.\\d+\\.\\d+$/)].($ver:=$substringAfter(tag_name,"z3-");$pref:=$substringAfter("{{{currentValue}}}","+glibc-");$cands:=[assets[$match(name,/^z3-\\d+\\.\\d+\\.\\d+-x64-glibc-\\d+\\.\\d+\\.zip$/) and $contains(name,"z3-" & $ver & "-x64-glibc-") and $type(digest)="string" and $contains(digest,"sha256:")]];$picked:=$cands[name="z3-" & $ver & "-x64-glibc-" & $pref & ".zip"][0];$asset:=$picked ? $picked : ($cands^($number($substringBefore($substringAfter(name,"glibc-"),".")) * 1000 + $number($substringBefore($substringAfter($substringAfter(name,"glibc-"),"."),".zip"))))[-1];$asset ? {"version":tag_name & "+glibc-" & $substringBefore($substringAfter($asset.name,"glibc-"),".zip"),"digest":$substringAfter($asset.digest,"sha256:"),"releaseTimestamp":published_at,"changelogUrl":html_url})]}',
+      ],
+    },
+    'verus-linux': {
+      description: 'Verus published Linux x86/arm64 release archives (excluding rolling prereleases) with GitHub API SHA-256 digests',
+      defaultRegistryUrlTemplate: 'https://api.github.com/repos/verus-lang/verus/releases?per_page=30',
+      format: 'json',
+      transformTemplates: [
+        '{"sourceUrl":"https://github.com/verus-lang/verus","releases":[$[draft=false and prerelease=false and $match(tag_name,/^release\\/0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+$/)].($raw:=$substringAfter(tag_name,"release/");$asset:=assets[name="verus-" & $raw & "-{{{packageName}}}.zip" and $type(digest)="string" and $contains(digest,"sha256:")][0];$asset ? {"version":"v" & $raw,"digest":$substringAfter($asset.digest,"sha256:"),"releaseTimestamp":published_at,"changelogUrl":html_url})]}',
+      ],
+    },
+    'cargo-audit-linux': {
+      description: 'RustSec cargo-audit Linux amd64/arm64 release archives with GitHub API SHA-256 digests',
+      defaultRegistryUrlTemplate: 'https://api.github.com/repos/rustsec/rustsec/releases?per_page=100',
+      format: 'json',
+      transformTemplates: [
+        '{"sourceUrl":"https://github.com/rustsec/rustsec","releases":[$[draft=false and prerelease=false and $match(tag_name,/^cargo-audit\\/v\\d+\\.\\d+\\.\\d+$/)].($ver:=$substringAfter(tag_name,"cargo-audit/");$asset:=assets[name="cargo-audit-{{{packageName}}}-" & $ver & ".tgz" and $type(digest)="string" and $contains(digest,"sha256:")][0];$asset ? {"version":$ver,"digest":$substringAfter($asset.digest,"sha256:"),"releaseTimestamp":published_at,"changelogUrl":html_url})]}',
+      ],
+    },
+    'cargo-deny-linux': {
+      description: 'EmbarkStudios cargo-deny Linux amd64/arm64 tarballs (ignoring .sha256 sidecars) with GitHub API SHA-256 digests',
+      defaultRegistryUrlTemplate: 'https://api.github.com/repos/EmbarkStudios/cargo-deny/releases?per_page=30',
+      format: 'json',
+      transformTemplates: [
+        '{"sourceUrl":"https://github.com/EmbarkStudios/cargo-deny","releases":[$[draft=false and prerelease=false and $match(tag_name,/^\\d+\\.\\d+\\.\\d+$/)].($ver:=tag_name;$asset:=assets[name="cargo-deny-" & $ver & "-{{{packageName}}}.tar.gz" and $type(digest)="string" and $contains(digest,"sha256:")][0];$asset ? {"version":$ver,"digest":$substringAfter($asset.digest,"sha256:"),"releaseTimestamp":published_at,"changelogUrl":html_url})]}',
+      ],
+    },
+  },
   customManagers: [
     {
       customType: 'regex',
@@ -36,14 +73,53 @@
     },
     {
       customType: 'regex',
-      description: 'Z3 release assets: notify on dashboard for z3-X.Y.Z tags because upstream changes glibc-X.Y asset names across Ubuntu LTS runners',
+      description: 'Z3 release archive: update version, SHA-256 digest and glibc suffix atomically',
       managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
       matchStrings: [
-        '# renovate: datasource=github-releases depName=Z3Prover/z3\\r?\\nZ3_LINUX_AMD64=(?<currentValue>z3-\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
+        '# renovate: datasource=custom\\.z3-linux-amd64 depName=Z3Prover/z3\\r?\\nZ3_LINUX_AMD64=(?<z3ver>z3-\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{64})\\r?\\nZ3_LINUX_AMD64_GLIBC=(?<glibc>\\d+\\.\\d+)(?:\\r?\\n|$)',
       ],
       depNameTemplate: 'Z3Prover/z3',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'regex:^z3-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$',
+      packageNameTemplate: 'x64-glibc',
+      datasourceTemplate: 'custom.z3-linux-amd64',
+      currentValueTemplate: '{{{z3ver}}}+glibc-{{{glibc}}}',
+      versioningTemplate: 'regex:^z3-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)\\+glibc-\\d+\\.\\d+$',
+      autoReplaceStringTemplate: "# renovate: datasource=custom.z3-linux-amd64 depName=Z3Prover/z3\nZ3_LINUX_AMD64={{{replace '\\+glibc-.*$' '' newValue}}}@{{{newDigest}}}\nZ3_LINUX_AMD64_GLIBC={{{replace '^.*\\+glibc-' '' newValue}}}\n",
+    },
+    {
+      customType: 'regex',
+      description: 'Verus Linux release archives: update version and per-arch SHA-256 atomically',
+      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
+      matchStrings: [
+        '# renovate: datasource=custom\\.verus-linux depName=verus-lang/verus\\r?\\nVERUS_LINUX_(?<arch>AMD64|ARM64)=(?<currentValue>v0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)@(?<currentDigest>[a-f0-9]{64})(?:\\r?\\n|$)',
+      ],
+      depNameTemplate: 'verus-lang/verus',
+      packageNameTemplate: '{{#if (equals arch "AMD64")}}x86-linux{{else}}arm64-linux{{/if}}',
+      datasourceTemplate: 'custom.verus-linux',
+      versioningTemplate: 'regex:^v0\\.(?<major>\\d{4})\\.(?<minor>\\d{2})\\.(?<patch>\\d{2})\\.[0-9a-f]+$',
+    },
+    {
+      customType: 'regex',
+      description: 'cargo-audit Linux release archives: update version and per-arch SHA-256 atomically',
+      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
+      matchStrings: [
+        '# renovate: datasource=custom\\.cargo-audit-linux depName=rustsec/rustsec\\r?\\nCARGO_AUDIT_LINUX_(?<arch>AMD64|ARM64)=(?<currentValue>v\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{64})(?:\\r?\\n|$)',
+      ],
+      depNameTemplate: 'rustsec/rustsec',
+      packageNameTemplate: '{{#if (equals arch "AMD64")}}x86_64-unknown-linux-musl{{else}}aarch64-unknown-linux-gnu{{/if}}',
+      datasourceTemplate: 'custom.cargo-audit-linux',
+      versioningTemplate: 'semver',
+    },
+    {
+      customType: 'regex',
+      description: 'cargo-deny Linux release tarballs: update version and per-arch SHA-256 atomically',
+      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
+      matchStrings: [
+        '# renovate: datasource=custom\\.cargo-deny-linux depName=EmbarkStudios/cargo-deny\\r?\\nCARGO_DENY_LINUX_(?<arch>AMD64|ARM64)=(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{64})(?:\\r?\\n|$)',
+      ],
+      depNameTemplate: 'EmbarkStudios/cargo-deny',
+      packageNameTemplate: '{{#if (equals arch "AMD64")}}x86_64-unknown-linux-musl{{else}}aarch64-unknown-linux-musl{{/if}}',
+      datasourceTemplate: 'custom.cargo-deny-linux',
+      versioningTemplate: 'semver',
     },
     {
       customType: 'regex',
@@ -55,41 +131,6 @@
       depNameTemplate: 'model-checking/kani',
       datasourceTemplate: 'github-release-attachments',
       versioningTemplate: 'regex:^kani-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'Verus release assets: notify on dashboard for release/0.YYYY.MM.DD.<sha> tags with paired SHA-256 review',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=verus-lang/verus release=verus\\r?\\nVERUS_LINUX_(?:AMD64|ARM64)=v(?<currentValue>0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'verus-lang/verus',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'loose',
-      extractVersionTemplate: '^release/(?<version>0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'cargo-audit release assets: notify on dashboard for cargo-audit/vX.Y.Z tags with paired SHA-256 review',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=rustsec/rustsec release=cargo-audit\\r?\\nCARGO_AUDIT_LINUX_(?:AMD64|ARM64)=(?<currentValue>v\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'rustsec/rustsec',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'semver',
-      extractVersionTemplate: '^cargo-audit/(?<version>v\\d+\\.\\d+\\.\\d+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'cargo-deny release assets: notify on dashboard because upstream ships single-column .sha256 sidecars',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny\\r?\\nCARGO_DENY_LINUX_(?:AMD64|ARM64)=(?<currentValue>\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'EmbarkStudios/cargo-deny',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'semver',
     },
     {
       customType: 'regex',
@@ -110,18 +151,6 @@
         '# renovate: datasource=github-tags depName=Homebrew/brew\\r?\\nHOMEBREW_SOURCE=v?(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{40})(?:\\r?\\n|$)',
       ],
       depNameTemplate: 'Homebrew/brew',
-      datasourceTemplate: 'github-tags',
-      versioningTemplate: 'semver-coerced',
-      extractVersionTemplate: '^v?(?<version>.*)$',
-    },
-    {
-      customType: 'regex',
-      description: 'Hextra theme source: keep the release tag and exact source commit together',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-tags depName=imfing/hextra\\r?\\nHEXTRA_SOURCE=v?(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{40})(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'imfing/hextra',
       datasourceTemplate: 'github-tags',
       versioningTemplate: 'semver-coerced',
       extractVersionTemplate: '^v?(?<version>.*)$',
@@ -175,26 +204,38 @@
   ],
   packageRules: [
     {
-      matchDatasources: ['github-release-attachments', 'docker'],
+      matchDatasources: [
+        'github-release-attachments',
+        'docker',
+        'custom.z3-linux-amd64',
+        'custom.verus-linux',
+        'custom.cargo-audit-linux',
+        'custom.cargo-deny-linux',
+      ],
       pinDigests: true,
     },
     {
-      description: 'Z3 Linux x64 release zips encode the builder glibc version (e.g. glibc-2.39 vs glibc-2.43); gate on dashboard for paired runner/script and SHA-256 review',
-      matchPackageNames: ['Z3Prover/z3'],
-      dependencyDashboardApproval: true,
+      matchDatasources: ['custom.verus-linux'],
+      groupName: 'verus-lang/verus',
+      groupSlug: 'verus-linux',
+    },
+    {
+      matchDatasources: ['custom.cargo-audit-linux'],
+      groupName: 'rustsec/cargo-audit',
+      groupSlug: 'cargo-audit-linux',
+    },
+    {
+      matchDatasources: ['custom.cargo-deny-linux'],
+      groupName: 'EmbarkStudios/cargo-deny',
+      groupSlug: 'cargo-deny-linux',
     },
     {
       matchPackageNames: ['fortio.org/fortio'],
       pinDigests: true,
     },
     {
-      matchPackageNames: ['Homebrew/brew', 'imfing/hextra'],
+      matchPackageNames: ['Homebrew/brew'],
       pinDigests: true,
-    },
-    {
-      description: 'Slash-prefixed release tags, single-column sidecars, and paired tarball/commit pins cannot auto-resolve secondary digests; gate on dashboard for paired SHA-256 refresh',
-      matchPackageNames: ['verus-lang/verus', 'rustsec/rustsec', 'EmbarkStudios/cargo-deny', 'imfing/hextra'],
-      dependencyDashboardApproval: true,
     },
     {
       description: 'Stay on the supported Go 1.27 series; review language upgrades explicitly',

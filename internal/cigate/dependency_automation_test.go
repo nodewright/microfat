@@ -90,27 +90,28 @@ func TestRenovateAndToolchainPinsContract(t *testing.T) {
 		`'/^docs\\/benchmarks\\/go\\.mod$/'`,
 		`'/^site\\/go\\.mod$/'`,
 		`minimumGroupSize: 5`,
+		`'z3-linux-amd64'`,
+		`'verus-linux'`,
+		`'cargo-audit-linux'`,
+		`'cargo-deny-linux'`,
 		`depNameTemplate: 'Z3Prover/z3'`,
-		`depNameTemplate: 'model-checking/kani'`,
-		`depNameTemplate: 'ghcr.io/viperproject/gobra'`,
 		`depNameTemplate: 'verus-lang/verus'`,
 		`depNameTemplate: 'rustsec/rustsec'`,
 		`depNameTemplate: 'EmbarkStudios/cargo-deny'`,
+		`datasourceTemplate: 'custom.verus-linux'`,
+		`groupName: 'verus-lang/verus'`,
+		`depNameTemplate: 'model-checking/kani'`,
+		`depNameTemplate: 'ghcr.io/viperproject/gobra'`,
 		`depNameTemplate: 'leanprover/lean4'`,
 		`depNameTemplate: 'libfuzzer-sys'`,
-		`depNameTemplate: 'imfing/hextra'`,
-		`dependencyDashboardApproval: true`,
+		`depNameTemplate: 'Homebrew/brew'`,
 	} {
 		assert.Contains(t, renovate, requiredFragment)
 	}
-	assert.Regexp(t,
-		regexp.MustCompile(`(?s)matchPackageNames:\s*\[[^\]]*'EmbarkStudios/cargo-deny'[^\]]*\][^}]*dependencyDashboardApproval:\s*true`),
-		renovate,
-	)
-	assert.Regexp(t,
-		regexp.MustCompile(`(?s)matchPackageNames:\s*\[[^\]]*'imfing/hextra'[^\]]*\][^}]*dependencyDashboardApproval:\s*true`),
-		renovate,
-	)
+	for _, excludedRepo := range toolpins.ManagedPairedDigestRepos {
+		assert.NotContains(t, renovate, "depNameTemplate: '"+excludedRepo+"'",
+			"paired-digest tool %s must be excluded from Renovate customManagers", excludedRepo)
+	}
 
 	pinsRaw, err := os.ReadFile(filepath.Join("..", "..", ".config", "tool-versions.env"))
 	require.NoError(t, err)
@@ -120,6 +121,8 @@ func TestRenovateAndToolchainPinsContract(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^z3-\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["Z3_LINUX_AMD64"])
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+$`), pins["Z3_LINUX_AMD64_GLIBC"])
 	assert.Regexp(t, regexp.MustCompile(`^kani-\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["KANI_LINUX_AMD64"])
+	assert.Regexp(t, regexp.MustCompile(`^v\d+\.\d+\.\d+\.\d+\.[0-9a-f]+@[0-9a-f]{64}$`), pins["VERUS_LINUX_AMD64"])
+	assert.Regexp(t, regexp.MustCompile(`^v\d+\.\d+\.\d+\.\d+\.[0-9a-f]+@[0-9a-f]{64}$`), pins["VERUS_LINUX_ARM64"])
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["CARGO_DENY_LINUX_AMD64"])
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["CARGO_DENY_LINUX_ARM64"])
 	assert.Regexp(t, regexp.MustCompile(`^v\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["HUGO_LINUX_AMD64"])
@@ -129,12 +132,28 @@ func TestRenovateAndToolchainPinsContract(t *testing.T) {
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["MERMAID_JS"])
 	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+@[0-9a-f]{64}$`), pins["CHARTJS_JS"])
 	assert.Contains(t, string(pinsRaw), "# renovate: datasource=docker depName=ghcr.io/viperproject/gobra")
-	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-releases depName=verus-lang/verus release=verus")
-	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-releases depName=rustsec/rustsec release=cargo-audit")
-	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny")
-	assert.NotContains(t, string(pinsRaw), "# renovate: datasource=github-release-attachments depName=EmbarkStudios/cargo-deny")
 	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-release-attachments depName=gohugoio/hugo")
-	assert.Contains(t, string(pinsRaw), "# renovate: datasource=github-tags depName=imfing/hextra")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.z3-linux-amd64 depName=Z3Prover/z3")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.verus-linux depName=verus-lang/verus")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.cargo-audit-linux depName=rustsec/rustsec")
+	assert.Contains(t, string(pinsRaw), "# renovate: datasource=custom.cargo-deny-linux depName=EmbarkStudios/cargo-deny")
+	assert.Contains(t, string(pinsRaw), "# managed-by: tool-pin-updates.yml")
+	for key := range toolpins.ManagedPairedDigestKeys {
+		if key == "HEXTRA_TARBALL_SHA256" {
+			assert.Regexp(
+				t,
+				regexp.MustCompile(`(?m)^# managed-by: tool-pin-updates\.yml.*\nHEXTRA_SOURCE=.*\nHEXTRA_TARBALL_SHA256=`),
+				string(pinsRaw),
+			)
+			continue
+		}
+		assert.Regexp(
+			t,
+			regexp.MustCompile(`(?m)^# managed-by: tool-pin-updates\.yml.*\n`+regexp.QuoteMeta(key)+`=`),
+			string(pinsRaw),
+			"key %s must declare # managed-by: tool-pin-updates.yml ownership", key,
+		)
+	}
 }
 
 func parseEnvLines(content string) map[string]string {
@@ -152,50 +171,39 @@ func parseEnvLines(content string) map[string]string {
 	return out
 }
 
-func TestRenovateZ3DashboardApprovalContract(t *testing.T) {
+func TestPairedDigestUpdateWorkflowContract(t *testing.T) {
 	t.Parallel()
 
-	pinsRaw, err := os.ReadFile(filepath.Join("..", "..", ".config", "tool-versions.env"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "tool-pin-updates.yml"))
 	require.NoError(t, err)
-	pinsContent := string(pinsRaw)
 
-	assert.Contains(t, pinsContent, "# renovate: datasource=github-releases depName=Z3Prover/z3")
-	assert.NotContains(t, pinsContent, "# renovate: datasource=github-release-attachments depName=Z3Prover/z3")
-
-	renovateRaw, err := os.ReadFile(filepath.Join("..", "..", "renovate.json5"))
-	require.NoError(t, err)
-	renovate := string(renovateRaw)
-
-	const z3Pattern = `# renovate: datasource=github-releases depName=Z3Prover/z3\\r?\\n` +
-		`Z3_LINUX_AMD64=(?<currentValue>z3-\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)`
-	assert.Contains(t, renovate, z3Pattern)
-	assert.NotContains(t, renovate, `# renovate: datasource=github-release-attachments depName=Z3Prover/z3`)
-	assert.Regexp(
-		t,
-		regexp.MustCompile(`(?s)depNameTemplate:\s*'Z3Prover/z3',\s*datasourceTemplate:\s*'github-releases'`),
-		renovate,
-	)
-	assert.Regexp(
-		t,
-		regexp.MustCompile(`(?s)matchPackageNames:\s*\[\s*'Z3Prover/z3'\s*\],\s*dependencyDashboardApproval:\s*true`),
-		renovate,
-	)
-
-	goPattern := strings.ReplaceAll(z3Pattern, `\\`, `\`)
-	goPattern = strings.ReplaceAll(goPattern, `(?<currentValue>`, `(?P<currentValue>`)
-	z3Regex := regexp.MustCompile(goPattern)
-	const expectedCaptureLen = 2
-	matches := z3Regex.FindStringSubmatch(pinsContent)
-	require.Len(t, matches, expectedCaptureLen)
-	assert.Regexp(t, regexp.MustCompile(`^z3-\d+\.\d+\.\d+$`), matches[1])
-
-	genericPattern := `# renovate: datasource=(?P<datasource>go|github-releases|github-tags) ` +
-		`depName=(?P<depName>[^\s]+)(?: versioning=(?P<versioning>[^\s]+))?\r?\n` +
-		`[A-Z][A-Z0-9_]*=v?(?P<currentValue>\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)(?:\r?\n|$)`
-	genericRegex := regexp.MustCompile(genericPattern)
-	for _, m := range genericRegex.FindAllString(pinsContent, -1) {
-		assert.NotContains(t, m, "Z3Prover/z3")
+	var wf struct {
+		On          map[string]any    `yaml:"on"`
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			RunsOn string `yaml:"runs-on"`
+			Steps  []struct {
+				Run string `yaml:"run"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
 	}
+	require.NoError(t, yaml.Unmarshal(raw, &wf))
+	assert.Contains(t, wf.On, "schedule")
+	assert.Contains(t, wf.On, "workflow_dispatch")
+	assert.NotContains(t, wf.On, "pull_request")
+	assert.NotContains(t, wf.On, "pull_request_target")
+	assert.Equal(t, map[string]string{"contents": "read"}, wf.Permissions)
+
+	checkJob, ok := wf.Jobs["check"]
+	require.True(t, ok, "tool-pin-updates.yml must define check job")
+	assert.Equal(t, "ubuntu-26.04", checkJob.RunsOn)
+	var runsCheckUpdates bool
+	for _, step := range checkJob.Steps {
+		if strings.Contains(step.Run, "--check-updates") {
+			runsCheckUpdates = true
+		}
+	}
+	assert.True(t, runsCheckUpdates, "tool-pin-updates.yml must run --check-updates")
 }
 
 func TestToolPinGateWiringAndStaticContract(t *testing.T) {
@@ -208,15 +216,24 @@ func TestToolPinGateWiringAndStaticContract(t *testing.T) {
 	require.NoError(t, err)
 	taskfile := string(taskfileRaw)
 	assert.Contains(t, taskfile, "lint-pins:")
+	assert.Contains(t, taskfile, "refresh-tool-pin:")
 	assert.Contains(t, taskfile, "- task: lint-pins")
 	assert.Contains(t, taskfile, "./internal/cmd/tool-pin-check")
 
 	ci := readWorkflow(t, "ci.yml")
-	var foundLintPins bool
+	var foundLintPins, foundVerifyChanged, foundIncludeCosign bool
 	for _, step := range ci.Jobs[handoffLintJob].Steps {
 		if strings.Contains(step.Run, "task lint-pins") {
 			foundLintPins = true
 		}
+		if strings.Contains(step.Run, "--verify-upstream") && strings.Contains(step.Run, "--changed-from") {
+			foundVerifyChanged = true
+		}
+		if strings.Contains(step.Run, "--include-cosign") {
+			foundIncludeCosign = true
+		}
 	}
 	assert.True(t, foundLintPins, "ci.yml lint job must run task lint-pins")
+	assert.True(t, foundVerifyChanged, "ci.yml lint job must verify changed pins upstream on PRs")
+	assert.True(t, foundIncludeCosign, "ci.yml lint job must pass --include-cosign when scripts/install.sh changes")
 }

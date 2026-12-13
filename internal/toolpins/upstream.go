@@ -26,10 +26,14 @@ const (
 	maxAPIBodyBytes      = 4 << 20
 	maxAssetBytes        = 512 << 20
 	maxSidecarBytes      = 64 << 10
-	releasesPageSize     = 30
+	dirPerm              = 0o750
+	envFilePerm          = 0o644
+	releasesPageSize     = 100
 	z3MatchGroups        = 3
 	glibcPartsCount      = 2
 	decimalBase          = 10
+
+	toolNameHextra = "hextra"
 )
 
 var sidecarExtensions = []string{
@@ -42,6 +46,16 @@ var sidecarExtensions = []string{
 }
 
 var reZ3Asset = regexp.MustCompile(`^z3-(\d+\.\d+\.\d+)-x64-glibc-(\d+\.\d+)\.zip$`)
+
+// PairedDigestManagedTools lists non-Renovate tools whose secondary source-tarball
+// digests lack upstream API metadata and are monitored by tool-pin-updates.yml.
+var PairedDigestManagedTools = []string{
+	toolNameHextra,
+}
+
+func managedHeaderComment(toolName string) string {
+	return "# managed-by: tool-pin-updates.yml (paired archive SHA-256; run: task refresh-tool-pin TOOL=" + toolName + ")"
+}
 
 // ClientOptions configures upstream GitHub verification and refresh behavior.
 type ClientOptions struct {
@@ -93,13 +107,15 @@ type assetSpec struct {
 }
 
 type toolDefinition struct {
-	name            string
-	repo            string
-	renovateComment string
-	releaseTag      func(pinVer string) string
-	latestTagPrefix string
-	assetsForPin    func(entryMap map[string]envEntry) ([]assetSpec, error)
-	assetsForRel    func(rel *githubRelease, preferredGlibc string) ([]assetRefreshSpec, error)
+	name             string
+	repo             string
+	headerComment    string
+	releaseTag       func(pinVer string) string
+	latestTagPrefix  string
+	latestTagPattern *regexp.Regexp
+	pinKeys          []string
+	assetsForPin     func(entryMap map[string]envEntry) ([]assetSpec, error)
+	assetsForRel     func(rel *githubRelease, preferredGlibc string) ([]assetRefreshSpec, error)
 }
 
 type assetRefreshSpec struct {
@@ -111,26 +127,27 @@ type assetRefreshSpec struct {
 
 var supportedTools = []toolDefinition{
 	{
-		name:            "z3",
-		repo:            "Z3Prover/z3",
-		renovateComment: "# renovate: datasource=github-releases depName=Z3Prover/z3",
+		name:          "z3",
+		repo:          "Z3Prover/z3",
+		headerComment: "# renovate: datasource=custom.z3-linux-amd64 depName=Z3Prover/z3",
+		pinKeys:       []string{pinKeyZ3LinuxAMD64, pinKeyZ3Glibc},
 		releaseTag: func(pinVer string) string {
 			return "z3-" + strings.TrimPrefix(pinVer, "z3-")
 		},
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
-			pin, ok := entryMap["Z3_LINUX_AMD64"]
+			pin, ok := entryMap[pinKeyZ3LinuxAMD64]
 			if !ok {
-				return nil, errors.New("missing Z3_LINUX_AMD64")
+				return nil, errors.New("missing " + pinKeyZ3LinuxAMD64)
 			}
-			glibc, ok := entryMap["Z3_LINUX_AMD64_GLIBC"]
+			glibc, ok := entryMap[pinKeyZ3Glibc]
 			if !ok {
-				return nil, errors.New("missing Z3_LINUX_AMD64_GLIBC")
+				return nil, errors.New("missing " + pinKeyZ3Glibc)
 			}
 			tag, digest, _ := strings.Cut(pin.Value, "@")
 			ver := strings.TrimPrefix(tag, "z3-")
 			return []assetSpec{
 				{
-					key:       "Z3_LINUX_AMD64",
+					key:       pinKeyZ3LinuxAMD64,
 					assetName: fmt.Sprintf("z3-%s-x64-glibc-%s.zip", ver, glibc.Value),
 					pinnedVal: digest,
 				},
@@ -139,10 +156,12 @@ var supportedTools = []toolDefinition{
 		assetsForRel: selectZ3RefreshAssets,
 	},
 	{
-		name:            "verus",
-		repo:            "verus-lang/verus",
-		renovateComment: "# renovate: datasource=github-releases depName=verus-lang/verus release=verus",
-		latestTagPrefix: "release/",
+		name:             "verus",
+		repo:             "verus-lang/verus",
+		headerComment:    "# renovate: datasource=custom.verus-linux depName=verus-lang/verus",
+		latestTagPrefix:  "release/",
+		latestTagPattern: regexp.MustCompile(`^release/0\.\d{4}\.\d{2}\.\d{2}\.[0-9a-f]+$`),
+		pinKeys:          []string{"VERUS_LINUX_AMD64", "VERUS_LINUX_ARM64"},
 		releaseTag: func(pinVer string) string {
 			return "release/" + strings.TrimPrefix(pinVer, "v")
 		},
@@ -165,10 +184,12 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "cargo-audit",
-		repo:            "rustsec/rustsec",
-		renovateComment: "# renovate: datasource=github-releases depName=rustsec/rustsec release=cargo-audit",
-		latestTagPrefix: "cargo-audit/v",
+		name:             "cargo-audit",
+		repo:             "rustsec/rustsec",
+		headerComment:    "# renovate: datasource=custom.cargo-audit-linux depName=rustsec/rustsec",
+		latestTagPrefix:  "cargo-audit/v",
+		latestTagPattern: regexp.MustCompile(`^cargo-audit/v\d+\.\d+\.\d+$`),
+		pinKeys:          []string{"CARGO_AUDIT_LINUX_AMD64", "CARGO_AUDIT_LINUX_ARM64"},
 		releaseTag: func(pinVer string) string {
 			return "cargo-audit/" + pinVer
 		},
@@ -191,9 +212,10 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "cargo-deny",
-		repo:            "EmbarkStudios/cargo-deny",
-		renovateComment: "# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny",
+		name:          "cargo-deny",
+		repo:          "EmbarkStudios/cargo-deny",
+		headerComment: "# renovate: datasource=custom.cargo-deny-linux depName=EmbarkStudios/cargo-deny",
+		pinKeys:       []string{"CARGO_DENY_LINUX_AMD64", "CARGO_DENY_LINUX_ARM64"},
 		releaseTag: func(pinVer string) string {
 			return strings.TrimPrefix(pinVer, "v")
 		},
@@ -214,10 +236,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "shellcheck",
-		repo:            "koalaman/shellcheck",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=koalaman/shellcheck",
-		releaseTag:      identityTag,
+		name:          "shellcheck",
+		repo:          "koalaman/shellcheck",
+		headerComment: "# renovate: datasource=github-release-attachments depName=koalaman/shellcheck",
+		pinKeys:       []string{"SHELLCHECK_LINUX_AMD64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return singleArchiveSpec(entryMap, "SHELLCHECK_LINUX_AMD64", func(ver string) string {
 				return fmt.Sprintf("shellcheck-%s.linux.x86_64.tar.xz", ver)
@@ -229,10 +252,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "kani",
-		repo:            "model-checking/kani",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=model-checking/kani",
-		releaseTag:      identityTag,
+		name:          "kani",
+		repo:          "model-checking/kani",
+		headerComment: "# renovate: datasource=github-release-attachments depName=model-checking/kani",
+		pinKeys:       []string{"KANI_LINUX_AMD64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return singleArchiveSpec(entryMap, "KANI_LINUX_AMD64", func(ver string) string {
 				raw := strings.TrimPrefix(ver, "kani-")
@@ -246,10 +270,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "elan",
-		repo:            "leanprover/elan",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=leanprover/elan",
-		releaseTag:      identityTag,
+		name:          "elan",
+		repo:          "leanprover/elan",
+		headerComment: "# renovate: datasource=github-release-attachments depName=leanprover/elan",
+		pinKeys:       []string{"ELAN_LINUX_AMD64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return singleArchiveSpec(entryMap, "ELAN_LINUX_AMD64", func(_ string) string {
 				return "elan-x86_64-unknown-linux-gnu.tar.gz"
@@ -260,10 +285,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "cargo-llvm-cov",
-		repo:            "taiki-e/cargo-llvm-cov",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=taiki-e/cargo-llvm-cov",
-		releaseTag:      identityTag,
+		name:          "cargo-llvm-cov",
+		repo:          "taiki-e/cargo-llvm-cov",
+		headerComment: "# renovate: datasource=github-release-attachments depName=taiki-e/cargo-llvm-cov",
+		pinKeys:       []string{"CARGO_LLVM_COV_LINUX_AMD64", "CARGO_LLVM_COV_LINUX_ARM64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return pairedArchiveSpecs(entryMap, "CARGO_LLVM_COV_LINUX_AMD64", "CARGO_LLVM_COV_LINUX_ARM64", func(_ string) (string, string) {
 				return "cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz",
@@ -279,10 +305,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "hugo",
-		repo:            "gohugoio/hugo",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=gohugoio/hugo",
-		releaseTag:      identityTag,
+		name:          "hugo",
+		repo:          "gohugoio/hugo",
+		headerComment: "# renovate: datasource=github-release-attachments depName=gohugoio/hugo",
+		pinKeys:       []string{"HUGO_LINUX_AMD64", "HUGO_LINUX_ARM64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return pairedArchiveSpecs(entryMap, "HUGO_LINUX_AMD64", "HUGO_LINUX_ARM64", func(ver string) (string, string) {
 				raw := strings.TrimPrefix(ver, "v")
@@ -300,10 +327,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "gitleaks",
-		repo:            "gitleaks/gitleaks",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=gitleaks/gitleaks",
-		releaseTag:      identityTag,
+		name:          "gitleaks",
+		repo:          "gitleaks/gitleaks",
+		headerComment: "# renovate: datasource=github-release-attachments depName=gitleaks/gitleaks",
+		pinKeys:       []string{"GITLEAKS_LINUX_AMD64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return singleArchiveSpec(entryMap, "GITLEAKS_LINUX_AMD64", func(ver string) string {
 				return fmt.Sprintf("gitleaks_%s_linux_x64.tar.gz", strings.TrimPrefix(ver, "v"))
@@ -316,10 +344,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "cdxgen",
-		repo:            "cdxgen/cdxgen",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=cdxgen/cdxgen",
-		releaseTag:      identityTag,
+		name:          "cdxgen",
+		repo:          "cdxgen/cdxgen",
+		headerComment: "# renovate: datasource=github-release-attachments depName=cdxgen/cdxgen",
+		pinKeys:       []string{"CDXGEN_LINUX_AMD64", "CDXGEN_LINUX_ARM64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return pairedArchiveSpecs(entryMap, "CDXGEN_LINUX_AMD64", "CDXGEN_LINUX_ARM64", func(_ string) (string, string) {
 				return "cdx-convert-linux-amd64", "cdx-convert-linux-arm64"
@@ -334,10 +363,11 @@ var supportedTools = []toolDefinition{
 		},
 	},
 	{
-		name:            "cosign",
-		repo:            "sigstore/cosign",
-		renovateComment: "# renovate: datasource=github-release-attachments depName=sigstore/cosign",
-		releaseTag:      identityTag,
+		name:          "cosign",
+		repo:          "sigstore/cosign",
+		headerComment: "# renovate: datasource=github-release-attachments depName=sigstore/cosign",
+		pinKeys:       []string{"COSIGN_LINUX_AMD64", "COSIGN_LINUX_ARM64"},
+		releaseTag:    identityTag,
 		assetsForPin: func(entryMap map[string]envEntry) ([]assetSpec, error) {
 			return pairedArchiveSpecs(entryMap, "COSIGN_LINUX_AMD64", "COSIGN_LINUX_ARM64", func(_ string) (string, string) {
 				return "cosign-linux-amd64", "cosign-linux-arm64"
@@ -361,7 +391,7 @@ func SupportedToolNames() []string {
 	for _, t := range supportedTools {
 		names = append(names, t.name)
 	}
-	names = append(names, "hextra")
+	names = append(names, toolNameHextra)
 	slices.Sort(names)
 	return names
 }
@@ -381,8 +411,98 @@ func IsSidecarAsset(nameOrURL string) bool {
 	return false
 }
 
+type envUpdate struct {
+	key           string
+	value         string
+	headerComment string
+}
+
 // VerifyUpstream verifies every pinned binary/archive SHA-256 and Hextra tag/tarball against upstream releases.
 func VerifyUpstream(ctx context.Context, repoRoot string, opts ClientOptions) ([]VerifyResult, error) {
+	return verifyUpstreamSelected(ctx, repoRoot, nil, opts)
+}
+
+// VerifyUpstreamTools verifies only the named tools (e.g., "verus", "z3", "hextra") against upstream releases.
+func VerifyUpstreamTools(ctx context.Context, repoRoot string, toolNames []string, opts ClientOptions) ([]VerifyResult, error) {
+	selected, err := normalizeToolFilterList(toolNames)
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	return verifyUpstreamSelected(ctx, repoRoot, selected, opts)
+}
+
+// VerifyUpstreamChanged compares repoRoot/.config/tool-versions.env against prevEnvPath and verifies
+// upstream release archives for every tool whose pin values changed (plus cosign when includeCosign is true).
+func VerifyUpstreamChanged(
+	ctx context.Context,
+	repoRoot string,
+	prevEnvPath string,
+	includeCosign bool,
+	opts ClientOptions,
+) ([]VerifyResult, error) {
+	if strings.TrimSpace(prevEnvPath) == "" {
+		return nil, errors.New("previous env path is required")
+	}
+	prevInfo, err := os.Stat(prevEnvPath)
+	if err != nil {
+		return nil, fmt.Errorf("stating previous env %s: %w", prevEnvPath, err)
+	}
+	if prevInfo.Size() > maxConfigFileBytes {
+		return nil, fmt.Errorf("previous env %s exceeds %d byte limit", prevEnvPath, maxConfigFileBytes)
+	}
+	// #nosec G304 -- prevEnvPath is an explicit CLI path for the baseline tool-versions file.
+	prevRaw, err := os.ReadFile(prevEnvPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading previous env %s: %w", prevEnvPath, err)
+	}
+	_, prevMap, err := parseEnvEntries(string(prevRaw))
+	if err != nil {
+		return nil, fmt.Errorf("parsing previous env %s: %w", prevEnvPath, err)
+	}
+
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolving repository root: %w", err)
+	}
+	curRaw, err := readRepoFile(absRoot, toolVersionsRelPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", toolVersionsRelPath, err)
+	}
+	curEntries, curMap, err := parseEnvEntries(string(curRaw))
+	if err != nil {
+		return nil, err
+	}
+
+	keyToTool := buildPinKeyToToolMap()
+	changedSet := make(map[string]bool)
+	for _, entry := range curEntries {
+		prev, existed := prevMap[entry.Key]
+		if !existed || prev.Value != entry.Value {
+			if toolName, ok := keyToTool[entry.Key]; ok {
+				changedSet[toolName] = true
+			}
+		}
+	}
+	if includeCosign {
+		changedSet["cosign"] = true
+	}
+	if len(changedSet) == 0 {
+		return nil, nil
+	}
+	selected := make([]string, 0, len(changedSet))
+	for name := range changedSet {
+		selected = append(selected, name)
+	}
+	slices.Sort(selected)
+
+	client := normalizeClientOptions(opts)
+	return verifyEntryMapTools(ctx, client, curMap, selected)
+}
+
+func verifyUpstreamSelected(ctx context.Context, repoRoot string, selected []string, opts ClientOptions) ([]VerifyResult, error) {
 	absRoot, err := filepath.Abs(repoRoot)
 	if err != nil {
 		return nil, fmt.Errorf("resolving repository root: %w", err)
@@ -397,10 +517,29 @@ func VerifyUpstream(ctx context.Context, repoRoot string, opts ClientOptions) ([
 	}
 
 	client := normalizeClientOptions(opts)
+	return verifyEntryMapTools(ctx, client, entryMap, selected)
+}
+
+func verifyEntryMapTools(
+	ctx context.Context,
+	client resolvedClient,
+	entryMap map[string]envEntry,
+	selected []string,
+) ([]VerifyResult, error) {
+	var selectedSet map[string]bool
+	if len(selected) > 0 {
+		selectedSet = make(map[string]bool, len(selected))
+		for _, name := range selected {
+			selectedSet[name] = true
+		}
+	}
+
 	var results []VerifyResult
 	var errs []error
-
 	for _, tool := range supportedTools {
+		if selectedSet != nil && !selectedSet[tool.name] {
+			continue
+		}
 		toolResults, toolErr := verifyReleaseTool(ctx, client, tool, entryMap)
 		if toolErr != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", tool.name, toolErr))
@@ -409,65 +548,498 @@ func VerifyUpstream(ctx context.Context, repoRoot string, opts ClientOptions) ([
 		results = append(results, toolResults...)
 	}
 
-	hextraResults, hextraErr := verifyHextra(ctx, client, entryMap)
-	if hextraErr != nil {
-		errs = append(errs, fmt.Errorf("hextra: %w", hextraErr))
-	} else {
-		results = append(results, hextraResults...)
+	if selectedSet == nil || selectedSet[toolNameHextra] {
+		hextraResults, hextraErr := verifyHextra(ctx, client, entryMap)
+		if hextraErr != nil {
+			errs = append(errs, fmt.Errorf("hextra: %w", hextraErr))
+		} else {
+			results = append(results, hextraResults...)
+		}
 	}
 
 	return results, errors.Join(errs...)
+}
+
+func normalizeToolFilterList(toolNames []string) ([]string, error) {
+	supported := make(map[string]bool, len(supportedTools)+1)
+	for _, name := range SupportedToolNames() {
+		supported[name] = true
+	}
+	seen := make(map[string]bool, len(toolNames))
+	out := make([]string, 0, len(toolNames))
+	for _, raw := range toolNames {
+		canonical := strings.ToLower(strings.TrimSpace(raw))
+		if canonical == "" {
+			continue
+		}
+		if !supported[canonical] {
+			return nil, fmt.Errorf("unsupported tool %q (supported: %s)", raw, strings.Join(SupportedToolNames(), ", "))
+		}
+		if !seen[canonical] {
+			seen[canonical] = true
+			out = append(out, canonical)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func buildPinKeyToToolMap() map[string]string {
+	m := make(map[string]string, len(expectedPinSpecs))
+	for _, tool := range supportedTools {
+		for _, k := range tool.pinKeys {
+			m[k] = tool.name
+		}
+	}
+	m["HEXTRA_SOURCE"] = toolNameHextra
+	m["HEXTRA_TARBALL_SHA256"] = toolNameHextra
+	return m
 }
 
 // RefreshTool fetches upstream release metadata and streams archive bytes to print copy-ready
 // .config/tool-versions.env entries with verified SHA-256 digests.
 func RefreshTool(ctx context.Context, repoRoot, toolName, version string, opts ClientOptions) (string, error) {
 	client := normalizeClientOptions(opts)
+	rendered, _, err := computeToolRefresh(ctx, client, repoRoot, toolName, version, nil)
+	return rendered, err
+}
+
+// RefreshToolWrite fetches upstream release metadata, verifies SHA-256 digests, validates
+// the updated pins against repository invariants, and atomically updates .config/tool-versions.env
+// (plus scripts/install.sh when refreshing cosign).
+func RefreshToolWrite(ctx context.Context, repoRoot, toolName, version string, opts ClientOptions) (string, error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return "", errors.New("repository root is required for --write")
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolving repository root: %w", err)
+	}
+	envRaw, err := readRepoFile(absRoot, toolVersionsRelPath)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", toolVersionsRelPath, err)
+	}
+
+	client := normalizeClientOptions(opts)
+	rendered, updates, err := computeToolRefresh(ctx, client, absRoot, toolName, version, nil)
+	if err != nil {
+		return "", err
+	}
+
+	updatedEnv, err := applyEnvUpdates(string(envRaw), updates)
+	if err != nil {
+		return "", err
+	}
+
+	var updatedBoot []byte
+	var bootMode os.FileMode
 	canonical := strings.ToLower(strings.TrimSpace(toolName))
-	if canonical == "" {
-		return "", errors.New("tool name is required")
-	}
-
-	if canonical == "hextra" {
-		return refreshHextra(ctx, client, version)
-	}
-
-	var matched *toolDefinition
-	for i := range supportedTools {
-		if supportedTools[i].name == canonical {
-			matched = &supportedTools[i]
-			break
+	if canonical == "cosign" {
+		updatedBoot, bootMode, err = maybeUpdateBootstrapCosign(absRoot, updates)
+		if err != nil {
+			return "", err
 		}
 	}
-	if matched == nil {
-		return "", fmt.Errorf("unsupported tool %q (supported: %s)", toolName, strings.Join(SupportedToolNames(), ", "))
+
+	if err := validateCandidateEnvBytes(absRoot, []byte(updatedEnv), updatedBoot); err != nil {
+		return "", err
+	}
+
+	envPath, err := resolveWithinRoot(absRoot, toolVersionsRelPath)
+	if err != nil {
+		return "", err
+	}
+	if err := writeFileAtomic(envPath, []byte(updatedEnv), envFilePerm); err != nil {
+		return "", fmt.Errorf("writing %s: %w", toolVersionsRelPath, err)
+	}
+	if updatedBoot != nil {
+		bootPath, err := resolveWithinRoot(absRoot, installBootRelPath)
+		if err != nil {
+			return "", err
+		}
+		if err := writeFileAtomic(bootPath, updatedBoot, bootMode); err != nil {
+			return "", fmt.Errorf("writing %s: %w", installBootRelPath, err)
+		}
+	}
+	return rendered, nil
+}
+
+// CheckManagedUpdates checks all PairedDigestManagedTools (or a single filtered tool) for newer
+// upstream releases, writes a report to outDir/updates.txt, and when updates exist writes a
+// validated candidate file to outDir/tool-versions.env.candidate and returns hasUpdates=true.
+func CheckManagedUpdates(
+	ctx context.Context,
+	repoRoot string,
+	outDir string,
+	toolFilter string,
+	opts ClientOptions,
+) (bool, error) {
+	if strings.TrimSpace(outDir) == "" {
+		return false, errors.New("output directory is required")
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return false, fmt.Errorf("resolving repository root: %w", err)
+	}
+	envRaw, err := readRepoFile(absRoot, toolVersionsRelPath)
+	if err != nil {
+		return false, fmt.Errorf("reading %s: %w", toolVersionsRelPath, err)
+	}
+	_, entryMap, err := parseEnvEntries(string(envRaw))
+	if err != nil {
+		return false, err
+	}
+
+	targets, err := resolveManagedUpdateTargets(toolFilter)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(outDir, dirPerm); err != nil {
+		return false, fmt.Errorf("creating output directory %s: %w", outDir, err)
+	}
+
+	client := normalizeClientOptions(opts)
+	preferredGlibc := readPreferredZ3Glibc(absRoot)
+
+	var (
+		allUpdates []envUpdate
+		report     strings.Builder
+		hasUpdates bool
+	)
+	report.WriteString("# Managed paired-digest tool pin check\n\n")
+
+	for _, toolName := range targets {
+		updated, rendered, updates, curVer, newVer, checkErr := checkOneManagedTool(
+			ctx, client, absRoot, entryMap, toolName, preferredGlibc,
+		)
+		if checkErr != nil {
+			return false, fmt.Errorf("%s: %w", toolName, checkErr)
+		}
+		if !updated {
+			fmt.Fprintf(&report, "- %s: up to date (%s)\n", toolName, curVer)
+			continue
+		}
+		hasUpdates = true
+		allUpdates = append(allUpdates, updates...)
+		fmt.Fprintf(&report, "- %s: update available (%s -> %s)\n  Run: task refresh-tool-pin TOOL=%s\n",
+			toolName, curVer, newVer, toolName)
+		for line := range strings.Lines(strings.TrimSpace(rendered)) {
+			fmt.Fprintf(&report, "  %s", line)
+		}
+		report.WriteByte('\n')
+	}
+
+	reportPath := filepath.Join(outDir, "updates.txt")
+	if err := writeFileAtomic(reportPath, []byte(report.String()), envFilePerm); err != nil {
+		return false, fmt.Errorf("writing %s: %w", reportPath, err)
+	}
+	if !hasUpdates {
+		return false, nil
+	}
+
+	candidateEnv, err := applyEnvUpdates(string(envRaw), allUpdates)
+	if err != nil {
+		return false, err
+	}
+	if err := validateCandidateEnvBytes(absRoot, []byte(candidateEnv), nil); err != nil {
+		return false, fmt.Errorf("validating candidate env: %w", err)
+	}
+	candidatePath := filepath.Join(outDir, "tool-versions.env.candidate")
+	if err := writeFileAtomic(candidatePath, []byte(candidateEnv), envFilePerm); err != nil {
+		return false, fmt.Errorf("writing %s: %w", candidatePath, err)
+	}
+	return true, nil
+}
+
+func resolveManagedUpdateTargets(toolFilter string) ([]string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(toolFilter))
+	if trimmed == "" {
+		return slices.Clone(PairedDigestManagedTools), nil
+	}
+	supported := SupportedToolNames()
+	if !slices.Contains(supported, trimmed) {
+		return nil, fmt.Errorf("unsupported tool %q (supported: %s)",
+			toolFilter, strings.Join(supported, ", "))
+	}
+	return []string{trimmed}, nil
+}
+
+func checkOneManagedTool(
+	ctx context.Context,
+	client resolvedClient,
+	absRoot string,
+	entryMap map[string]envEntry,
+	toolName string,
+	preferredGlibc string,
+) (updated bool, rendered string, updates []envUpdate, curVer, newVer string, err error) {
+	if toolName == toolNameHextra {
+		srcEntry, ok := entryMap["HEXTRA_SOURCE"]
+		if !ok {
+			return false, "", nil, "", "", errors.New("missing HEXTRA_SOURCE")
+		}
+		curTag, curCommit, _ := strings.Cut(srcEntry.Value, "@")
+		rel, relErr := fetchLatestRelease(ctx, client, "imfing/hextra")
+		if relErr != nil {
+			return false, "", nil, "", "", relErr
+		}
+		newCommit, tagErr := resolveGitTagCommit(ctx, client, "imfing/hextra", rel.TagName)
+		if tagErr != nil {
+			return false, "", nil, "", "", tagErr
+		}
+		if rel.TagName == curTag && newCommit == curCommit {
+			return false, "", nil, curTag, curTag, nil
+		}
+		r, upds, refErr := computeToolRefresh(ctx, client, absRoot, toolNameHextra, rel.TagName, rel)
+		return true, r, upds, curTag, rel.TagName, refErr
+	}
+
+	tool, findErr := findToolDefinition(toolName)
+	if findErr != nil {
+		return false, "", nil, "", "", findErr
+	}
+	pinKey := tool.pinKeys[0]
+	curEntry, ok := entryMap[pinKey]
+	if !ok {
+		return false, "", nil, "", "", fmt.Errorf("missing %s", pinKey)
+	}
+	curVer, _, _ = strings.Cut(curEntry.Value, "@")
+
+	rel, relErr := fetchTargetRelease(ctx, client, *tool, "")
+	if relErr != nil {
+		return false, "", nil, "", "", relErr
+	}
+	specs, specErr := tool.assetsForRel(rel, preferredGlibc)
+	if specErr != nil {
+		return false, "", nil, "", "", specErr
+	}
+	newVer = specs[0].valuePrefix
+	sameVersion := newVer == curVer
+	if sameVersion && toolName == "z3" {
+		wantGlibc := "Z3_LINUX_AMD64_GLIBC=" + entryMap["Z3_LINUX_AMD64_GLIBC"].Value
+		sameVersion = slices.Contains(specs[0].extraLines, wantGlibc)
+	}
+	if sameVersion {
+		return false, "", nil, curVer, newVer, nil
+	}
+	r, upds, refErr := computeToolRefresh(ctx, client, absRoot, toolName, "", rel)
+	return true, r, upds, curVer, newVer, refErr
+}
+
+func findToolDefinition(canonical string) (*toolDefinition, error) {
+	for i := range supportedTools {
+		if supportedTools[i].name == canonical {
+			return &supportedTools[i], nil
+		}
+	}
+	return nil, fmt.Errorf("unsupported tool %q (supported: %s)", canonical, strings.Join(SupportedToolNames(), ", "))
+}
+
+func computeToolRefresh(
+	ctx context.Context,
+	client resolvedClient,
+	repoRoot string,
+	toolName string,
+	version string,
+	preFetchedRel *githubRelease,
+) (string, []envUpdate, error) {
+	canonical := strings.ToLower(strings.TrimSpace(toolName))
+	if canonical == "" {
+		return "", nil, errors.New("tool name is required")
+	}
+
+	if canonical == toolNameHextra {
+		return refreshHextra(ctx, client, version, preFetchedRel)
+	}
+
+	matched, err := findToolDefinition(canonical)
+	if err != nil {
+		return "", nil, err
 	}
 
 	preferredGlibc := readPreferredZ3Glibc(repoRoot)
-	rel, err := fetchTargetRelease(ctx, client, *matched, version)
-	if err != nil {
-		return "", err
+	rel := preFetchedRel
+	if rel == nil {
+		rel, err = fetchTargetRelease(ctx, client, *matched, version)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	specs, err := matched.assetsForRel(rel, preferredGlibc)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
-	var b strings.Builder
+	var (
+		b       strings.Builder
+		updates []envUpdate
+	)
 	for _, spec := range specs {
 		if IsSidecarAsset(spec.asset.Name) || IsSidecarAsset(spec.asset.BrowserDownloadURL) {
-			return "", fmt.Errorf("refusing sidecar asset %q for %s", spec.asset.Name, spec.key)
+			return "", nil, fmt.Errorf("refusing sidecar asset %q for %s", spec.asset.Name, spec.key)
 		}
 		digest, dlErr := downloadAndDigestAsset(ctx, client, spec.asset)
 		if dlErr != nil {
-			return "", fmt.Errorf("%s (%s): %w", spec.key, spec.asset.Name, dlErr)
+			return "", nil, fmt.Errorf("%s (%s): %w", spec.key, spec.asset.Name, dlErr)
 		}
-		fmt.Fprintf(&b, "%s\n%s=%s@%s\n", matched.renovateComment, spec.key, spec.valuePrefix, digest)
+		val := spec.valuePrefix + "@" + digest
+		fmt.Fprintf(&b, "%s\n%s=%s\n", matched.headerComment, spec.key, val)
+		updates = append(updates, envUpdate{
+			key:           spec.key,
+			value:         val,
+			headerComment: matched.headerComment,
+		})
 		for _, extra := range spec.extraLines {
 			fmt.Fprintf(&b, "%s\n", extra)
+			if k, v, ok := strings.Cut(extra, "="); ok {
+				updates = append(updates, envUpdate{key: k, value: v})
+			}
 		}
 	}
-	return b.String(), nil
+	return b.String(), updates, nil
+}
+
+func applyEnvUpdates(content string, updates []envUpdate) (string, error) {
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	trailingNL := strings.HasSuffix(norm, "\n")
+	lines := strings.Split(strings.TrimSuffix(norm, "\n"), "\n")
+
+	byKey := make(map[string]envUpdate, len(updates))
+	for _, u := range updates {
+		byKey[u.key] = u
+	}
+	applied := make(map[string]bool, len(updates))
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, _, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		upd, want := byKey[key]
+		if !want {
+			continue
+		}
+		lines[i] = key + "=" + upd.value
+		applied[key] = true
+		if upd.headerComment != "" && i > 0 {
+			prev := strings.TrimSpace(lines[i-1])
+			if strings.HasPrefix(prev, "# renovate:") || strings.HasPrefix(prev, "# managed-by:") {
+				lines[i-1] = upd.headerComment
+			}
+		}
+	}
+
+	for _, u := range updates {
+		if !applied[u.key] {
+			return "", fmt.Errorf("pin key %s not found in %s", u.key, toolVersionsRelPath)
+		}
+	}
+	out := strings.Join(lines, "\n")
+	if trailingNL {
+		out += "\n"
+	}
+	return out, nil
+}
+
+func maybeUpdateBootstrapCosign(absRoot string, updates []envUpdate) ([]byte, os.FileMode, error) {
+	bootPath, err := resolveWithinRoot(absRoot, installBootRelPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := os.Stat(bootPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	}
+	bootRaw, err := readRepoFile(absRoot, installBootRelPath)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	byKey := make(map[string]string, len(updates))
+	for _, u := range updates {
+		byKey[u.key] = u.value
+	}
+	lines := strings.Split(strings.ReplaceAll(string(bootRaw), "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		m := reBootCosignLine.FindStringSubmatch(line)
+		if len(m) != submatchPair {
+			continue
+		}
+		var envKey string
+		switch m[1] {
+		case "cosign_amd64":
+			envKey = "COSIGN_LINUX_AMD64"
+		case "cosign_arm64":
+			envKey = "COSIGN_LINUX_ARM64"
+		}
+		if newVal, ok := byKey[envKey]; ok {
+			lines[i] = strings.Replace(line, m[2], newVal, 1)
+		}
+	}
+	return []byte(strings.Join(lines, "\n")), info.Mode().Perm(), nil
+}
+
+func validateCandidateEnvBytes(absRoot string, envRaw, bootOverride []byte) error {
+	entries, entryMap, err := parseEnvEntries(string(envRaw))
+	if err != nil {
+		return err
+	}
+	if errs := validatePinSpecs(entries, entryMap); len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+
+	renRaw, renErr := readRepoFile(absRoot, renovateRelPath)
+	z3Raw, z3Err := readRepoFile(absRoot, installZ3RelPath)
+	bootRaw := bootOverride
+	var bootErr error
+	if bootRaw == nil {
+		bootRaw, bootErr = readRepoFile(absRoot, installBootRelPath)
+	}
+	if renErr == nil && z3Err == nil && bootErr == nil {
+		return checkStaticBytes(envRaw, renRaw, z3Raw, bootRaw)
+	}
+	return nil
+}
+
+func writeFileAtomic(dstPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dstPath)
+	tmp, err := os.CreateTemp(dir, ".microfat-pin-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return err
+	}
+	keep = true
+	return nil
 }
 
 func verifyReleaseTool(
@@ -552,17 +1124,26 @@ func verifyHextra(ctx context.Context, client resolvedClient, entryMap map[strin
 		return nil, fmt.Errorf("HEXTRA_TARBALL_SHA256 mismatch: pinned %s, upstream %s", shaEntry.Value, actualTarballSHA)
 	}
 	return []VerifyResult{
-		{Tool: "hextra", Key: "HEXTRA_SOURCE", Version: tag, Digest: resolvedCommit},
-		{Tool: "hextra", Key: "HEXTRA_TARBALL_SHA256", Version: tag, Digest: actualTarballSHA},
+		{Tool: toolNameHextra, Key: "HEXTRA_SOURCE", Version: tag, Digest: resolvedCommit},
+		{Tool: toolNameHextra, Key: "HEXTRA_TARBALL_SHA256", Version: tag, Digest: actualTarballSHA},
 	}, nil
 }
 
-func refreshHextra(ctx context.Context, client resolvedClient, version string) (string, error) {
+func refreshHextra(
+	ctx context.Context,
+	client resolvedClient,
+	version string,
+	preFetchedRel *githubRelease,
+) (string, []envUpdate, error) {
 	tag := strings.TrimSpace(version)
 	if tag == "" {
-		rel, err := fetchLatestRelease(ctx, client, "imfing/hextra")
-		if err != nil {
-			return "", err
+		rel := preFetchedRel
+		if rel == nil {
+			var err error
+			rel, err = fetchLatestRelease(ctx, client, "imfing/hextra")
+			if err != nil {
+				return "", nil, err
+			}
 		}
 		tag = rel.TagName
 	} else if !strings.HasPrefix(tag, "v") {
@@ -571,17 +1152,21 @@ func refreshHextra(ctx context.Context, client resolvedClient, version string) (
 
 	commit, err := resolveGitTagCommit(ctx, client, "imfing/hextra", tag)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	tarballURL := fmt.Sprintf("%s/imfing/hextra/archive/%s.tar.gz", client.githubBase, commit)
 	tarballSHA, err := streamSHA256(ctx, client, tarballURL, maxAssetBytes, false)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return fmt.Sprintf(
-		"# renovate: datasource=github-tags depName=imfing/hextra\nHEXTRA_SOURCE=%s@%s\nHEXTRA_TARBALL_SHA256=%s\n",
-		tag, commit, tarballSHA,
-	), nil
+	hdr := managedHeaderComment(toolNameHextra)
+	srcVal := tag + "@" + commit
+	rendered := fmt.Sprintf("%s\nHEXTRA_SOURCE=%s\nHEXTRA_TARBALL_SHA256=%s\n", hdr, srcVal, tarballSHA)
+	updates := []envUpdate{
+		{key: "HEXTRA_SOURCE", value: srcVal, headerComment: hdr},
+		{key: "HEXTRA_TARBALL_SHA256", value: tarballSHA},
+	}
+	return rendered, updates, nil
 }
 
 func pairedArchiveSpecs(
@@ -686,7 +1271,7 @@ func selectZ3RefreshAssets(rel *githubRelease, preferredGlibc string) ([]assetRe
 	}
 	return []assetRefreshSpec{
 		{
-			key:         "Z3_LINUX_AMD64",
+			key:         pinKeyZ3LinuxAMD64,
 			valuePrefix: "z3-" + best.ver,
 			asset:       best.asset,
 			extraLines:  []string{"Z3_LINUX_AMD64_GLIBC=" + best.glibc},
@@ -801,7 +1386,7 @@ func fetchTargetRelease(ctx context.Context, client resolvedClient, tool toolDef
 		return fetchReleaseByTag(ctx, client, tool.repo, tag)
 	}
 	if tool.latestTagPrefix != "" {
-		return fetchLatestPrefixedRelease(ctx, client, tool.repo, tool.latestTagPrefix)
+		return fetchLatestPrefixedRelease(ctx, client, tool.repo, tool.latestTagPrefix, tool.latestTagPattern)
 	}
 	return fetchLatestRelease(ctx, client, tool.repo)
 }
@@ -822,22 +1407,35 @@ func fetchLatestRelease(ctx context.Context, client resolvedClient, repo string)
 	if err := fetchJSON(ctx, client, endpoint, &rel); err != nil {
 		return nil, err
 	}
+	if rel.Draft || rel.Prerelease {
+		return nil, fmt.Errorf("latest release %s in %s is draft or prerelease", rel.TagName, repo)
+	}
 	return &rel, nil
 }
 
-func fetchLatestPrefixedRelease(ctx context.Context, client resolvedClient, repo, prefix string) (*githubRelease, error) {
+func fetchLatestPrefixedRelease(
+	ctx context.Context,
+	client resolvedClient,
+	repo string,
+	prefix string,
+	tagPattern *regexp.Regexp,
+) (*githubRelease, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=%d", client.githubAPIBase, repo, releasesPageSize)
 	var releases []githubRelease
 	if err := fetchJSON(ctx, client, endpoint, &releases); err != nil {
 		return nil, err
 	}
 	for i := range releases {
-		if releases[i].Draft {
+		if releases[i].Draft || releases[i].Prerelease {
 			continue
 		}
-		if strings.HasPrefix(releases[i].TagName, prefix) {
-			return &releases[i], nil
+		if !strings.HasPrefix(releases[i].TagName, prefix) {
+			continue
 		}
+		if tagPattern != nil && !tagPattern.MatchString(releases[i].TagName) {
+			continue
+		}
+		return &releases[i], nil
 	}
 	return nil, fmt.Errorf("no published release found in %s with tag prefix %q", repo, prefix)
 }

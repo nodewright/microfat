@@ -150,7 +150,24 @@ jobs:
         id: pins-gate
         if: steps.changes.outputs.run-code-checks == 'true'
         timeout-minutes: 5
-        run: task lint-pins
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          task lint-pins
+          if [[ "${EVENT_NAME}" == pull_request ]]; then
+            changed_pin_files=$(git diff --name-only HEAD^1 HEAD -- .config/tool-versions.env scripts/install.sh)
+            if [ -n "${changed_pin_files}" ]; then
+              prev_env=$(mktemp)
+              trap 'rm -f -- "${prev_env}"' EXIT
+              git show HEAD^1:.config/tool-versions.env > "${prev_env}"
+              args=(--root . --verify-upstream --changed-from "${prev_env}")
+              if grep -qx 'scripts/install.sh' <<< "${changed_pin_files}"; then
+                args+=(--include-cosign)
+              fi
+              go run ./internal/cmd/tool-pin-check "${args[@]}"
+            fi
+          fi
 
       - name: Validate workflow and configuration contracts
         if: steps.changes.outputs.run-code-checks == 'true'
