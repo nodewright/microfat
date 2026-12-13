@@ -26,6 +26,7 @@ const (
 	testCargoDenyAMD64  = "cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
 	testShellcheckVer   = "v0.12.0"
 	testShellcheckAsset = "shellcheck-v0.12.0.linux.x86_64.tar.xz"
+	testVerusReleaseTag = "release/0.2026.12.06.d8ac11a"
 )
 
 func sha256Hex(data []byte) string {
@@ -1074,7 +1075,7 @@ func TestFetchLatestPrefixedAndLatestReleaseFiltersDraftAndPrerelease(t *testing
 		{tag: "release/0.2026.12.09.aaaaaaa", draft: true},
 		{tag: "release/0.2026.12.08.bbbbbbb", prerelease: true},
 		{tag: "other/1.0.0"},
-		{tag: "release/0.2026.12.06.d8ac11a"},
+		{tag: testVerusReleaseTag},
 	}
 	rel, err := fetchLatestPrefixedRelease(
 		context.Background(),
@@ -1084,7 +1085,7 @@ func TestFetchLatestPrefixedAndLatestReleaseFiltersDraftAndPrerelease(t *testing
 		verusTool.latestTagPattern,
 	)
 	require.NoError(t, err)
-	assert.Equal(t, "release/0.2026.12.06.d8ac11a", rel.TagName)
+	assert.Equal(t, testVerusReleaseTag, rel.TagName)
 
 	f.mu.Lock()
 	f.listByRepo["verus-lang/verus"] = []fakeRelease{
@@ -1119,7 +1120,7 @@ func TestRefreshToolWriteUpdatesAtomicallyAndPreservesOnFailure(t *testing.T) {
 
 		newVerusAmd := []byte("new-verus-x86")
 		newVerusArm := []byte("new-verus-arm64")
-		newVerusTag := "release/0.2026.12.06.d8ac11a"
+		newVerusTag := testVerusReleaseTag
 		verusRel := fakeRelease{
 			tag: newVerusTag,
 			assets: []fakeAsset{
@@ -1355,7 +1356,7 @@ func TestCheckManagedUpdates(t *testing.T) {
 		// Bump verus (with rolling + prerelease decoys), z3 (matching preferred glibc 2.43), and hextra.
 		newVerusAmd := []byte("verus-new-x86")
 		newVerusArm := []byte("verus-new-arm64")
-		newVerusTag := "release/0.2026.12.06.d8ac11a"
+		newVerusTag := testVerusReleaseTag
 		newVerusRel := fakeRelease{
 			tag: newVerusTag,
 			assets: []fakeAsset{
@@ -1442,5 +1443,196 @@ func TestCheckManagedUpdates(t *testing.T) {
 		require.ErrorContains(t, err, "output directory is required")
 		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "hugo", testClientOpts(f))
 		require.ErrorContains(t, err, "unsupported managed tool")
+	})
+}
+
+func TestManagedUpdateAndWriteEdgeErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refresh_write_missing_env_unsupported_and_cosign_absent_or_broken_boot", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeUpstreamServer(t)
+		opts := testClientOpts(f)
+
+		_, err := RefreshToolWrite(context.Background(), t.TempDir(), "verus", "", opts)
+		require.ErrorContains(t, err, "reading "+toolVersionsRelPath)
+
+		dir := populateCompleteFakeRepoForWrite(t, f)
+		_, err = RefreshToolWrite(context.Background(), dir, "does-not-exist", "", opts)
+		require.ErrorContains(t, err, "unsupported tool")
+
+		// Remove scripts/install.sh so maybeUpdateBootstrapCosign takes os.IsNotExist and
+		// validateCandidateEnvBytes hits the missing-boot fallback cleanly.
+		bootPath := filepath.Join(dir, installBootRelPath)
+		require.NoError(t, os.Remove(bootPath))
+		newCosignAmd := []byte("cosign-no-boot-amd")
+		newCosignArm := []byte("cosign-no-boot-arm")
+		cosignRel := fakeRelease{
+			tag: "v3.3.0",
+			assets: []fakeAsset{
+				{name: "cosign-linux-amd64", body: newCosignAmd, apiDigest: "sha256:" + sha256Hex(newCosignAmd)},
+				{name: "cosign-linux-arm64", body: newCosignArm, apiDigest: "sha256:" + sha256Hex(newCosignArm)},
+			},
+		}
+		f.mu.Lock()
+		f.releasesByTag["sigstore/cosign:v3.3.0"] = cosignRel
+		f.latestByRepo["sigstore/cosign"] = cosignRel
+		f.mu.Unlock()
+
+		_, err = RefreshToolWrite(context.Background(), dir, "cosign", "", opts)
+		require.NoError(t, err)
+
+		// Replacing scripts/install.sh with a non-empty directory breaks readRepoFile in maybeUpdateBootstrapCosign.
+		require.NoError(t, os.MkdirAll(bootPath, dirPerm))
+		_, err = RefreshToolWrite(context.Background(), dir, "cosign", "", opts)
+		require.Error(t, err)
+
+		// Replacing scripts/ with a regular file triggers non-IsNotExist os.Stat error (ENOTDIR).
+		scriptsDir := filepath.Join(dir, "scripts")
+		require.NoError(t, os.RemoveAll(scriptsDir))
+		require.NoError(t, os.WriteFile(scriptsDir, []byte("not-a-dir"), envFilePerm))
+		_, err = RefreshToolWrite(context.Background(), dir, "cosign", "", opts)
+		require.Error(t, err)
+	})
+
+	t.Run("verify_changed_and_managed_updates_error_branches", func(t *testing.T) {
+		t.Parallel()
+		f := newFakeUpstreamServer(t)
+		opts := testClientOpts(f)
+
+		// VerifyUpstreamChanged on directory prevEnvPath, bad prevEnv syntax, missing/bad cur env.
+		curDir := populateFullFakeRepo(t, f)
+		_, err := VerifyUpstreamChanged(context.Background(), curDir, t.TempDir(), false, opts)
+		require.ErrorContains(t, err, "reading previous env")
+
+		badPrev := filepath.Join(t.TempDir(), "bad.env")
+		require.NoError(t, os.WriteFile(badPrev, []byte("BAD_LINE_WITHOUT_EQ\n"), envFilePerm))
+		_, err = VerifyUpstreamChanged(context.Background(), curDir, badPrev, false, opts)
+		require.ErrorContains(t, err, "parsing previous env")
+
+		goodPrev := filepath.Join(t.TempDir(), "good.env")
+		curRaw, err := os.ReadFile(filepath.Join(curDir, toolVersionsRelPath))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(goodPrev, curRaw, envFilePerm))
+
+		_, err = VerifyUpstreamChanged(context.Background(), t.TempDir(), goodPrev, false, opts)
+		require.ErrorContains(t, err, "reading "+toolVersionsRelPath)
+
+		require.NoError(t, os.WriteFile(filepath.Join(curDir, toolVersionsRelPath), []byte("BROKEN\n"), envFilePerm))
+		_, err = VerifyUpstreamChanged(context.Background(), curDir, goodPrev, false, opts)
+		require.ErrorContains(t, err, "invalid assignment line")
+
+		// CheckManagedUpdates repo/env/outDir/upstream error paths.
+		_, err = CheckManagedUpdates(context.Background(), t.TempDir(), t.TempDir(), "verus", opts)
+		require.ErrorContains(t, err, "reading "+toolVersionsRelPath)
+
+		badRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(badRoot, ".config"), dirPerm))
+		require.NoError(t, os.WriteFile(filepath.Join(badRoot, toolVersionsRelPath), []byte("BAD\n"), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), badRoot, t.TempDir(), "verus", opts)
+		require.ErrorContains(t, err, "invalid assignment line")
+
+		dir := populateCompleteFakeRepoForWrite(t, f)
+		fileBlockingOut := filepath.Join(t.TempDir(), "blocked-out")
+		require.NoError(t, os.WriteFile(fileBlockingOut, []byte("file"), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, fileBlockingOut, "verus", opts)
+		require.ErrorContains(t, err, "creating output directory")
+
+		// Z3 with different Z3_LINUX_AMD64_GLIBC triggers update even on same Z3 version.
+		envPath := filepath.Join(dir, toolVersionsRelPath)
+		validEnv, err := os.ReadFile(envPath)
+		require.NoError(t, err)
+		staleGlibcEnv := strings.Replace(string(validEnv), "Z3_LINUX_AMD64_GLIBC=2.43", "Z3_LINUX_AMD64_GLIBC=2.39", 1)
+		require.NoError(t, os.WriteFile(envPath, []byte(staleGlibcEnv), envFilePerm))
+		f.mu.Lock()
+		f.releasesByTag["Z3Prover/z3:z3-5.4.2"] = fakeRelease{
+			tag: "z3-5.4.2",
+			assets: []fakeAsset{
+				{
+					name:      "z3-5.4.2-x64-glibc-2.99.zip",
+					body:      []byte("z3-299"),
+					apiDigest: "sha256:" + sha256Hex([]byte("z3-299")),
+				},
+			},
+		}
+		f.latestByRepo["Z3Prover/z3"] = f.releasesByTag["Z3Prover/z3:z3-5.4.2"]
+		f.mu.Unlock()
+		z3UpdDir := filepath.Join(t.TempDir(), "z3-glibc")
+		hasUpdates, err := CheckManagedUpdates(context.Background(), dir, z3UpdDir, "z3", opts)
+		require.NoError(t, err)
+		assert.True(t, hasUpdates)
+
+		// Blocking updates.txt or tool-versions.env.candidate with non-empty directories exercises writeFileAtomic errors.
+		blockedReportOut := filepath.Join(t.TempDir(), "blocked-report")
+		require.NoError(t, os.MkdirAll(filepath.Join(blockedReportOut, "updates.txt"), dirPerm))
+		require.NoError(t, os.WriteFile(filepath.Join(blockedReportOut, "updates.txt", "keep"), []byte("1"), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, blockedReportOut, "z3", opts)
+		require.ErrorContains(t, err, "writing")
+
+		blockedCandOut := filepath.Join(t.TempDir(), "blocked-cand")
+		require.NoError(t, os.MkdirAll(filepath.Join(blockedCandOut, "tool-versions.env.candidate"), dirPerm))
+		require.NoError(t, os.WriteFile(filepath.Join(blockedCandOut, "tool-versions.env.candidate", "keep"), []byte("1"), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, blockedCandOut, "z3", opts)
+		require.ErrorContains(t, err, "writing")
+
+		// Corrupt install-z3.sh causes validateCandidateEnvBytes failure in CheckManagedUpdates.
+		require.NoError(t, os.WriteFile(filepath.Join(dir, installZ3RelPath), []byte("glibc-2.39\n"), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, filepath.Join(t.TempDir(), "invalid-cand"), "z3", opts)
+		require.ErrorContains(t, err, "validating candidate env")
+
+		// checkOneManagedTool missing key / upstream error branches for hextra and verus.
+		noHextra := strings.Replace(string(validEnv), "HEXTRA_SOURCE=", "OTHER_SRC=", 1)
+		require.NoError(t, os.WriteFile(envPath, []byte(noHextra), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), toolNameHextra, opts)
+		require.ErrorContains(t, err, "missing HEXTRA_SOURCE")
+
+		noVerus := strings.Replace(string(validEnv), "VERUS_LINUX_AMD64=", "OTHER_VERUS=", 1)
+		require.NoError(t, os.WriteFile(envPath, []byte(noVerus), envFilePerm))
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "verus", opts)
+		require.ErrorContains(t, err, "missing VERUS_LINUX_AMD64")
+
+		require.NoError(t, os.WriteFile(envPath, validEnv, envFilePerm))
+		f.mu.Lock()
+		delete(f.tagCommit, "imfing/hextra:v0.13.0")
+		delete(f.annotatedTag, "imfing/hextra:v0.13.0")
+		f.latestByRepo["verus-lang/verus"] = fakeRelease{tag: testVerusReleaseTag}
+		f.listByRepo["verus-lang/verus"] = []fakeRelease{{tag: testVerusReleaseTag}} // missing zip assets
+		f.mu.Unlock()
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), toolNameHextra, opts)
+		require.Error(t, err)
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "verus", opts)
+		require.ErrorContains(t, err, "not found in release")
+
+		f.mu.Lock()
+		delete(f.latestByRepo, "imfing/hextra")
+		delete(f.listByRepo, "verus-lang/verus")
+		f.mu.Unlock()
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), toolNameHextra, opts)
+		require.Error(t, err)
+		_, err = CheckManagedUpdates(context.Background(), dir, t.TempDir(), "verus", opts)
+		require.Error(t, err)
+	})
+
+	t.Run("atomic_write_apply_env_and_read_preferred_glibc_edges", func(t *testing.T) {
+		t.Parallel()
+		err := writeFileAtomic(filepath.Join(t.TempDir(), "missing-parent", "out.env"), []byte("x"), envFilePerm)
+		require.Error(t, err)
+
+		nonEmptyTarget := filepath.Join(t.TempDir(), "dir-target")
+		require.NoError(t, os.MkdirAll(nonEmptyTarget, dirPerm))
+		require.NoError(t, os.WriteFile(filepath.Join(nonEmptyTarget, "keep"), []byte("1"), envFilePerm))
+		err = writeFileAtomic(nonEmptyTarget, []byte("x"), envFilePerm)
+		require.Error(t, err)
+
+		out, err := applyEnvUpdates("line_without_equals\nFOO=old\n", []envUpdate{{key: "FOO", value: "new"}})
+		require.NoError(t, err)
+		assert.Equal(t, "line_without_equals\nFOO=new\n", out)
+
+		assert.Equal(t, "", readPreferredZ3Glibc(" "))
+		assert.Equal(t, "", readPreferredZ3Glibc(t.TempDir()))
+		badGlibcRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(badGlibcRoot, ".config"), dirPerm))
+		require.NoError(t, os.WriteFile(filepath.Join(badGlibcRoot, toolVersionsRelPath), []byte("INVALID\n"), envFilePerm))
+		assert.Equal(t, "", readPreferredZ3Glibc(badGlibcRoot))
 	})
 }

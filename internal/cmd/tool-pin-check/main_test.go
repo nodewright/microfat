@@ -384,6 +384,13 @@ func TestCLIRefreshWriteChangedAndCheckUpdates(t *testing.T) {
 	code = runWithOptions([]string{flagRoot, dir, "--check-updates", outDirAvailable, flagTool, toolVerus}, &stdout, &stderr, newerOpts)
 	assert.Equal(t, 1, code)
 	assert.Contains(t, stderr.String(), "managed paired-digest updates available")
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runWithOptions([]string{flagRoot, filepath.Join(t.TempDir(), "missing"), "--check-updates", outDirAvailable},
+		&stdout, &stderr, newerOpts)
+	assert.Equal(t, 1, code)
+	assert.Contains(t, stderr.String(), "tool-pin-check update check error")
 }
 
 func makeLatestManagedFakeServer(t *testing.T, verusPinVer string) *httptest.Server {

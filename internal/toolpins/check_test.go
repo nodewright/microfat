@@ -502,6 +502,10 @@ func TestCheckStaticMissingRepoFilesAndJSON5Helpers(t *testing.T) {
 	require.NoError(t, os.Truncate(bigPath, maxConfigFileBytes+1))
 	_, err = readRepoFile(tmpRoot, "oversized.env")
 	require.ErrorContains(t, err, "exceeds")
+
+	renErrs := validateRenovateContract(nil, "", "{dependencyDashboard:{enabled:true}}")
+	require.NotEmpty(t, renErrs)
+	assert.Contains(t, renErrs[len(renErrs)-1].Error(), "file is empty")
 }
 
 func mutateEnvPin(t *testing.T, env, key string, fn func(string) string) string {
