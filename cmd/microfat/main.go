@@ -832,8 +832,8 @@ func validateFormatVersionFlag(cmd *cobra.Command, version int) error {
 	return nil
 }
 
-func printPackV3Summary(idx *format.Index) {
-	if diag := idx.Diagnostics(); diag.ContainerFormat == "v3" {
+func printPackV3Summary(diag format.V3Diagnostics) {
+	if diag.ContainerFormat == "v3" {
 		fmt.Printf("  • Format v3: %d unique blocks / %d total extents (%d deduplicated, elffilter: %s)\n",
 			diag.UniqueBlockCount, diag.TotalBlockCount, diag.DeduplicatedBlockCount, diag.ElfFilterVersion)
 	}
@@ -842,7 +842,7 @@ func printPackV3Summary(idx *format.Index) {
 func printPackResultDetails(idx *format.Index, pgoApplied map[string]string, pruneReport *pack.V3PruneReport) {
 	diag := idx.Diagnostics()
 	hasContrib := len(diag.VariantContributions) == len(idx.Variants)
-	printPackV3Summary(idx)
+	printPackV3Summary(diag)
 	for i, v := range idx.Variants {
 		pgoSegment := ""
 		if pgoApplied != nil {
