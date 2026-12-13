@@ -59,17 +59,125 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		wantError string
 	}{
 		{
-			name: "cargo_deny_using_github_release_attachments",
+			name: "cosign_using_unverified_github_release_attachments",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
 				env = strings.Replace(
 					env,
-					"# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny",
-					"# renovate: datasource=github-release-attachments depName=EmbarkStudios/cargo-deny",
+					"# renovate: datasource=github-release-attachments depName=sigstore/cosign",
+					"# renovate: datasource=github-release-attachments depName=evil/sidecar",
 					1,
 				)
 				return env, ren, z3s, boot
 			},
 			wantError: "outside verified allowlist",
+		},
+		{
+			name: "managed_paired_digest_key_carries_renovate_annotation",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"# managed-by: tool-pin-updates.yml (paired archive SHA-256; run: task refresh-tool-pin TOOL=hextra)",
+					"# renovate: datasource=github-tags depName=imfing/hextra",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "must not carry a # renovate annotation",
+		},
+		{
+			name: "archive_pin_non_attachment_renovate_datasource",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"# renovate: datasource=github-release-attachments depName=sigstore/cosign",
+					"# renovate: datasource=github-releases depName=sigstore/cosign",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "digest-pinned archives require github-release-attachments or a verified custom.* datasource",
+		},
+		{
+			name: "custom_datasource_undefined",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"# renovate: datasource=custom.verus-linux depName=verus-lang/verus",
+					"# renovate: datasource=custom.missing depName=verus-lang/verus",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "referenced datasource custom.missing is not defined in customDatasources",
+		},
+		{
+			name: "custom_datasource_missing_registry_url",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"defaultRegistryUrlTemplate: 'https://api.github.com/repos/verus-lang/verus/releases?per_page=30',",
+					"defaultRegistryUrlTemplate: '',",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: `customDatasources["verus-linux"] must define defaultRegistryUrlTemplate`,
+		},
+		{
+			name: "custom_datasource_missing_digest_projection",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				re := regexp.MustCompile(`('verus-linux':[^[]*\[\s*\n\s*)[^\n]+`)
+				ren = re.ReplaceAllString(ren, `${1}'{"releases":[{"version":"v0.1.0"}]}',`)
+				return env, ren, z3s, boot
+			},
+			wantError: `transformTemplates must extract SHA-256 digest via "sha256:"`,
+		},
+		{
+			name: "z3_custom_manager_missing_autoreplace_digest",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(ren, "@{{{newDigest}}}", "@stale", 1)
+				return env, ren, z3s, boot
+			},
+			wantError: "must capture both currentValue and currentDigest",
+		},
+		{
+			name: "custom_manager_missing_digest_capture",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				old := `VERUS_LINUX_(?<arch>AMD64|ARM64)=(?<currentValue>v0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)@(?<currentDigest>[a-f0-9]{64})`
+				repl := `VERUS_LINUX_(?<arch>AMD64|ARM64)=(?<currentValue>v0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)@[a-f0-9]{64}`
+				ren = strings.Replace(ren, old, repl, 1)
+				return env, ren, z3s, boot
+			},
+			wantError: "must capture both currentValue and currentDigest",
+		},
+		{
+			name: "z3_glibc_not_adjacent_to_z3_pin",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"Z3_LINUX_AMD64_GLIBC=2.43",
+					"# separator comment\nZ3_LINUX_AMD64_GLIBC=2.43",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "Z3_LINUX_AMD64_GLIBC must immediately follow Z3_LINUX_AMD64",
+		},
+		{
+			name: "paired_custom_datasource_missing_group_name",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(ren, "groupName: 'verus-lang/verus',\n", "", 1)
+				return env, ren, z3s, boot
+			},
+			wantError: "paired-arch custom datasource pin VERUS_LINUX_AMD64 (custom.verus-linux verus-lang/verus) lacks groupName packageRule",
+		},
+		{
+			name: "custom_manager_datasource_template_mismatch",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(ren, "datasourceTemplate: 'custom.verus-linux',", "datasourceTemplate: 'github-releases',", 1)
+				return env, ren, z3s, boot
+			},
+			wantError: "mismatched datasourceTemplate",
 		},
 		{
 			name: "hardcoded_glibc_2_39_in_install_z3",
@@ -224,12 +332,56 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 			wantError: "dependencyDashboard.enabled must be true",
 		},
 		{
-			name: "renovate_missing_dashboard_approval",
+			name: "renovate_includes_managed_paired_digest_repo",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				ren = strings.Replace(ren, "'EmbarkStudios/cargo-deny', ", "", 1)
+				ren = strings.Replace(
+					ren,
+					"depNameTemplate: 'model-checking/kani',",
+					"depNameTemplate: 'imfing/hextra',",
+					1,
+				)
 				return env, ren, z3s, boot
 			},
-			wantError: "missing dependencyDashboardApproval: true for EmbarkStudios/cargo-deny",
+			wantError: "must exclude paired-digest repo \"imfing/hextra\"",
+		},
+		{
+			name: "renovate_matchstring_mentions_managed_repo",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"depName=model-checking/kani",
+					"depName=imfing/hextra",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "matchStrings must exclude paired-digest repo \"imfing/hextra\"",
+		},
+		{
+			name: "renovate_digest_manager_missing_currentDigest",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"(?<currentDigest>[a-f0-9]{40})",
+					"[a-f0-9]{40}",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "without capturing both currentValue and currentDigest",
+		},
+		{
+			name: "renovate_digest_pin_lacks_pinDigests_rule",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"matchPackageNames: ['Homebrew/brew'],\n      pinDigests: true,",
+					"matchPackageNames: ['Homebrew/brew'],\n      pinDigests: false,",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "lacks pinDigests: true packageRule",
 		},
 		{
 			name: "renovate_attachment_missing_digest_capture",
@@ -242,7 +394,7 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "renovate_unmatched_env_entry",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				ren = strings.Replace(ren, "CARGO_DENY_LINUX_(?:AMD64|ARM64)", "OTHER_VAR", 1)
+				ren = strings.Replace(ren, "KANI_LINUX_AMD64", "OTHER_VAR", 1)
 				return env, ren, z3s, boot
 			},
 			wantError: "is not matched by any customManager",
@@ -272,8 +424,8 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
 				ren = strings.Replace(
 					ren,
-					"CARGO_DENY_LINUX_(?:AMD64|ARM64)",
-					"CARGO_DENY_LINUX_(((",
+					"KANI_LINUX_AMD64",
+					"KANI_LINUX_(((",
 					1,
 				)
 				return env, ren, z3s, boot
@@ -320,6 +472,9 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			env, ren, z3s, boot := tc.mutate(string(baseEnv), string(baseRenovate), string(baseZ3Script), string(baseBootScript))
+			require.True(t,
+				env != string(baseEnv) || ren != string(baseRenovate) || z3s != string(baseZ3Script) || boot != string(baseBootScript),
+				"mutation %s produced no change", tc.name)
 			dir := setupTree(t, env, ren, z3s, boot)
 			checkErr := CheckStatic(dir)
 			require.Error(t, checkErr)
@@ -432,6 +587,10 @@ func TestCheckStaticMissingRepoFilesAndJSON5Helpers(t *testing.T) {
 	require.NoError(t, os.Truncate(bigPath, maxConfigFileBytes+1))
 	_, err = readRepoFile(tmpRoot, "oversized.env")
 	require.ErrorContains(t, err, "exceeds")
+
+	renErrs := validateRenovateContract(nil, nil, "", "{dependencyDashboard:{enabled:true}}")
+	require.NotEmpty(t, renErrs)
+	assert.Contains(t, renErrs[len(renErrs)-1].Error(), "file is empty")
 }
 
 func mutateEnvPin(t *testing.T, env, key string, fn func(string) string) string {

@@ -46,6 +46,22 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "${tmp_dir}"' EXIT
 mkdir -p -- "${tools_dest}"
 
+verify_sha256() {
+    local expected_sha="${1}"
+    local archive_path="${2}"
+    local tool_name="${3}"
+    local pin_value="${4}"
+    local sha_line=""
+    local actual_sha=""
+    sha_line="$(sha256sum "${archive_path}")"
+    actual_sha="${sha_line%% *}"
+    if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+        printf 'SHA-256 mismatch for %s (%s): expected %s, got %s\nRun %ctask refresh-tool-pin TOOL=%s%c to refresh paired digests.\n' \
+            "${tool_name}" "${pin_value}" "${expected_sha}" "${actual_sha}" '`' "${tool_name}" '`' >&2
+        exit 1
+    fi
+}
+
 install_audit() {
     audit_tag="${audit_pin%@*}"
     audit_sha="${audit_pin#*@}"
@@ -53,7 +69,7 @@ install_audit() {
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 --max-time 180 \
         "https://github.com/rustsec/rustsec/releases/download/cargo-audit/${audit_tag}/${audit_dir}.tgz" \
         -o "${tmp_dir}/audit.tgz"
-    printf '%s  %s\n' "${audit_sha}" "${tmp_dir}/audit.tgz" | sha256sum --check --status
+    verify_sha256 "${audit_sha}" "${tmp_dir}/audit.tgz" "cargo-audit" "${audit_pin}"
     tar -xzf "${tmp_dir}/audit.tgz" -C "${tmp_dir}" "${audit_dir}/cargo-audit"
     install -m 0755 "${tmp_dir}/${audit_dir}/cargo-audit" "${tools_dest}/cargo-audit"
     "${tools_dest}/cargo-audit" audit --version
@@ -69,7 +85,7 @@ cov_sha="${cov_pin#*@}"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 --max-time 180 \
     "https://github.com/taiki-e/cargo-llvm-cov/releases/download/${cov_tag}/cargo-llvm-cov-${arch_triple}.tar.gz" \
     -o "${tmp_dir}/cov.tar.gz"
-printf '%s  %s\n' "${cov_sha}" "${tmp_dir}/cov.tar.gz" | sha256sum --check --status
+verify_sha256 "${cov_sha}" "${tmp_dir}/cov.tar.gz" "cargo-llvm-cov" "${cov_pin}"
 tar -xzf "${tmp_dir}/cov.tar.gz" -C "${tmp_dir}"
 install -m 0755 "${tmp_dir}/cargo-llvm-cov" "${tools_dest}/cargo-llvm-cov"
 
@@ -82,7 +98,7 @@ deny_dir="cargo-deny-${deny_ver}-${arch_triple}"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 --max-time 180 \
     "https://github.com/EmbarkStudios/cargo-deny/releases/download/${deny_ver}/${deny_dir}.tar.gz" \
     -o "${tmp_dir}/deny.tar.gz"
-printf '%s  %s\n' "${deny_sha}" "${tmp_dir}/deny.tar.gz" | sha256sum --check --status
+verify_sha256 "${deny_sha}" "${tmp_dir}/deny.tar.gz" "cargo-deny" "${deny_pin}"
 tar -xzf "${tmp_dir}/deny.tar.gz" -C "${tmp_dir}" "${deny_dir}/cargo-deny"
 install -m 0755 "${tmp_dir}/${deny_dir}/cargo-deny" "${tools_dest}/cargo-deny"
 
