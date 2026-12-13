@@ -6,6 +6,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -63,6 +64,7 @@ const (
 	v3ELF64ShOffsetOff        = 24
 	v3ELF64ShSizeOff          = 32
 	v3VerifyBlockCacheMaxByte = 64 * packMebiByte
+	v3SpoolCopyBufSize        = 64 * 1024
 )
 
 var v3GearTable = buildV3GearTable()
@@ -88,13 +90,31 @@ type v3PendingBlock struct {
 	codecByte uint8
 	codecImpl codec.Codec
 	compLevel string
+	rawSize   uint32
 	raw       []byte
+}
+
+func (b *v3PendingBlock) rawLen() uint32 {
+	if b.rawSize > 0 {
+		return b.rawSize
+	}
+	return uint32(len(b.raw)) // #nosec G115 -- bounded by V3MaxBlockRawSize
 }
 
 type v3BuildState struct {
 	blocks       []*v3PendingBlock
 	blockIdxByID map[v3BlockKey]uint32
 	machine      uint16
+	probeScratch []byte
+	chunkScratch []byte
+}
+
+func growV3Scratch(buf *[]byte, n int) []byte {
+	if cap(*buf) < n {
+		*buf = make([]byte, n)
+		return *buf
+	}
+	return (*buf)[:n]
 }
 
 func v3FastCDCMasks(avgSize int) (minSize, maxSize int, maskS, maskL uint64) {
@@ -317,12 +337,12 @@ func v3AlignChunksToExecRanges(
 	raw []byte,
 	execRanges []format.V3ExecRange,
 	machine uint16,
-) []format.V3ExecRange {
+) ([]format.V3ExecRange, bool) {
 	return v3SplitOversizedChunks(format.AlignChunksToExecRanges(rawChunks, raw, execRanges, machine))
 }
 
 // v3SplitOversizedChunks guarantees no chunk exceeds V3MaxBlockRawSize even if snapping merged adjacent cuts.
-func v3SplitOversizedChunks(chunks []format.V3ExecRange) []format.V3ExecRange {
+func v3SplitOversizedChunks(chunks []format.V3ExecRange) ([]format.V3ExecRange, bool) {
 	maxBlock := uint64(format.V3MaxBlockRawSize)
 	needSplit := false
 	for _, ch := range chunks {
@@ -332,7 +352,7 @@ func v3SplitOversizedChunks(chunks []format.V3ExecRange) []format.V3ExecRange {
 		}
 	}
 	if !needSplit {
-		return chunks
+		return chunks, false
 	}
 	out := make([]format.V3ExecRange, 0, len(chunks))
 	for _, ch := range chunks {
@@ -346,7 +366,7 @@ func v3SplitOversizedChunks(chunks []format.V3ExecRange) []format.V3ExecRange {
 			out = append(out, format.V3ExecRange{Start: cur, End: ch.End})
 		}
 	}
-	return out
+	return out, true
 }
 
 func v3ExecRangeForChunk(ch format.V3ExecRange, execRanges []format.V3ExecRange, idx *int) (format.V3ExecRange, bool) {
@@ -362,7 +382,11 @@ func v3ExecRangeForChunk(ch format.V3ExecRange, execRanges []format.V3ExecRange,
 	return format.V3ExecRange{}, false
 }
 
-func v3PrepareVariantFilterProbe(raw []byte, disableFilter bool) ([]byte, []format.V3ExecRange, uint16, error) {
+func v3PrepareVariantFilterProbe(
+	raw []byte,
+	disableFilter bool,
+	scratch *[]byte,
+) ([]byte, []format.V3ExecRange, uint16, error) {
 	if disableFilter {
 		return raw, nil, format.V3MachineNone, nil
 	}
@@ -373,7 +397,7 @@ func v3PrepareVariantFilterProbe(raw []byte, disableFilter bool) ([]byte, []form
 	if len(ranges) == 0 || machine == format.V3MachineNone {
 		return raw, nil, machine, nil
 	}
-	probe := make([]byte, len(raw))
+	probe := growV3Scratch(scratch, len(raw))
 	copy(probe, raw)
 	if err := format.ApplyELFFilter(probe, ranges, machine, true); err != nil {
 		return nil, nil, machine, err
@@ -399,7 +423,7 @@ func (s *v3BuildState) ingestVariant(
 		return format.V3VariantMeta{}, err
 	}
 
-	probeImg, execRanges, vMachine, err := v3PrepareVariantFilterProbe(raw, opts.V3DisableELFFilter)
+	probeImg, execRanges, vMachine, err := v3PrepareVariantFilterProbe(raw, opts.V3DisableELFFilter, &s.probeScratch)
 	if err != nil {
 		return format.V3VariantMeta{}, fmt.Errorf("prepare filter probe for %s: %w", normLevel, err)
 	}
@@ -411,7 +435,7 @@ func (s *v3BuildState) ingestVariant(
 	}
 
 	origSum := sha256.Sum256(raw)
-	chunks := v3AlignChunksToExecRanges(v3ChunkVariantData(raw, probeImg, opts.V3AvgChunkSize), raw, execRanges, vMachine)
+	chunks, didSplit := v3AlignChunksToExecRanges(v3ChunkVariantData(raw, probeImg, opts.V3AvgChunkSize), raw, execRanges, vMachine)
 	extents := make([]format.V3Extent, 0, len(chunks))
 	erIdx := 0
 	for _, ch := range chunks {
@@ -420,22 +444,16 @@ func (s *v3BuildState) ingestVariant(
 				format.ErrInvalidV3Extent, normLevel, format.V3MaxExtentsPerVariant)
 		}
 		chunkLen := ch.End - ch.Start
-		chunkData := make([]byte, chunkLen)
-		copy(chunkData, raw[ch.Start:ch.End])
 
-		var (
-			filtered      bool
-			filterBasePos uint32
+		er, inside := v3ExecRangeForChunk(ch, execRanges, &erIdx)
+		candidate, filtered, filterBasePos, extErr := v3ExtractCandidateChunk(
+			raw, probeImg, ch, er, inside, vMachine, didSplit, &s.chunkScratch,
 		)
-		if er, inside := v3ExecRangeForChunk(ch, execRanges, &erIdx); inside && vMachine != format.V3MachineNone {
-			filterBasePos = uint32(ch.Start - er.Start) // #nosec G115 -- deliberate mod-2^32 section offset
-			if err := format.ApplyExtentFilterInPlace(chunkData, vMachine, filterBasePos, true); err != nil {
-				return format.V3VariantMeta{}, fmt.Errorf("filter variant %s extent [%d,%d): %w", normLevel, ch.Start, ch.End, err)
-			}
-			filtered = true
+		if extErr != nil {
+			return format.V3VariantMeta{}, fmt.Errorf("filter variant %s extent [%d,%d): %w", normLevel, ch.Start, ch.End, extErr)
 		}
 
-		blkSum := sha256.Sum256(chunkData)
+		blkSum := sha256.Sum256(candidate)
 		key := v3BlockKey{sha256: blkSum, codec: codecByte}
 		blkIdx, exists := s.blockIdxByID[key]
 		if !exists {
@@ -449,7 +467,8 @@ func (s *v3BuildState) ingestVariant(
 				codecByte: codecByte,
 				codecImpl: c,
 				compLevel: resolvedLevel,
-				raw:       chunkData,
+				rawSize:   uint32(chunkLen), // #nosec G115 -- bounded by V3MaxBlockRawSize
+				raw:       bytes.Clone(candidate),
 			})
 		}
 		extents = append(extents, format.V3Extent{
@@ -622,7 +641,7 @@ func resolveV3BlockWorkers(blocks []*v3PendingBlock, workerLimit int) int {
 		if b.codecImpl != nil {
 			codecName = b.codecImpl.Name()
 		}
-		est := int64(len(b.raw))*packRawPayloadGCFactor + v3BlockEncoderWorkspaceBytes(codecName, b.compLevel)
+		est := int64(b.rawLen())*packRawPayloadGCFactor + v3BlockEncoderWorkspaceBytes(codecName, b.compLevel)
 		if est > worstWorkerBytes {
 			worstWorkerBytes = est
 		}
@@ -659,6 +678,126 @@ func setV3FirstError(mu *sync.Mutex, firstEr *error, err error) {
 	mu.Unlock()
 }
 
+type v3SpoolSpan struct {
+	offset int64
+	size   uint32
+}
+
+type v3CompressedPool struct {
+	mem      [][]byte
+	file     *os.File
+	path     string
+	spans    []v3SpoolSpan
+	sizes    []uint32
+	writeMu  sync.Mutex
+	writeOff int64
+	closed   bool
+}
+
+func newV3CompressedPool(useSpool bool, spoolDir string, blockCount int) (*v3CompressedPool, error) {
+	if !useSpool {
+		return &v3CompressedPool{
+			mem:   make([][]byte, blockCount),
+			sizes: make([]uint32, blockCount),
+		}, nil
+	}
+	f, err := os.CreateTemp(spoolDir, ".microfat-v3-spool-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("creating v3 spool file: %w", err)
+	}
+	return &v3CompressedPool{
+		file:  f,
+		path:  f.Name(),
+		spans: make([]v3SpoolSpan, blockCount),
+		sizes: make([]uint32, blockCount),
+	}, nil
+}
+
+func (p *v3CompressedPool) store(idx int, data []byte) error {
+	size := uint32(len(data)) // #nosec G115 -- compressed block size bounded
+	p.sizes[idx] = size
+	if p.file == nil {
+		p.mem[idx] = data
+		return nil
+	}
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	off := p.writeOff
+	if len(data) > 0 {
+		n, err := p.file.Write(data)
+		if err != nil {
+			return fmt.Errorf("spooling compressed block %d: %w", idx, err)
+		}
+		if n != len(data) {
+			return fmt.Errorf("spooling compressed block %d: short write (%d of %d)", idx, n, len(data))
+		}
+		p.writeOff += int64(n)
+	}
+	p.spans[idx] = v3SpoolSpan{offset: off, size: size}
+	return nil
+}
+
+func (p *v3CompressedPool) writeBlocksTo(w io.Writer) error {
+	if p == nil {
+		return nil
+	}
+	if p.file == nil {
+		for i, cBytes := range p.mem {
+			if _, err := w.Write(cBytes); err != nil {
+				return fmt.Errorf("writing compressed block %d: %w", i, err)
+			}
+		}
+		return nil
+	}
+	copyBuf := make([]byte, v3SpoolCopyBufSize)
+	for i, sp := range p.spans {
+		if sp.size == 0 {
+			continue
+		}
+		sr := io.NewSectionReader(p.file, sp.offset, int64(sp.size))
+		n, err := io.CopyBuffer(w, sr, copyBuf)
+		if err != nil {
+			return fmt.Errorf("writing spooled compressed block %d: %w", i, err)
+		}
+		if n != int64(sp.size) {
+			return fmt.Errorf("writing spooled compressed block %d: short copy (%d of %d)", i, n, sp.size)
+		}
+	}
+	return nil
+}
+
+func (p *v3CompressedPool) Close() error {
+	if p == nil || p.closed {
+		return nil
+	}
+	p.closed = true
+	p.mem = nil
+	var errs []error
+	if p.file != nil {
+		if err := p.file.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		p.file = nil
+	}
+	if p.path != "" {
+		if err := os.Remove(p.path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		p.path = ""
+	}
+	return errors.Join(errs...)
+}
+
+func v3SpoolDir(opts *Options) string {
+	if opts != nil && strings.TrimSpace(opts.OutputPath) != "" {
+		dir := filepath.Dir(opts.OutputPath)
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
 func encodeV3Block(
 	blk *v3PendingBlock,
 	idx int,
@@ -666,6 +805,8 @@ func encodeV3Block(
 	maxBlockBytes int,
 	zstdEncs map[string]*codec.ZstdBlockEncoder,
 	scratch *bytes.Buffer,
+	zstdScratch *[]byte,
+	reuseOutput bool,
 ) ([]byte, error) {
 	if blk.codecByte == format.V3CodecZstd {
 		if _, isZstd := blk.codecImpl.(*codec.ZstdCodec); isZstd {
@@ -678,7 +819,18 @@ func encodeV3Block(
 				}
 				zstdEncs[blk.compLevel] = enc
 			}
-			dst := make([]byte, 0, len(blk.raw)/v3EncodeCapDivisor+v3EncodeCapOverhead)
+			needCap := len(blk.raw)/v3EncodeCapDivisor + v3EncodeCapOverhead
+			if reuseOutput && zstdScratch != nil {
+				if cap(*zstdScratch) < needCap {
+					*zstdScratch = make([]byte, 0, needCap)
+				} else {
+					*zstdScratch = (*zstdScratch)[:0]
+				}
+				out := enc.Encode(*zstdScratch, blk.raw)
+				*zstdScratch = out[:0]
+				return out, nil
+			}
+			dst := make([]byte, 0, needCap)
 			return enc.Encode(dst, blk.raw), nil
 		}
 	}
@@ -697,6 +849,9 @@ func encodeV3Block(
 	if err != nil {
 		return nil, fmt.Errorf("compressing block %d: %w", idx, err)
 	}
+	if reuseOutput {
+		return scratch.Bytes(), nil
+	}
 	out := make([]byte, scratch.Len())
 	copy(out, scratch.Bytes())
 	return out, nil
@@ -712,20 +867,43 @@ func compressV3BlocksWithBudget(
 	workerLimit int,
 	tracker *spoolBudgetTracker,
 ) ([][]byte, int64, int, error) {
-	compressed := make([][]byte, len(blocks))
+	pool, totalBytes, workers, err := compressV3BlocksToPool(blocks, dict, workerLimit, tracker, false, "", false)
+	if err != nil {
+		return nil, 0, workers, err
+	}
+	return pool.mem, totalBytes, workers, nil
+}
+
+func compressV3BlocksToPool(
+	blocks []*v3PendingBlock,
+	dict []byte,
+	workerLimit int,
+	tracker *spoolBudgetTracker,
+	useSpool bool,
+	spoolDir string,
+	releaseRaw bool,
+) (*v3CompressedPool, int64, int, error) {
+	pool, err := newV3CompressedPool(useSpool, spoolDir, len(blocks))
+	if err != nil {
+		return nil, 0, 1, err
+	}
 	if len(blocks) == 0 {
-		return compressed, 0, 1, nil
+		return pool, 0, 1, nil
 	}
 	if tracker != nil {
 		if used := tracker.used.Load(); used > tracker.limit {
+			_ = pool.Close()
 			return nil, 0, 1, fmt.Errorf("%w: staged bytes %d exceed limit %d", ErrSpoolBudgetExceeded, used, tracker.limit)
 		}
 	}
 	workers := resolveV3BlockWorkers(blocks, workerLimit)
 	maxBlockBytes := 0
 	for _, blk := range blocks {
-		if len(blk.raw) > maxBlockBytes {
-			maxBlockBytes = len(blk.raw)
+		if blk.rawSize == 0 && len(blk.raw) > 0 {
+			blk.rawSize = uint32(len(blk.raw)) // #nosec G115 -- bounded by V3MaxBlockRawSize
+		}
+		if rawLen := int(blk.rawLen()); rawLen > maxBlockBytes {
+			maxBlockBytes = rawLen
 		}
 	}
 
@@ -737,54 +915,112 @@ func compressV3BlocksWithBudget(
 	)
 	for range workers {
 		wg.Go(func() {
-			var scratch bytes.Buffer
-			zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
-			defer func() {
-				for _, enc := range zstdEncs {
-					_ = enc.Close()
-				}
-			}()
-			for {
-				mu.Lock()
-				if firstEr == nil && tracker != nil {
-					if used := tracker.used.Load(); used > tracker.limit {
-						firstEr = fmt.Errorf("%w: staged bytes %d exceed limit %d", ErrSpoolBudgetExceeded, used, tracker.limit)
-					}
-				}
-				idx := int(nextIdx)
-				if firstEr == nil && idx < len(blocks) {
-					nextIdx++
-				} else {
-					idx = -1
-				}
-				mu.Unlock()
-				if idx < 0 {
-					return
-				}
-
-				out, err := encodeV3Block(blocks[idx], idx, dict, maxBlockBytes, zstdEncs, &scratch)
-				if err != nil {
-					setV3FirstError(&mu, &firstEr, err)
-					return
-				}
-				if err := recordV3SpoolBytes(tracker, len(out)); err != nil {
-					setV3FirstError(&mu, &firstEr, err)
-					return
-				}
-				compressed[idx] = out
-			}
+			runV3CompressWorker(
+				blocks, dict, maxBlockBytes, tracker, useSpool, releaseRaw, pool,
+				&nextIdx, &mu, &firstEr,
+			)
 		})
 	}
 	wg.Wait()
 	if firstEr != nil {
+		_ = pool.Close()
 		return nil, 0, workers, firstEr
 	}
 
 	var totalBytes int64
-	for _, c := range compressed {
-		totalBytes += int64(len(c))
+	for _, sz := range pool.sizes {
+		totalBytes += int64(sz)
 	}
-	return compressed, totalBytes, workers, nil
+	return pool, totalBytes, workers, nil
+}
+
+func runV3CompressWorker(
+	blocks []*v3PendingBlock,
+	dict []byte,
+	maxBlockBytes int,
+	tracker *spoolBudgetTracker,
+	useSpool bool,
+	releaseRaw bool,
+	pool *v3CompressedPool,
+	nextIdx *uint32,
+	mu *sync.Mutex,
+	firstEr *error,
+) {
+	var (
+		scratch     bytes.Buffer
+		zstdScratch []byte
+	)
+	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	defer func() {
+		for _, enc := range zstdEncs {
+			_ = enc.Close()
+		}
+	}()
+	for {
+		mu.Lock()
+		if *firstEr == nil && tracker != nil {
+			if used := tracker.used.Load(); used > tracker.limit {
+				*firstEr = fmt.Errorf("%w: staged bytes %d exceed limit %d", ErrSpoolBudgetExceeded, used, tracker.limit)
+			}
+		}
+		idx := int(*nextIdx)
+		if *firstEr == nil && idx < len(blocks) {
+			*nextIdx++
+		} else {
+			idx = -1
+		}
+		mu.Unlock()
+		if idx < 0 {
+			return
+		}
+
+		out, encErr := encodeV3Block(blocks[idx], idx, dict, maxBlockBytes, zstdEncs, &scratch, &zstdScratch, useSpool)
+		if encErr != nil {
+			setV3FirstError(mu, firstEr, encErr)
+			return
+		}
+		if bErr := recordV3SpoolBytes(tracker, len(out)); bErr != nil {
+			setV3FirstError(mu, firstEr, bErr)
+			return
+		}
+		if sErr := pool.store(idx, out); sErr != nil {
+			setV3FirstError(mu, firstEr, sErr)
+			return
+		}
+		if releaseRaw {
+			blocks[idx].raw = nil
+		}
+	}
+}
+
+func v3ExtractCandidateChunk(
+	raw, probeImg []byte,
+	ch, er format.V3ExecRange,
+	inside bool,
+	vMachine uint16,
+	didSplit bool,
+	chunkScratch *[]byte,
+) (candidate []byte, filtered bool, filterBasePos uint32, err error) {
+	if !inside || vMachine == format.V3MachineNone {
+		return raw[ch.Start:ch.End], false, 0, nil
+	}
+	filterBasePos = uint32(ch.Start - er.Start) // #nosec G115 -- deliberate mod-2^32 section offset
+	if !didSplit {
+		// AlignChunksToExecRanges snapped cuts at instruction boundaries within er, so
+		// probeImg[ch.Start:ch.End] matches ApplyExtentFilterInPlace from filterBasePos.
+		return probeImg[ch.Start:ch.End], true, filterBasePos, nil
+	}
+	chunkSize := ch.End - ch.Start
+	if chunkSize > uint64(format.V3MaxBlockRawSize) {
+		return nil, false, 0, fmt.Errorf("%w: chunk size %d exceeds %d",
+			format.ErrInvalidV3Block, chunkSize, format.V3MaxBlockRawSize)
+	}
+	candidate = growV3Scratch(chunkScratch, int(chunkSize)) // #nosec G115 -- bounded by V3MaxBlockRawSize above
+	copy(candidate, raw[ch.Start:ch.End])
+	if fErr := format.ApplyExtentFilterInPlace(candidate, vMachine, filterBasePos, true); fErr != nil {
+		return nil, false, 0, fErr
+	}
+	return candidate, true, filterBasePos, nil
 }
 
 func buildV3IndexFromCompressed(
@@ -794,7 +1030,7 @@ func buildV3IndexFromCompressed(
 	opts *Options,
 	dict []byte,
 	blocks []*v3PendingBlock,
-	compressed [][]byte,
+	compSizes []uint32,
 	variants []format.V3VariantMeta,
 ) (*format.V3Index, int64, error) {
 	v3Idx := &format.V3Index{
@@ -823,15 +1059,15 @@ func buildV3IndexFromCompressed(
 	}
 
 	for i, blk := range blocks {
-		compLen := int64(len(compressed[i]))
+		compLen := int64(compSizes[i])
 		nextOff, err := advanceLayoutOffset(curOff, compLen)
 		if err != nil {
 			return nil, 0, err
 		}
 		v3Idx.Blocks[i] = format.V3BlockMeta{
-			Offset:         uint64(curOff),       // #nosec G115 -- curOff > 0
-			CompressedSize: uint32(compLen),      // #nosec G115 -- bounded compressed block
-			RawSize:        uint32(len(blk.raw)), // #nosec G115 -- bounded by V3MaxBlockRawSize
+			Offset:         uint64(curOff), // #nosec G115 -- curOff > 0
+			CompressedSize: compSizes[i],
+			RawSize:        blk.rawLen(),
 			Codec:          blk.codecByte,
 			SHA256:         blk.sha256,
 		}
@@ -857,20 +1093,23 @@ func packV3(opts *Options, levels []string, createdUnix int64) (*format.Index, e
 		}
 		variants = append(variants, meta)
 	}
+	state.probeScratch = nil
+	state.chunkScratch = nil
 
 	candidateDict, err := trainV3SharedDictionary(state.blocks, levels, opts)
 	if err != nil {
 		return nil, err
 	}
 
-	chosenDict, chosenCompressed, err := selectV3ProfitableBlocks(
+	chosenDict, chosenPool, err := selectV3ProfitableBlocks(
 		state, candidateDict, createdUnix, opts, variants,
 	)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = chosenPool.Close() }()
 
-	return writeV3FatBinaryFile(opts, state.machine, createdUnix, chosenDict, state.blocks, chosenCompressed, variants)
+	return writeV3FatBinaryFile(opts, state.machine, createdUnix, chosenDict, state.blocks, chosenPool, variants)
 }
 
 func selectV3ProfitableBlocks(
@@ -879,7 +1118,7 @@ func selectV3ProfitableBlocks(
 	createdUnix int64,
 	opts *Options,
 	variants []format.V3VariantMeta,
-) ([]byte, [][]byte, error) {
+) ([]byte, *v3CompressedPool, error) {
 	chosenDict := candidateDict
 	if !v3HasZstdBlock(state.blocks) {
 		chosenDict = nil
@@ -890,8 +1129,11 @@ func selectV3ProfitableBlocks(
 			return nil, nil, err
 		}
 	}
-	chosenCompressed, payloadBytes, workersUsed, err := compressV3BlocksWithBudget(
-		state.blocks, chosenDict, opts.VariantWorkerLimit, tracker,
+
+	useProfitableGate := !opts.EnableDict && (opts.DictProfitable || isSizeProfile(opts.Profile))
+	spoolPass1 := useProfitableGate && len(chosenDict) > 0
+	chosenPool, payloadBytes, workersUsed, err := compressV3BlocksToPool(
+		state.blocks, chosenDict, opts.VariantWorkerLimit, tracker, spoolPass1, v3SpoolDir(opts), !spoolPass1,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -899,43 +1141,65 @@ func selectV3ProfitableBlocks(
 	if opts.VariantWorkers != nil {
 		opts.VariantWorkers(workersUsed)
 	}
-
-	useProfitableGate := !opts.EnableDict && (opts.DictProfitable || isSizeProfile(opts.Profile))
-	if useProfitableGate && len(chosenDict) > 0 {
-		noDictCompressed, noDictBytes, _, noErr := compressV3BlocksWithBudget(
-			state.blocks, nil, opts.VariantWorkerLimit, tracker,
-		)
-		if noErr != nil {
-			return nil, nil, noErr
-		}
-		withDictIdx, _, wErr := buildV3IndexFromCompressed(
-			v3ProfitabilityProbeOffset, createdUnix, state.machine, opts, chosenDict, state.blocks, chosenCompressed, variants,
-		)
-		if wErr != nil {
-			return nil, nil, wErr
-		}
-		withoutDictIdx, _, nErr := buildV3IndexFromCompressed(
-			v3ProfitabilityProbeOffset, createdUnix, state.machine, opts, nil, state.blocks, noDictCompressed, variants,
-		)
-		if nErr != nil {
-			return nil, nil, nErr
-		}
-		withDictWire, wMErr := format.MarshalV3Index(withDictIdx)
-		if wMErr != nil {
-			return nil, nil, wMErr
-		}
-		withoutDictWire, nMErr := format.MarshalV3Index(withoutDictIdx)
-		if nMErr != nil {
-			return nil, nil, nMErr
-		}
-		withDictTotal := int64(len(chosenDict)) + payloadBytes + int64(len(withDictWire))
-		withoutDictTotal := noDictBytes + int64(len(withoutDictWire))
-		if withDictTotal >= withoutDictTotal {
-			chosenDict = nil
-			chosenCompressed = noDictCompressed
-		}
+	if !spoolPass1 {
+		return chosenDict, chosenPool, nil
 	}
-	return chosenDict, chosenCompressed, nil
+
+	dictWins, noDictPool, cmpErr := evaluateV3DictProfitability(
+		state, createdUnix, opts, variants, tracker, chosenDict, chosenPool.sizes, payloadBytes,
+	)
+	if cmpErr != nil {
+		_ = chosenPool.Close()
+		_ = noDictPool.Close()
+		return nil, nil, cmpErr
+	}
+	if !dictWins {
+		_ = chosenPool.Close()
+		return nil, noDictPool, nil
+	}
+	_ = noDictPool.Close()
+	return chosenDict, chosenPool, nil
+}
+
+func evaluateV3DictProfitability(
+	state *v3BuildState,
+	createdUnix int64,
+	opts *Options,
+	variants []format.V3VariantMeta,
+	tracker *spoolBudgetTracker,
+	chosenDict []byte,
+	withDictSizes []uint32,
+	withDictPayloadBytes int64,
+) (dictWins bool, noDictPool *v3CompressedPool, err error) {
+	noDictPool, noDictBytes, _, noErr := compressV3BlocksToPool(
+		state.blocks, nil, opts.VariantWorkerLimit, tracker, false, "", true,
+	)
+	if noErr != nil {
+		return false, nil, noErr
+	}
+	withDictIdx, _, wErr := buildV3IndexFromCompressed(
+		v3ProfitabilityProbeOffset, createdUnix, state.machine, opts, chosenDict, state.blocks, withDictSizes, variants,
+	)
+	if wErr != nil {
+		return false, noDictPool, wErr
+	}
+	withoutDictIdx, _, nErr := buildV3IndexFromCompressed(
+		v3ProfitabilityProbeOffset, createdUnix, state.machine, opts, nil, state.blocks, noDictPool.sizes, variants,
+	)
+	if nErr != nil {
+		return false, noDictPool, nErr
+	}
+	withDictWire, wMErr := format.MarshalV3Index(withDictIdx)
+	if wMErr != nil {
+		return false, noDictPool, wMErr
+	}
+	withoutDictWire, nMErr := format.MarshalV3Index(withoutDictIdx)
+	if nMErr != nil {
+		return false, noDictPool, nMErr
+	}
+	withDictTotal := int64(len(chosenDict)) + withDictPayloadBytes + int64(len(withDictWire))
+	withoutDictTotal := noDictBytes + int64(len(withoutDictWire))
+	return withDictTotal < withoutDictTotal, noDictPool, nil
 }
 
 func writeV3FatBinaryFile(
@@ -944,7 +1208,7 @@ func writeV3FatBinaryFile(
 	createdUnix int64,
 	chosenDict []byte,
 	blocks []*v3PendingBlock,
-	chosenCompressed [][]byte,
+	chosenPool *v3CompressedPool,
 	variants []format.V3VariantMeta,
 ) (*format.Index, error) {
 	if !v3HasZstdBlock(blocks) {
@@ -970,14 +1234,12 @@ func writeV3FatBinaryFile(
 			return nil, fmt.Errorf("writing shared dictionary: %w", err)
 		}
 	}
-	for i, cBytes := range chosenCompressed {
-		if _, err := tmpFile.Write(cBytes); err != nil {
-			return nil, fmt.Errorf("writing compressed block %d: %w", i, err)
-		}
+	if err := chosenPool.writeBlocksTo(tmpFile); err != nil {
+		return nil, err
 	}
 
 	v3Idx, currentOffset, err := buildV3IndexFromCompressed(
-		stubSize, createdUnix, machine, opts, chosenDict, blocks, chosenCompressed, variants,
+		stubSize, createdUnix, machine, opts, chosenDict, blocks, chosenPool.sizes, variants,
 	)
 	if err != nil {
 		return nil, err

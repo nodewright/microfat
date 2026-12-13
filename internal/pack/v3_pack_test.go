@@ -479,7 +479,8 @@ func TestPackV3EdgeCasesAndErrors(t *testing.T) {
 
 	// 2. v3SplitOversizedChunks splits oversized chunk deterministically.
 	oversized := uint64(format.V3MaxBlockRawSize)*2 + 123
-	split := v3SplitOversizedChunks([]format.V3ExecRange{{Start: 0, End: oversized}})
+	split, didSplit := v3SplitOversizedChunks([]format.V3ExecRange{{Start: 0, End: oversized}})
+	assert.True(t, didSplit)
 	require.Len(t, split, 3)
 	assert.Equal(t, format.V3ExecRange{Start: 0, End: uint64(format.V3MaxBlockRawSize)}, split[0])
 	assert.Equal(t, uint64(123), split[2].End-split[2].Start)
@@ -685,7 +686,7 @@ func TestPackV3EdgeCasesAndErrors(t *testing.T) {
 	_, _, err = buildV3IndexFromCompressed(
 		math.MaxInt64-1, 0, 0, &unprofOpts, nil,
 		[]*v3PendingBlock{{codecImpl: codec.NewZstdCodec(), raw: []byte("a")}},
-		[][]byte{[]byte("abcd")}, nil,
+		[]uint32{4}, nil,
 	)
 	require.Error(t, err)
 
@@ -746,13 +747,16 @@ func TestPackV3EdgeCasesAndErrors(t *testing.T) {
 	assert.Nil(t, tinyDict)
 
 	// - selectV3ProfitableBlocks propagates first-pass compression failure cleanly
-	_, _, err = selectV3ProfitableBlocks(&v3BuildState{
+	_, errPool, err := selectV3ProfitableBlocks(&v3BuildState{
 		blocks: []*v3PendingBlock{{
 			codecByte: format.V3CodecLZ4,
 			codecImpl: stubErrCodec{name: codec.AlgorithmLZ4, err: errors.New("pass1 boom")},
 			raw:       []byte("ab"),
 		}},
 	}, nil, 0, &unprofOpts, nil)
+	if errPool != nil {
+		_ = errPool.Close()
+	}
 	require.Error(t, err)
 
 	// - packV3 EnableDict=true with single variant surfaces dictionary training error
@@ -850,7 +854,10 @@ func TestCompressV3BlocksStopsMidStreamOnSpoolBudget(t *testing.T) {
 		opts.VariantWorkerLimit = 1
 		opts.MaxSpoolBytes = tightBudget
 
-		_, _, err := selectV3ProfitableBlocks(&v3BuildState{blocks: blocks}, nil, 0, &opts, nil)
+		_, abortPool, err := selectV3ProfitableBlocks(&v3BuildState{blocks: blocks}, nil, 0, &opts, nil)
+		if abortPool != nil {
+			_ = abortPool.Close()
+		}
 		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
 		assert.Equal(t, int32(1), cc.compressCalls.Load(), "subsequent blocks must not be compressed after budget exceeded")
 	})
@@ -1001,9 +1008,12 @@ func TestPackV3SkipsDeadDictForNonZstdAndSingleVariantSizeProfile(t *testing.T) 
 
 		// Defense-in-depth: selectV3ProfitableBlocks strips candidateDict when no blocks use Zstd.
 		cc := &v3CountingCodec{name: codec.AlgorithmLZ4}
-		chosenDict, _, err := selectV3ProfitableBlocks(&v3BuildState{
+		chosenDict, nonZstdPool, err := selectV3ProfitableBlocks(&v3BuildState{
 			blocks: []*v3PendingBlock{{codecByte: format.V3CodecLZ4, codecImpl: cc, raw: []byte("lz4-only")}},
 		}, []byte("stale-dict"), 0, &Options{DictProfitable: true}, nil)
+		if nonZstdPool != nil {
+			defer func() { _ = nonZstdPool.Close() }()
+		}
 		require.NoError(t, err)
 		assert.Nil(t, chosenDict)
 		assert.Equal(t, int32(1), cc.compressCalls.Load())
@@ -1083,4 +1093,532 @@ func TestPackV3RejectsLegacyGoStub(t *testing.T) {
 			assert.Equal(t, format.FormatVersion2, idx.Version)
 		})
 	}
+}
+
+func makeBenchmarkVariantELF(sharedCode, variantTail []byte, execOff uint64) []byte {
+	const (
+		ehdrSize = 64
+		shdrSize = 64
+	)
+	execSize := uint64(len(sharedCode))
+	tailOff := execOff + execSize
+	totalSize := int(tailOff) + len(variantTail)
+	shoff := ehdrSize
+	elfBuf := makeSyntheticELFWithExecSections(elf.EM_X86_64, totalSize, []struct{ off, size uint64 }{
+		{off: execOff, size: execSize},
+	})
+	_ = shdrSize
+	_ = shoff
+	copy(elfBuf[execOff:tailOff], sharedCode)
+	copy(elfBuf[tailOff:], variantTail)
+	return elfBuf
+}
+
+func BenchmarkPackV3(b *testing.B) {
+	const (
+		benchExecOff      = 4096
+		benchExecSize     = 768 * 1024
+		benchTailSize     = 256 * 1024
+		benchAvgChunk     = 32 * 1024
+		benchWordStep     = 8
+		benchE8Stride     = 17
+		benchCallInsnLen  = 5
+		benchByteMask     = 0xFF
+		benchVariantCount = 4
+		benchDictSize     = 8 * 1024
+		benchDirPerm      = 0o750
+		benchFilePerm     = 0o600
+		benchLCGMult      = uint64(6364136223846793005)
+		benchLCGInc       = uint64(1442695040888963407)
+		benchLineWidth    = 64
+		benchCharMod      = 26
+		benchCallOp       = byte(0xE8)
+		benchVariantMult  = uint64(0x9e3779b97f4a7c15)
+	)
+
+	work := b.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	if err := os.WriteFile(stubPath, []byte("STUB"), benchDirPerm); err != nil {
+		b.Fatal(err)
+	}
+
+	sharedCode := make([]byte, benchExecSize)
+	state := uint64(1)
+	for i := 0; i < len(sharedCode); i += benchWordStep {
+		state = state*benchLCGMult + benchLCGInc
+		for k := 0; k < benchWordStep && i+k < len(sharedCode); k++ {
+			sharedCode[i+k] = byte((state >> (uint(k) * 8)) & benchByteMask)
+		}
+	}
+	for i := 0; i+benchCallInsnLen < len(sharedCode); i += benchE8Stride {
+		sharedCode[i] = benchCallOp
+	}
+
+	variants := make(map[string]string, benchVariantCount)
+	for vIdx, lvl := range []string{"v1", "v2", "v3", "v4"} {
+		tail := make([]byte, benchTailSize)
+		vState := uint64(vIdx+1) * benchVariantMult
+		for i := range tail {
+			if i%benchLineWidth == 0 {
+				vState = vState*benchLCGMult + benchLCGInc
+			}
+			tail[i] = byte('a' + (uint(vState)+uint(i))%benchCharMod)
+		}
+		img := makeBenchmarkVariantELF(sharedCode, tail, benchExecOff)
+		vp := filepath.Join(work, lvl)
+		if err := os.WriteFile(vp, img, benchFilePerm); err != nil {
+			b.Fatal(err)
+		}
+		variants[lvl] = vp
+	}
+
+	defaultProfile := DefaultOptions().Profile
+	for _, tc := range []struct {
+		name           string
+		profile        string
+		dictProfitable bool
+	}{
+		{name: "default_single_pass", profile: defaultProfile, dictProfitable: false},
+		{name: "size_profitability_gate", profile: codec.ProfileSize, dictProfitable: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			outPath := filepath.Join(work, tc.name+".fat")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				opts := DefaultOptions()
+				opts.StubPath = stubPath
+				opts.OutputPath = outPath
+				opts.Variants = variants
+				opts.FormatVersion = format.FormatVersion3
+				opts.V3AvgChunkSize = benchAvgChunk
+				opts.Profile = tc.profile
+				opts.DictProfitable = tc.dictProfitable
+				opts.DictSize = benchDictSize
+				opts.SkipELFValidation = true
+				if _, err := Pack(opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func assertNoV3SpoolFiles(t *testing.T, dir string) {
+	t.Helper()
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".microfat-v3-spool-*.tmp"))
+	require.NoError(t, err)
+	assert.Empty(t, leftovers, "unexpected leftover v3 spool files in %s", dir)
+}
+
+func TestPackV3DeterminismAndSpoolCleanup(t *testing.T) {
+	t.Setenv(SourceDateEpochEnv, "1700000000")
+	epochPtr, err := ParseSourceDateEpoch()
+	require.NoError(t, err)
+	require.NotNil(t, epochPtr)
+
+	const (
+		symbolRows      = 3000
+		detDictSize     = 16 * 1024
+		incompExecOff   = 4096
+		incompExecSize  = 24 * 1024
+		incompTailSize  = 20 * 1024
+		incompFileMode  = 0o600
+		tightBudgetCap  = 200
+		lcgMult         = uint64(6364136223846793005)
+		lcgInc          = uint64(1442695040888963407)
+		wordBytes       = 8
+		byteMask        = 0xFF
+		variantCountTwo = 2
+	)
+
+	t.Run("dict_wins_deterministic_and_cleans_spool", func(t *testing.T) {
+		const (
+			vocabTokens       = 96
+			vocabTokenLen     = 64
+			payloadTokenDraws = 1024 // 64 KiB per variant built from shared 6 KiB token pool
+			alphabet          = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+			alphabetMask      = 63
+			dictWinSize       = 8 * 1024
+			variantCountFour  = 4
+		)
+
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+
+		// Build a 6 KiB random token pool that fits inside an 8 KiB shared dictionary while
+		// giving each variant distinct blocks with repeated cross-block matches only via the dict.
+		tokens := make([][]byte, vocabTokens)
+		st := uint64(0x123456789abcdef0)
+		for i := range vocabTokens {
+			tok := make([]byte, vocabTokenLen)
+			for j := range vocabTokenLen {
+				st = st*lcgMult + lcgInc
+				tok[j] = alphabet[int(st>>58)&alphabetMask]
+			}
+			tokens[i] = tok
+		}
+
+		variants := make(map[string]string, variantCountFour)
+		origPayloads := make(map[string][]byte, variantCountFour)
+		for vIdx, lvl := range []string{"v1", "v2", "v3", "v4"} {
+			buf := makeSyntheticELFWithExecSections(elf.EM_X86_64, 128, nil)
+			var payload bytes.Buffer
+			payload.Write(buf)
+			vState := uint64(vIdx+1) * lcgMult
+			for range payloadTokenDraws {
+				vState = vState*lcgMult + lcgInc
+				payload.Write(tokens[int(vState>>32)%vocabTokens])
+			}
+			full := payload.Bytes()
+			origPayloads[lvl] = full
+			vp := filepath.Join(work, lvl)
+			require.NoError(t, os.WriteFile(vp, full, defaultFileMode))
+			variants[lvl] = vp
+		}
+
+		outDir := t.TempDir()
+		runOnce := func(name string) ([]byte, *format.Index) {
+			opts := DefaultOptions()
+			opts.StubPath = stubPath
+			opts.OutputPath = filepath.Join(outDir, name)
+			opts.Variants = variants
+			opts.FormatVersion = format.FormatVersion3
+			opts.V3AvgChunkSize = v3MinChunkFloor
+			opts.Profile = codec.ProfileSize
+			opts.DictProfitable = true
+			opts.DictSize = dictWinSize
+			opts.CreatedUnix = epochPtr
+			opts.SkipELFValidation = true
+			idx, err := Pack(opts)
+			require.NoError(t, err)
+			b, err := os.ReadFile(opts.OutputPath)
+			require.NoError(t, err)
+			return b, idx
+		}
+
+		fat1, idx1 := runOnce("det1.fat")
+		fat2, idx2 := runOnce("det2.fat")
+		assert.Equal(t, fat1, fat2)
+		assert.Positive(t, idx1.DictionarySize)
+		assert.Equal(t, idx1.DictionarySize, idx2.DictionarySize)
+
+		_, vResults, err := VerifyBinary(bytes.NewReader(fat1), int64(len(fat1)))
+		require.NoError(t, err)
+		assert.Len(t, vResults, len(variants))
+		for lvl, want := range origPayloads {
+			_, _, got, extErr := ExtractVariantBytes(bytes.NewReader(fat1), int64(len(fat1)), lvl)
+			require.NoError(t, extErr)
+			assert.Equal(t, want, got)
+		}
+		assertNoV3SpoolFiles(t, outDir)
+	})
+
+	t.Run("no_dict_wins_deterministic_and_cleans_spool", func(t *testing.T) {
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+
+		variants := make(map[string]string, variantCountTwo)
+		fillEnd := incompExecOff + incompExecSize + incompTailSize
+		for idx, lvl := range []string{"v1", "v2"} {
+			buf := makeSyntheticELFWithExecSections(elf.EM_X86_64, fillEnd, []struct{ off, size uint64 }{
+				{off: incompExecOff, size: incompExecSize},
+			})
+			st := uint64(idx+1) * lcgMult
+			for p := incompExecOff; p+wordBytes <= fillEnd; p += wordBytes {
+				st = st*lcgMult + lcgInc
+				for k := range wordBytes {
+					buf[p+k] = byte((st >> (uint(k) * 8)) & byteMask)
+				}
+			}
+			vp := filepath.Join(work, lvl)
+			require.NoError(t, os.WriteFile(vp, buf, incompFileMode))
+			variants[lvl] = vp
+		}
+
+		outDir := t.TempDir()
+		packNoDict := func(name string) ([]byte, *format.Index) {
+			opts := DefaultOptions()
+			opts.StubPath = stubPath
+			opts.OutputPath = filepath.Join(outDir, name)
+			opts.Variants = variants
+			opts.FormatVersion = format.FormatVersion3
+			opts.V3AvgChunkSize = v3MinChunkFloor
+			opts.Profile = codec.ProfileSize
+			opts.DictProfitable = true
+			opts.DictSize = detDictSize / variantCountTwo
+			opts.CreatedUnix = epochPtr
+			opts.SkipELFValidation = true
+			idx, err := Pack(opts)
+			require.NoError(t, err)
+			rawFat, err := os.ReadFile(opts.OutputPath)
+			require.NoError(t, err)
+			return rawFat, idx
+		}
+
+		fat1, idx1 := packNoDict("nd1.fat")
+		fat2, idx2 := packNoDict("nd2.fat")
+		assert.Equal(t, fat1, fat2)
+		assert.Zero(t, idx1.DictionarySize)
+		assert.Zero(t, idx2.DictionarySize)
+		_, _, err := VerifyBinary(bytes.NewReader(fat1), int64(len(fat1)))
+		require.NoError(t, err)
+		assertNoV3SpoolFiles(t, outDir)
+	})
+
+	t.Run("spool_budget_error_cleans_spool", func(t *testing.T) {
+		stubPath, variants := netPositiveVariantSet(t)
+		var sym bytes.Buffer
+		for i := range symbolRows {
+			_, err := sym.WriteString("microfat_v3_budget_cleanup_" + strconv.Itoa(i) + "\n")
+			require.NoError(t, err)
+		}
+		for _, vp := range variants {
+			raw, err := os.ReadFile(vp)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(vp, append(raw, sym.Bytes()...), defaultFileMode))
+		}
+
+		outDir := t.TempDir()
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(outDir, "fail.fat")
+		opts.Variants = variants
+		opts.FormatVersion = format.FormatVersion3
+		opts.V3AvgChunkSize = v3MinChunkFloor
+		opts.Profile = codec.ProfileSize
+		opts.DictProfitable = true
+		opts.DictSize = detDictSize
+		opts.MaxSpoolBytes = tightBudgetCap
+		opts.SkipELFValidation = true
+		_, err := Pack(opts)
+		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+		assertNoV3SpoolFiles(t, outDir)
+	})
+}
+
+func TestPackV3ProbeFilterEquivalenceAndDidSplit(t *testing.T) {
+	t.Parallel()
+
+	const (
+		execOff       = 4096
+		execLenX86    = 40 * 1024
+		execLenARM    = 36 * 1024
+		oversizedLen  = int(format.V3MaxBlockRawSize) + 128*1024
+		e8Stride      = 13
+		e8Opcode      = byte(0xE8)
+		armBLWord     = uint32(0x94000010)
+		insnWordBytes = 4
+		armFileAlign  = 8
+	)
+
+	// 1-2. Verify growV3Scratch reuses probeScratch across variants without reallocating on <= size,
+	// and verify probeImg slice (didSplit=false) matches independent ApplyExtentFilterInPlace on both ISAs.
+	verifyVariantProbe := func(name string, raw, probe []byte, ranges []format.V3ExecRange, machine uint16) {
+		chunks, didSplit := v3AlignChunksToExecRanges(v3ChunkVariantData(raw, probe, v3MinChunkFloor), raw, ranges, machine)
+		require.False(t, didSplit, name)
+		erIdx := 0
+		var chunkScratch []byte
+		for _, ch := range chunks {
+			er, inside := v3ExecRangeForChunk(ch, ranges, &erIdx)
+			cand, filtered, basePos, cErr := v3ExtractCandidateChunk(
+				raw, probe, ch, er, inside, machine, didSplit, &chunkScratch,
+			)
+			require.NoError(t, cErr, name)
+			if !inside {
+				assert.False(t, filtered, name)
+				assert.Equal(t, raw[ch.Start:ch.End], cand, name)
+				continue
+			}
+			assert.True(t, filtered, name)
+			manual := bytes.Clone(raw[ch.Start:ch.End])
+			require.NoError(t, format.ApplyExtentFilterInPlace(manual, machine, basePos, true), name)
+			assert.Equal(t, manual, cand, name)
+		}
+	}
+
+	var probeScratch []byte
+	x86ELF := makeSyntheticELFWithExecSections(elf.EM_X86_64, execOff+execLenX86+1024, []struct{ off, size uint64 }{
+		{off: execOff, size: execLenX86},
+	})
+	for i := execOff; i+e8Stride < execOff+execLenX86; i += e8Stride {
+		x86ELF[i] = e8Opcode
+	}
+	probe1, ranges1, mach1, err := v3PrepareVariantFilterProbe(x86ELF, false, &probeScratch)
+	require.NoError(t, err)
+	require.Equal(t, format.V3MachineX86_64, mach1)
+	capAfterFirst := cap(probeScratch)
+	require.GreaterOrEqual(t, capAfterFirst, len(x86ELF))
+	verifyVariantProbe("x86_64", x86ELF, probe1, ranges1, mach1)
+
+	// Smaller second variant (ARM64 BL sequence) reuses existing probeScratch backing array.
+	armELF := makeSyntheticELFWithExecSections(elf.EM_AARCH64, execOff+execLenARM+512, []struct{ off, size uint64 }{
+		{off: execOff, size: execLenARM},
+	})
+	for i := execOff; i+insnWordBytes <= execOff+execLenARM; i += insnWordBytes * armFileAlign {
+		binary.LittleEndian.PutUint32(armELF[i:i+insnWordBytes], armBLWord)
+	}
+	probe2, ranges2, mach2, err := v3PrepareVariantFilterProbe(armELF, false, &probeScratch)
+	require.NoError(t, err)
+	require.Equal(t, format.V3MachineAArch64, mach2)
+	assert.Equal(t, capAfterFirst, cap(probeScratch), "smaller variant must reuse existing probeScratch")
+	verifyVariantProbe("arm64", armELF, probe2, ranges2, mach2)
+
+	// 3. Exercise didSplit=true chunkScratch path and error propagation on unsupported machine.
+	bigRaw := make([]byte, oversizedLen)
+	for i := 0; i+e8Stride < len(bigRaw); i += e8Stride {
+		bigRaw[i] = e8Opcode
+	}
+	bigRange := format.V3ExecRange{Start: 0, End: uint64(len(bigRaw))}
+	splitChunks, didSplit := v3AlignChunksToExecRanges(
+		[]format.V3ExecRange{bigRange}, bigRaw, []format.V3ExecRange{bigRange}, format.V3MachineX86_64,
+	)
+	require.True(t, didSplit)
+	require.Len(t, splitChunks, 2)
+
+	var chunkScratch []byte
+	for _, ch := range splitChunks {
+		cand, filtered, basePos, cErr := v3ExtractCandidateChunk(
+			bigRaw, nil, ch, bigRange, true, format.V3MachineX86_64, didSplit, &chunkScratch,
+		)
+		require.NoError(t, cErr)
+		assert.True(t, filtered)
+		want := bytes.Clone(bigRaw[ch.Start:ch.End])
+		require.NoError(t, format.ApplyExtentFilterInPlace(want, format.V3MachineX86_64, basePos, true))
+		assert.Equal(t, want, cand)
+	}
+	_, _, _, err = v3ExtractCandidateChunk(bigRaw, nil, splitChunks[0], bigRange, true, format.V3MachineNone+99, true, &chunkScratch)
+	require.ErrorIs(t, err, format.ErrInvalidELFRange)
+
+	// 4. Full Pack + VerifyBinary + ExtractVariantBytes round-trip on oversized (>4 MiB) exec ELF.
+	work := t.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+	overELF := makeSyntheticELFWithExecSections(elf.EM_X86_64, execOff+oversizedLen+512, []struct{ off, size uint64 }{
+		{off: execOff, size: uint64(oversizedLen)},
+	})
+	copy(overELF[execOff:execOff+oversizedLen], bigRaw)
+	v1Path := filepath.Join(work, "v1")
+	require.NoError(t, os.WriteFile(v1Path, overELF, defaultFileMode))
+
+	fatPath := filepath.Join(work, "oversized.fat")
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = fatPath
+	opts.Variants = map[string]string{"v1": v1Path}
+	opts.FormatVersion = format.FormatVersion3
+	opts.V3AvgChunkSize = int(format.V3MaxBlockRawSize)
+	opts.SkipELFValidation = true
+	_, err = Pack(opts)
+	require.NoError(t, err)
+
+	fatBytes, err := os.ReadFile(fatPath)
+	require.NoError(t, err)
+	_, _, err = VerifyBinary(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+	require.NoError(t, err)
+	_, _, gotOver, err := ExtractVariantBytes(bytes.NewReader(fatBytes), int64(len(fatBytes)), "v1")
+	require.NoError(t, err)
+	assert.Equal(t, overELF, gotOver)
+}
+
+func TestPackV3RawReleaseAndCompressedPoolEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	zc := codec.NewZstdCodec()
+
+	t.Run("releases_blk_raw_incrementally_in_single_and_two_pass", func(t *testing.T) {
+		t.Parallel()
+		const (
+			rawBlockRows = 512
+			dictTargetSz = 4096
+		)
+		var bufA, bufB bytes.Buffer
+		for i := range rawBlockRows {
+			bufA.WriteString("raw_release_block_a_shared_symbol_" + strconv.Itoa(i) + "\n")
+			bufB.WriteString("raw_release_block_b_shared_symbol_" + strconv.Itoa(i) + "\n")
+		}
+		for _, twoPass := range []bool{false, true} {
+			blocks := []*v3PendingBlock{
+				{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: testCompressionFastest, raw: bytes.Clone(bufA.Bytes())},
+				{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: testCompressionFastest, raw: bytes.Clone(bufB.Bytes())},
+			}
+			var candDict []byte
+			if twoPass {
+				var dErr error
+				candDict, dErr = trainV3SharedDictionary(
+					blocks, []string{"v1", "v2"}, &Options{EnableDict: true, DictSize: dictTargetSz},
+				)
+				require.NoError(t, dErr)
+				require.NotEmpty(t, candDict)
+			}
+			opts := DefaultOptions()
+			opts.FormatVersion = format.FormatVersion3
+			opts.DictProfitable = twoPass
+			opts.OutputPath = filepath.Join(t.TempDir(), "out.fat")
+
+			variants := []format.V3VariantMeta{
+				{
+					Level:            "v1",
+					UncompressedSize: uint64(len(blocks[0].raw)),
+					Extents:          []format.V3Extent{{BlockIdx: 0, Length: uint32(len(blocks[0].raw))}},
+				},
+				{
+					Level:            "v2",
+					UncompressedSize: uint64(len(blocks[1].raw)),
+					Extents:          []format.V3Extent{{BlockIdx: 1, Length: uint32(len(blocks[1].raw))}},
+				},
+			}
+			_, pool, err := selectV3ProfitableBlocks(&v3BuildState{blocks: blocks}, candDict, 0, &opts, variants)
+			require.NoError(t, err)
+			require.NotNil(t, pool)
+			for _, blk := range blocks {
+				assert.Nil(t, blk.raw)
+				assert.Positive(t, blk.rawLen())
+			}
+			require.NoError(t, pool.Close())
+			require.NoError(t, pool.Close()) // idempotent second close
+		}
+	})
+
+	t.Run("pool_nil_spool_dir_and_io_errors", func(t *testing.T) {
+		t.Parallel()
+		var nilPool *v3CompressedPool
+		require.NoError(t, nilPool.Close())
+		require.NoError(t, nilPool.writeBlocksTo(stubErrWriter{}))
+
+		assert.Equal(t, "", v3SpoolDir(nil))
+		assert.Equal(t, "", v3SpoolDir(&Options{OutputPath: filepath.Join(t.TempDir(), "missing", "out.fat")}))
+
+		existingDir := t.TempDir()
+		assert.Equal(t, existingDir, v3SpoolDir(&Options{OutputPath: filepath.Join(existingDir, "out.fat")}))
+
+		_, err := newV3CompressedPool(true, filepath.Join(t.TempDir(), "does-not-exist"), 1)
+		require.ErrorContains(t, err, "creating v3 spool file")
+
+		memPool, err := newV3CompressedPool(false, "", 1)
+		require.NoError(t, err)
+		require.NoError(t, memPool.store(0, []byte("payload")))
+		require.ErrorContains(t, memPool.writeBlocksTo(stubErrWriter{}), "writing compressed block 0")
+		require.NoError(t, memPool.Close())
+
+		spoolDir := t.TempDir()
+		spoolPool, err := newV3CompressedPool(true, spoolDir, 2)
+		require.NoError(t, err)
+		spoolPath := spoolPool.path
+		require.NoError(t, spoolPool.store(0, nil)) // empty size=0 span skipped in writeBlocksTo
+		require.NoError(t, spoolPool.store(1, []byte("spooled-payload")))
+		require.ErrorContains(t, spoolPool.writeBlocksTo(stubErrWriter{}), "writing spooled compressed block 1")
+
+		var okOut bytes.Buffer
+		require.NoError(t, spoolPool.writeBlocksTo(&okOut))
+		assert.Equal(t, "spooled-payload", okOut.String())
+
+		// Store after underlying file closed fails cleanly; Close() handles already-closed file error or nil gracefully.
+		require.NoError(t, spoolPool.file.Close())
+		require.ErrorContains(t, spoolPool.store(1, []byte("after-close")), "spooling compressed block 1")
+		_ = os.Remove(spoolPath)
+		assertNoV3SpoolFiles(t, spoolDir)
+	})
 }
