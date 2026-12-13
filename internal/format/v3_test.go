@@ -145,6 +145,16 @@ func TestV3MarshalUnmarshalDiagnosticsAndDecode(t *testing.T) {
 		UniqueBlockCount:       3,
 		DeduplicatedBlockCount: 1,
 		ElfFilterVersion:       V3ElfFilterVersion,
+		VariantContributions: []V3VariantContribution{
+			{
+				Level: "v1", ExtentCount: 2, TotalBlockCount: 2, UniqueBlockCount: 1,
+				SharedBlockCount: 1, MarginalCompressedBytes: int64(v3.Blocks[1].CompressedSize),
+			},
+			{
+				Level: "v3", ExtentCount: 2, TotalBlockCount: 2, UniqueBlockCount: 1,
+				SharedBlockCount: 1, MarginalCompressedBytes: int64(v3.Blocks[2].CompressedSize),
+			},
+		},
 	}, diag)
 
 	// Both v1 (none+zstd) and v3 (none+lz4) report "mixed".
@@ -904,4 +914,72 @@ func TestV3BlockDecoderReuseAndErrors(t *testing.T) {
 		corruptLZ4.RawSize = lz4Blk.RawSize
 	}
 	require.ErrorIs(t, dec.DecodeBlock(bytes.NewReader(bytes.Repeat([]byte{0xBB}, 16)), corruptLZ4, &out), codec.ErrDecompressionFailed)
+}
+
+func TestV3VariantContributionsAccounting(t *testing.T) {
+	t.Parallel()
+
+	var nilIdx *V3Index
+	assert.Nil(t, nilIdx.VariantContributions())
+	assert.Nil(t, (&V3Index{}).VariantContributions())
+	assert.Nil(t, (&Index{Version: FormatVersion2}).Diagnostics().VariantContributions)
+
+	v3 := &V3Index{
+		Version:    FormatVersion3,
+		AppName:    "contrib",
+		TargetOS:   testOSLinux,
+		TargetArch: "amd64",
+		Machine:    V3MachineNone,
+		Blocks: []V3BlockMeta{
+			{CompressedSize: 100, RawSize: 200, Codec: V3CodecZstd},
+			{CompressedSize: 250, RawSize: 500, Codec: V3CodecZstd},
+			{CompressedSize: 400, RawSize: 800, Codec: V3CodecLZ4},
+		},
+		Variants: []V3VariantMeta{
+			{
+				Level:            "v1",
+				UncompressedSize: 900,
+				// References block 0 twice (intra-variant dedup) and block 1 once; out-of-range block 99 ignored.
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: 200},
+					{BlockIdx: 0, VariantOffset: 200, Length: 200},
+					{BlockIdx: 1, VariantOffset: 400, Length: 500},
+					{BlockIdx: 99, VariantOffset: 900, Length: 0},
+				},
+			},
+			{
+				Level:            "v3",
+				UncompressedSize: 1000,
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: 200},
+					{BlockIdx: 2, VariantOffset: 200, Length: 800},
+				},
+			},
+			{
+				Level:            "v4",
+				UncompressedSize: 1000,
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: 200},
+					{BlockIdx: 2, VariantOffset: 200, Length: 800},
+				},
+			},
+		},
+	}
+
+	diag := v3.ToIndex().Diagnostics()
+	require.Len(t, diag.VariantContributions, 3)
+
+	// Block 0 shared across all 3 variants; block 1 unique to v1; block 2 shared between v3 and v4 (0 unique each).
+	assert.Equal(t, V3VariantContribution{
+		Level: "v1", ExtentCount: 4, TotalBlockCount: 2,
+		UniqueBlockCount: 1, SharedBlockCount: 1, MarginalCompressedBytes: 250,
+	}, diag.VariantContributions[0])
+	assert.Equal(t, V3VariantContribution{
+		Level: "v3", ExtentCount: 2, TotalBlockCount: 2,
+		UniqueBlockCount: 0, SharedBlockCount: 2, MarginalCompressedBytes: 0,
+	}, diag.VariantContributions[1])
+	assert.Equal(t, V3VariantContribution{
+		Level: "v4", ExtentCount: 2, TotalBlockCount: 2,
+		UniqueBlockCount: 0, SharedBlockCount: 2, MarginalCompressedBytes: 0,
+	}, diag.VariantContributions[2])
 }

@@ -236,7 +236,7 @@ microfat inspect bin/myapp --buildinfo
 microfat inspect bin/myapp --buildinfo --json
 ```
 
-JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, and `elffilter_version`). Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant `go_version` / `main_module` / target settings / `deps`, and `dependency_drift` / `has_drift` across embedded Go variants); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The other diagnostic fields also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
+JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version`, and per-variant `variant_contributions` with `level`, `extent_count`, `total_blocks`, `unique_blocks`, `shared_blocks`, and `marginal_compressed_bytes`). Human text output for Format v3 also includes each variant's `blocks: <total> total, <unique> unique (+<marginal> B marginal)` accounting. Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant `go_version` / `main_module` / target settings / `deps`, and `dependency_drift` / `has_drift` across embedded Go variants); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The coexistence and provenance fields (`container_format`, `stub_engine`, and Format v3 container-level block/filter counters) also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
 
 > [!NOTE]
 > **Format v1 Removed**: Legacy Format v1 JSON manifests were permanently removed in `v0.4.0`. Inspecting, verifying, or launching a Format v1 binary fails closed with an unsupported-version error; re-package using `microfat pack` (Format v2 or Format v3).
@@ -422,6 +422,8 @@ microfat pack --manifest pgo.yaml -o bin/myapp
 | `--dict-profitable` | *(none)* | `bool` | `false` | Embed a shared Zstandard dictionary only when it strictly reduces complete artifact bytes. |
 | `--dict-size` | *(none)* | `int` | `114688` | Target shared dictionary size in bytes (default: 112 KB). |
 | `--format-version` | *(none)* | `int` | `2` | Binary format version (`2` compact binary table, `3` block-deduplicated container; Format `1` was removed in `v0.4.0`). Declarative manifests also accept `format_version`, overridden by an explicit `--format-version` flag. |
+| `--prune-redundant` | *(none)* | `bool` | `false` | Format v3 only: statically alias higher microarchitecture variants contributing fewer than `--prune-min-unique-blocks` unique blocks relative to a compatible predecessor, compacting dropped blocks from the pool without changing wire format. |
+| `--prune-min-unique-blocks` | *(none)* | `int` | `1` | Minimum unique blocks relative to a compatible predecessor required to retain a higher Format v3 tier under `--prune-redundant`. Defaults to `1` when omitted (or `0` in a manifest), aliasing variants with `0` unique blocks; explicit CLI values must be `>= 1`. Requires `--prune-redundant` (or manifest `prune_redundant: true`). |
 | `--skip-elf-validation` | *(none)* | `bool` | `false` | Skip ELF architecture, executable type, load segment and entry-point checks. |
 | `--allow-mixed-abi` | *(none)* | `bool` | `false` | Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions). |
 | `--manifest` | `-m` | `string` | `""` | Path to YAML or JSON declarative build manifest. |
@@ -639,8 +641,8 @@ variants:
 Accepts the manifest and compiler flags matching `microfat pack`: `--manifest`,
 `-o`, `--stub`, `--stub-profile`, `--concurrency`, `--profile`, `--compression`,
 `--compression-level`, repeated `--variant-compression`, `--dict`/`--zstd-dict`,
-`--dict-profitable`, `--dict-size`, `--format-version`, `--keep-intermediates`,
-`--go-binary`, `--allow-mixed-abi`, and `--skip-elf-validation`. Per-variant CLI compression overrides
+`--dict-profitable`, `--dict-size`, `--format-version`, `--prune-redundant`, `--prune-min-unique-blocks`, `--keep-intermediates`,
+`--go-binary`, `--allow-mixed-abi`, and `--skip-elf-validation`. Declarative manifests also accept `prune_redundant` and `prune_min_unique_blocks`. Per-variant CLI compression overrides
 follow the same precedence contract above for `pgo-pack` and `pack --manifest`.
 
 > [!NOTE]
