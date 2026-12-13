@@ -87,13 +87,24 @@ type V3Index struct {
 	Variants    []V3VariantMeta
 }
 
+// V3VariantContribution reports per-variant Format v3 block deduplication and marginal byte accounting.
+type V3VariantContribution struct {
+	Level                   string `json:"level"`
+	ExtentCount             int    `json:"extent_count"`
+	TotalBlockCount         int    `json:"total_blocks"`
+	UniqueBlockCount        int    `json:"unique_blocks"`
+	SharedBlockCount        int    `json:"shared_blocks"`
+	MarginalCompressedBytes int64  `json:"marginal_compressed_bytes"`
+}
+
 // V3Diagnostics exposes additive Format v2/v3 coexistence metadata for CLI JSON reports.
 type V3Diagnostics struct {
-	ContainerFormat        string `json:"container_format"`
-	TotalBlockCount        int    `json:"total_block_count,omitempty"`
-	UniqueBlockCount       int    `json:"unique_block_count,omitempty"`
-	DeduplicatedBlockCount int    `json:"deduplicated_block_count,omitempty"`
-	ElfFilterVersion       string `json:"elffilter_version,omitempty"`
+	ContainerFormat        string                  `json:"container_format"`
+	TotalBlockCount        int                     `json:"total_block_count,omitempty"`
+	UniqueBlockCount       int                     `json:"unique_block_count,omitempty"`
+	DeduplicatedBlockCount int                     `json:"deduplicated_block_count,omitempty"`
+	ElfFilterVersion       string                  `json:"elffilter_version,omitempty"`
+	VariantContributions   []V3VariantContribution `json:"variant_contributions,omitempty"`
 }
 
 // V3CodecName maps a Format v3 1-byte codec enum to its canonical algorithm string.
@@ -172,6 +183,53 @@ func (idx *Index) ContainerFormat() string {
 	return "v2"
 }
 
+// VariantContributions reports each variant's distinct block counts and marginal compressed byte contribution.
+func (v3 *V3Index) VariantContributions() []V3VariantContribution {
+	if v3 == nil || len(v3.Variants) == 0 {
+		return nil
+	}
+	refVariants := make([]int, len(v3.Blocks))
+	perVariantBlocks := make([][]uint32, len(v3.Variants))
+	for i, v := range v3.Variants {
+		seen := make(map[uint32]struct{}, len(v.Extents))
+		distinct := make([]uint32, 0, len(v.Extents))
+		for _, ext := range v.Extents {
+			if int(ext.BlockIdx) >= len(v3.Blocks) {
+				continue
+			}
+			if _, dup := seen[ext.BlockIdx]; dup {
+				continue
+			}
+			seen[ext.BlockIdx] = struct{}{}
+			distinct = append(distinct, ext.BlockIdx)
+			refVariants[ext.BlockIdx]++
+		}
+		perVariantBlocks[i] = distinct
+	}
+	out := make([]V3VariantContribution, len(v3.Variants))
+	for i, v := range v3.Variants {
+		var unique, shared int
+		var marginalBytes int64
+		for _, blkIdx := range perVariantBlocks[i] {
+			if refVariants[blkIdx] == 1 {
+				unique++
+				marginalBytes += int64(v3.Blocks[blkIdx].CompressedSize)
+			} else {
+				shared++
+			}
+		}
+		out[i] = V3VariantContribution{
+			Level:                   NormalizeVariant(v.Level),
+			ExtentCount:             len(v.Extents),
+			TotalBlockCount:         len(perVariantBlocks[i]),
+			UniqueBlockCount:        unique,
+			SharedBlockCount:        shared,
+			MarginalCompressedBytes: marginalBytes,
+		}
+	}
+	return out
+}
+
 // Diagnostics returns structured Format v2/v3 block deduplication and filter telemetry.
 func (idx *Index) Diagnostics() V3Diagnostics {
 	diag := V3Diagnostics{
@@ -205,6 +263,7 @@ func (idx *Index) Diagnostics() V3Diagnostics {
 	} else {
 		diag.ElfFilterVersion = V3ElfFilterNone
 	}
+	diag.VariantContributions = v3.VariantContributions()
 	return diag
 }
 

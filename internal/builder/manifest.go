@@ -46,20 +46,22 @@ type CompressionConfig struct {
 // Manifest defines the declarative configuration for compiling and packaging
 // a multi-microarchitecture Go binary with Profile-Guided Optimization (PGO).
 type Manifest struct {
-	AppName       string             `json:"name,omitempty" yaml:"name,omitempty"`
-	Package       string             `json:"package,omitempty" yaml:"package,omitempty"`
-	Output        string             `json:"output,omitempty" yaml:"output,omitempty"`
-	Stub          string             `json:"stub,omitempty" yaml:"stub,omitempty"`
-	StubProfile   string             `json:"stub_profile,omitempty" yaml:"stub_profile,omitempty"`
-	TargetOS      string             `json:"target_os,omitempty" yaml:"target_os,omitempty"`
-	TargetArch    string             `json:"target_arch,omitempty" yaml:"target_arch,omitempty"`
-	DefaultPGO    string             `json:"default_pgo,omitempty" yaml:"default_pgo,omitempty"`
-	FormatVersion int                `json:"format_version,omitempty" yaml:"format_version,omitempty"`
-	BuildFlags    []string           `json:"build_flags,omitempty" yaml:"build_flags,omitempty"`
-	Tags          []string           `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Env           map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
-	Compression   *CompressionConfig `json:"compression,omitempty" yaml:"compression,omitempty"`
-	Variants      []VariantConfig    `json:"variants" yaml:"variants"`
+	AppName              string             `json:"name,omitempty" yaml:"name,omitempty"`
+	Package              string             `json:"package,omitempty" yaml:"package,omitempty"`
+	Output               string             `json:"output,omitempty" yaml:"output,omitempty"`
+	Stub                 string             `json:"stub,omitempty" yaml:"stub,omitempty"`
+	StubProfile          string             `json:"stub_profile,omitempty" yaml:"stub_profile,omitempty"`
+	TargetOS             string             `json:"target_os,omitempty" yaml:"target_os,omitempty"`
+	TargetArch           string             `json:"target_arch,omitempty" yaml:"target_arch,omitempty"`
+	DefaultPGO           string             `json:"default_pgo,omitempty" yaml:"default_pgo,omitempty"`
+	FormatVersion        int                `json:"format_version,omitempty" yaml:"format_version,omitempty"`
+	PruneRedundant       bool               `json:"prune_redundant,omitempty" yaml:"prune_redundant,omitempty"`
+	PruneMinUniqueBlocks int                `json:"prune_min_unique_blocks,omitempty" yaml:"prune_min_unique_blocks,omitempty"`
+	BuildFlags           []string           `json:"build_flags,omitempty" yaml:"build_flags,omitempty"`
+	Tags                 []string           `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Env                  map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
+	Compression          *CompressionConfig `json:"compression,omitempty" yaml:"compression,omitempty"`
+	Variants             []VariantConfig    `json:"variants" yaml:"variants"`
 
 	// Dir stores the absolute directory containing the loaded manifest for relative path resolution.
 	Dir string `json:"-" yaml:"-"`
@@ -161,6 +163,15 @@ func ValidateManifest(m *Manifest) error {
 	if m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion2 && m.FormatVersion != format.FormatVersion3 {
 		return fmt.Errorf("%w: %w: got format_version %d, expected %d or %d",
 			ErrInvalidManifest, format.ErrUnsupportedVersion, m.FormatVersion, format.FormatVersion2, format.FormatVersion3)
+	}
+	if m.PruneMinUniqueBlocks < 0 {
+		return fmt.Errorf("%w: prune_min_unique_blocks %d must be >= 1", ErrInvalidManifest, m.PruneMinUniqueBlocks)
+	}
+	if m.PruneMinUniqueBlocks > 0 && !m.PruneRedundant {
+		return fmt.Errorf("%w: prune_min_unique_blocks requires prune_redundant: true", ErrInvalidManifest)
+	}
+	if m.PruneRedundant && m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("%w: prune_redundant is only supported with format_version 3", ErrInvalidManifest)
 	}
 
 	if m.StubProfile != "" {

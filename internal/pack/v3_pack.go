@@ -12,12 +12,14 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/microarch"
 )
 
 const (
@@ -65,7 +67,23 @@ const (
 	v3ELF64ShSizeOff          = 32
 	v3VerifyBlockCacheMaxByte = 64 * packMebiByte
 	v3SpoolCopyBufSize        = 64 * 1024
+	v3DefaultPruneMinUnique   = 1
 )
+
+// V3PrunedVariant records a higher Format v3 variant statically aliased to a compatible predecessor.
+type V3PrunedVariant struct {
+	Level              string `json:"level"`
+	AliasedTo          string `json:"aliased_to"`
+	UniqueBlocksBefore int    `json:"unique_blocks_before"`
+	ThresholdMinUnique int    `json:"threshold_min_unique"`
+}
+
+// V3PruneReport summarizes Format v3 static recipe aliasing performed during packing.
+type V3PruneReport struct {
+	MinUniqueBlocks int               `json:"min_unique_blocks"`
+	DroppedBlocks   int               `json:"dropped_blocks"`
+	Aliased         []V3PrunedVariant `json:"aliased,omitempty"`
+}
 
 var v3GearTable = buildV3GearTable()
 
@@ -1073,7 +1091,7 @@ func buildV3IndexFromCompressed(
 	return v3Idx, curOff, nil
 }
 
-func packV3(opts *Options, levels []string, createdUnix int64) (*format.Index, error) {
+func packV3(opts *Options, levels []string, createdUnix int64, abiReport *ArtifactABIReport) (*format.Index, error) {
 	state := &v3BuildState{
 		blockIdxByID: make(map[v3BlockKey]uint32),
 	}
@@ -1093,6 +1111,13 @@ func packV3(opts *Options, levels []string, createdUnix int64) (*format.Index, e
 	state.probeScratch = nil
 	state.chunkScratch = nil
 
+	if opts.V3PruneRedundant {
+		pruneReport := pruneRedundantV3Variants(state, variants, opts, abiReport)
+		if opts.V3PruneReportCallback != nil {
+			opts.V3PruneReportCallback(pruneReport)
+		}
+	}
+
 	candidateDict, err := trainV3SharedDictionary(state.blocks, levels, opts)
 	if err != nil {
 		return nil, err
@@ -1107,6 +1132,182 @@ func packV3(opts *Options, levels []string, createdUnix int64) (*format.Index, e
 	defer func() { _ = chosenPool.Close() }()
 
 	return writeV3FatBinaryFile(opts, state.machine, createdUnix, chosenDict, state.blocks, chosenPool, variants)
+}
+
+func v3VariantBlockSet(extents []format.V3Extent) map[uint32]struct{} {
+	set := make(map[uint32]struct{}, len(extents))
+	for _, ext := range extents {
+		set[ext.BlockIdx] = struct{}{}
+	}
+	return set
+}
+
+func v3BlockCodecMask(blocks []*v3PendingBlock, blockSet map[uint32]struct{}) uint8 {
+	var mask uint8
+	for idx := range blockSet {
+		if int(idx) < len(blocks) {
+			mask |= uint8(1) << blocks[idx].codecByte
+		}
+	}
+	return mask
+}
+
+func v3UniqueBlocksRelativeTo(curr, pred map[uint32]struct{}) int {
+	unique := 0
+	for blkIdx := range curr {
+		if _, shared := pred[blkIdx]; !shared {
+			unique++
+		}
+	}
+	return unique
+}
+
+func v3BestCompatiblePredecessor(targetArch string, variants []format.V3VariantMeta, currIdx int) int {
+	bestIdx := -1
+	bestRank := -1
+	currLevel := variants[currIdx].Level
+	for j := range currIdx {
+		if !microarch.TierSatisfies(targetArch, variants[j].Level, currLevel) {
+			continue
+		}
+		rank := microarch.Rank(targetArch, variants[j].Level)
+		if rank >= bestRank {
+			bestRank = rank
+			bestIdx = j
+		}
+	}
+	return bestIdx
+}
+
+func v3PrunePairABICompatible(
+	opts *Options,
+	abiByLevel map[string]*VariantABIReport,
+	predLevel, currLevel string,
+) bool {
+	if len(abiByLevel) == 0 {
+		return true
+	}
+	predABI := abiByLevel[format.NormalizeVariant(predLevel)]
+	currABI := abiByLevel[format.NormalizeVariant(currLevel)]
+	if predABI == nil || currABI == nil {
+		opts.warnf("skipping --prune-redundant alias for %s -> %s: missing variant ABI metadata", currLevel, predLevel)
+		return false
+	}
+	pair, err := CompareVariantABIs([]*VariantABIReport{predABI, currABI}, false)
+	if err != nil || !pair.Consistent {
+		opts.warnf("skipping --prune-redundant alias for %s -> %s: incompatible or incomplete declared ABI", currLevel, predLevel)
+		return false
+	}
+	return true
+}
+
+func compactV3PendingBlocks(state *v3BuildState, variants []format.V3VariantMeta) int {
+	before := len(state.blocks)
+	referenced := make([]bool, before)
+	for _, v := range variants {
+		for _, ext := range v.Extents {
+			if int(ext.BlockIdx) < before {
+				referenced[ext.BlockIdx] = true
+			}
+		}
+	}
+	oldToNew := make([]uint32, before)
+	compacted := make([]*v3PendingBlock, 0, before)
+	newIdxByID := make(map[v3BlockKey]uint32, before)
+	for oldIdx, keep := range referenced {
+		if !keep {
+			continue
+		}
+		newIdx := uint32(len(compacted)) // #nosec G115 -- bounded <= len(state.blocks) < format.V3MaxBlocks
+		oldToNew[oldIdx] = newIdx
+		blk := state.blocks[oldIdx]
+		compacted = append(compacted, blk)
+		newIdxByID[v3BlockKey{sha256: blk.sha256, codec: blk.codecByte}] = newIdx
+	}
+	for vi := range variants {
+		for ei := range variants[vi].Extents {
+			oldIdx := variants[vi].Extents[ei].BlockIdx
+			if int(oldIdx) < len(oldToNew) {
+				variants[vi].Extents[ei].BlockIdx = oldToNew[oldIdx]
+			}
+		}
+	}
+	state.blocks = compacted
+	state.blockIdxByID = newIdxByID
+	return before - len(compacted)
+}
+
+func pruneRedundantV3Variants(
+	state *v3BuildState,
+	variants []format.V3VariantMeta,
+	opts *Options,
+	abiReport *ArtifactABIReport,
+) *V3PruneReport {
+	minUnique := opts.V3PruneMinUniqueBlocks
+	if minUnique <= 0 {
+		minUnique = v3DefaultPruneMinUnique
+	}
+	report := &V3PruneReport{MinUniqueBlocks: minUnique}
+	if len(variants) < minVariantsForDict {
+		return report
+	}
+
+	var abiByLevel map[string]*VariantABIReport
+	if abiReport != nil && abiReport.Status != ComparisonSkipped && !abiReport.Consistent {
+		abiByLevel = make(map[string]*VariantABIReport, len(abiReport.Variants))
+		for _, rep := range abiReport.Variants {
+			if rep != nil {
+				abiByLevel[format.NormalizeVariant(rep.Level)] = rep
+			}
+		}
+	}
+
+	distinctBlocks := make([]map[uint32]struct{}, len(variants))
+	canonicalIdx := make([]int, len(variants))
+	for i, v := range variants {
+		distinctBlocks[i] = v3VariantBlockSet(v.Extents)
+		canonicalIdx[i] = i
+	}
+
+	for i := 1; i < len(variants); i++ {
+		predIdx := v3BestCompatiblePredecessor(opts.TargetArch, variants, i)
+		if predIdx < 0 {
+			continue
+		}
+		targetIdx := canonicalIdx[predIdx]
+		if !v3PrunePairABICompatible(opts, abiByLevel, variants[targetIdx].Level, variants[i].Level) {
+			continue
+		}
+		if v3BlockCodecMask(state.blocks, distinctBlocks[i]) != v3BlockCodecMask(state.blocks, distinctBlocks[targetIdx]) {
+			opts.warnf("skipping --prune-redundant alias for %s -> %s: differs in block codec configuration",
+				variants[i].Level, variants[targetIdx].Level)
+			continue
+		}
+		uniqueRel := v3UniqueBlocksRelativeTo(distinctBlocks[i], distinctBlocks[targetIdx])
+		if uniqueRel >= minUnique {
+			continue
+		}
+		variants[i].Filtered = variants[targetIdx].Filtered
+		variants[i].UncompressedSize = variants[targetIdx].UncompressedSize
+		variants[i].OrigSHA256 = variants[targetIdx].OrigSHA256
+		variants[i].ExecRanges = slices.Clone(variants[targetIdx].ExecRanges)
+		variants[i].Extents = slices.Clone(variants[targetIdx].Extents)
+		canonicalIdx[i] = targetIdx
+		distinctBlocks[i] = distinctBlocks[targetIdx]
+		report.Aliased = append(report.Aliased, V3PrunedVariant{
+			Level:              variants[i].Level,
+			AliasedTo:          variants[targetIdx].Level,
+			UniqueBlocksBefore: uniqueRel,
+			ThresholdMinUnique: minUnique,
+		})
+		opts.warnf("Format v3 --prune-redundant: aliased %s -> %s (%d unique block(s) < %d)",
+			variants[i].Level, variants[targetIdx].Level, uniqueRel, minUnique)
+	}
+
+	if len(report.Aliased) > 0 {
+		report.DroppedBlocks = compactV3PendingBlocks(state, variants)
+	}
+	return report
 }
 
 func selectV3ProfitableBlocks(

@@ -1783,3 +1783,333 @@ func TestPackV3RawReleaseAndCompressedPoolEdgeCases(t *testing.T) {
 		assertNoV3SpoolFiles(t, pass2Dir)
 	})
 }
+
+func writePackPruneFixtureFile(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(p, data, 0o700))
+	return p
+}
+
+func makeMultiBlockFixturePayload(seed byte, size int) []byte {
+	out := make([]byte, size)
+	for i := range out {
+		out[i] = byte((i*31 + int(seed)*17 + (i >> 8)) & 0xff)
+	}
+	return out
+}
+
+func TestPackV3ContributionsAndPruneRedundant(t *testing.T) {
+	t.Parallel()
+
+	t.Run("validation_errors", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub"))
+		v1 := writePackPruneFixtureFile(t, dir, "v1", []byte("v1-payload"))
+
+		badThresh := DefaultOptions()
+		badThresh.StubPath = stub
+		badThresh.OutputPath = filepath.Join(dir, "bad-thresh.fat")
+		badThresh.FormatVersion = format.FormatVersion3
+		badThresh.V3PruneMinUniqueBlocks = -1
+		badThresh.Variants = map[string]string{"v1": v1}
+		badThresh.SkipELFValidation = true
+		_, err := Pack(badThresh)
+		require.ErrorContains(t, err, "must be >= 1")
+
+		missingPrune := DefaultOptions()
+		missingPrune.StubPath = stub
+		missingPrune.OutputPath = filepath.Join(dir, "missing-prune.fat")
+		missingPrune.FormatVersion = format.FormatVersion3
+		missingPrune.V3PruneMinUniqueBlocks = 2
+		missingPrune.Variants = map[string]string{"v1": v1}
+		missingPrune.SkipELFValidation = true
+		_, err = Pack(missingPrune)
+		require.ErrorContains(t, err, "requires --prune-redundant")
+
+		v2Prune := DefaultOptions()
+		v2Prune.StubPath = stub
+		v2Prune.OutputPath = filepath.Join(dir, "v2-prune.fat")
+		v2Prune.FormatVersion = format.FormatVersion2
+		v2Prune.V3PruneRedundant = true
+		v2Prune.Variants = map[string]string{"v1": v1}
+		v2Prune.SkipELFValidation = true
+		_, err = Pack(v2Prune)
+		require.ErrorContains(t, err, "only supported with Format v3")
+	})
+
+	t.Run("single_variant_no_alias", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub"))
+		v1 := writePackPruneFixtureFile(t, dir, "v1", makeMultiBlockFixturePayload(1, 20*1024))
+		var gotReport *V3PruneReport
+		opts := DefaultOptions()
+		opts.StubPath = stub
+		opts.OutputPath = filepath.Join(dir, "single.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.V3PruneRedundant = true
+		opts.V3PruneReportCallback = func(r *V3PruneReport) { gotReport = r }
+		opts.Variants = map[string]string{"v1": v1}
+		opts.SkipELFValidation = true
+		idx, err := Pack(opts)
+		require.NoError(t, err)
+		require.NotNil(t, gotReport)
+		assert.Equal(t, 1, gotReport.MinUniqueBlocks)
+		assert.Empty(t, gotReport.Aliased)
+		contribs := idx.Diagnostics().VariantContributions
+		require.Len(t, contribs, 1)
+		assert.Equal(t, 1, contribs[0].UniqueBlockCount)
+		assert.Equal(t, 0, contribs[0].SharedBlockCount)
+	})
+
+	t.Run("chained_alias_reproducible_verify_and_trim", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub-binary"))
+		sharedPayload := makeMultiBlockFixturePayload(7, 300*1024)
+		p1 := writePackPruneFixtureFile(t, dir, "v1", sharedPayload)
+		p3 := writePackPruneFixtureFile(t, dir, "v3", sharedPayload)
+		p4 := writePackPruneFixtureFile(t, dir, "v4", sharedPayload)
+
+		epoch := int64(1787884200)
+		var reports [2]*V3PruneReport
+		var fatBytes [2][]byte
+		for run := range 2 {
+			out := filepath.Join(dir, "chained_"+strconv.Itoa(run)+".fat")
+			var warnings []string
+			opts := DefaultOptions()
+			opts.StubPath = stub
+			opts.OutputPath = out
+			opts.FormatVersion = format.FormatVersion3
+			opts.CreatedUnix = &epoch
+			opts.V3PruneRedundant = true
+			opts.V3PruneReportCallback = func(r *V3PruneReport) { reports[run] = r }
+			opts.WarnFunc = func(msg string, args ...any) { warnings = append(warnings, msg) }
+			opts.Variants = map[string]string{"v1": p1, "v3": p3, "v4": p4}
+			opts.SkipELFValidation = true
+			idx, err := Pack(opts)
+			require.NoError(t, err)
+			require.NotNil(t, reports[run])
+			require.Len(t, reports[run].Aliased, 2)
+			assert.Equal(t, "v3", reports[run].Aliased[0].Level)
+			assert.Equal(t, "v1", reports[run].Aliased[0].AliasedTo)
+			assert.Equal(t, "v4", reports[run].Aliased[1].Level)
+			assert.Equal(t, "v1", reports[run].Aliased[1].AliasedTo)
+			assert.NotEmpty(t, warnings)
+
+			b, rErr := os.ReadFile(out)
+			require.NoError(t, rErr)
+			fatBytes[run] = b
+
+			f, fErr := os.Open(out)
+			require.NoError(t, fErr)
+			_, verResults, vErr := VerifyBinary(f, int64(len(b)))
+			require.NoError(t, vErr)
+			for _, vr := range verResults {
+				assert.True(t, vr.Valid)
+			}
+			var trimmed bytes.Buffer
+			_, trimErr := TrimBinary(f, int64(len(b)), "v4", &trimmed)
+			require.NoError(t, trimErr)
+			require.NoError(t, f.Close())
+
+			for _, c := range idx.Diagnostics().VariantContributions {
+				assert.Equal(t, 0, c.UniqueBlockCount)
+				assert.Equal(t, int64(0), c.MarginalCompressedBytes)
+			}
+		}
+		assert.Equal(t, fatBytes[0], fatBytes[1], "pruned Format v3 packing must stay deterministic")
+	})
+
+	t.Run("threshold_drops_blocks_and_shrinks_container", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub"))
+		base := makeMultiBlockFixturePayload(3, 180*1024)
+		// Only one tail block differs in v3, while 2 blocks suffice for retaining v3.
+		higher := append(bytes.Clone(base), makeMultiBlockFixturePayload(9, 20*1024)...)
+		p1 := writePackPruneFixtureFile(t, dir, "v1", base)
+		p3 := writePackPruneFixtureFile(t, dir, "v3", higher)
+
+		unprunedPath := filepath.Join(dir, "unpruned.fat")
+		unprunedOpts := DefaultOptions()
+		unprunedOpts.StubPath = stub
+		unprunedOpts.OutputPath = unprunedPath
+		unprunedOpts.FormatVersion = format.FormatVersion3
+		unprunedOpts.Variants = map[string]string{"v1": p1, "v3": p3}
+		unprunedOpts.SkipELFValidation = true
+		unprunedIdx, err := Pack(unprunedOpts)
+		require.NoError(t, err)
+		unprunedContribs := unprunedIdx.Diagnostics().VariantContributions
+		require.Len(t, unprunedContribs, 2)
+		assert.Equal(t, 1, unprunedContribs[1].UniqueBlockCount)
+		assert.Positive(t, unprunedContribs[1].MarginalCompressedBytes)
+
+		prunedPath := filepath.Join(dir, "pruned.fat")
+		var pruneRep *V3PruneReport
+		prunedOpts := unprunedOpts
+		prunedOpts.OutputPath = prunedPath
+		prunedOpts.V3PruneRedundant = true
+		prunedOpts.V3PruneMinUniqueBlocks = 2
+		prunedOpts.V3PruneReportCallback = func(r *V3PruneReport) { pruneRep = r }
+		_, err = Pack(prunedOpts)
+		require.NoError(t, err)
+		require.NotNil(t, pruneRep)
+		assert.Equal(t, 1, pruneRep.DroppedBlocks)
+		require.Len(t, pruneRep.Aliased, 1)
+		assert.Equal(t, V3PrunedVariant{
+			Level: "v3", AliasedTo: "v1", UniqueBlocksBefore: 1, ThresholdMinUnique: 2,
+		}, pruneRep.Aliased[0])
+
+		unprunedSt, err := os.Stat(unprunedPath)
+		require.NoError(t, err)
+		prunedSt, err := os.Stat(prunedPath)
+		require.NoError(t, err)
+		assert.Less(t, prunedSt.Size(), unprunedSt.Size())
+
+		f, err := os.Open(prunedPath)
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+		_, verResults, err := VerifyBinary(f, prunedSt.Size())
+		require.NoError(t, err)
+		require.Len(t, verResults, 2)
+		assert.True(t, verResults[0].Valid && verResults[1].Valid)
+		assert.Equal(t, verResults[0].ActualSHA256, verResults[1].ActualSHA256)
+	})
+
+	t.Run("arm64_dag_incomparable_and_compatible_tiers", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub"))
+		baseV80 := makeMultiBlockFixturePayload(2, 160*1024)
+		branchShared := makeMultiBlockFixturePayload(5, 160*1024)
+		pV80 := writePackPruneFixtureFile(t, dir, "v80", baseV80)
+		pV86 := writePackPruneFixtureFile(t, dir, "v86", branchShared)
+		pV90 := writePackPruneFixtureFile(t, dir, "v90", branchShared)
+
+		// v8.6 does NOT satisfy v9.0 in ARM64 DAG; v9.0 may only check v8.0 here and has >0 unique blocks vs v8.0.
+		var reportIncomp *V3PruneReport
+		optsIncomp := DefaultOptions()
+		optsIncomp.StubPath = stub
+		optsIncomp.OutputPath = filepath.Join(dir, "arm64-incomp.fat")
+		optsIncomp.TargetArch = microarch.ArchARM64
+		optsIncomp.FormatVersion = format.FormatVersion3
+		optsIncomp.V3PruneRedundant = true
+		optsIncomp.V3PruneReportCallback = func(r *V3PruneReport) { reportIncomp = r }
+		optsIncomp.Variants = map[string]string{
+			microarch.ARM64v8_0: pV80,
+			microarch.ARM64v8_6: pV86,
+			microarch.ARM64v9_0: pV90,
+		}
+		optsIncomp.SkipELFValidation = true
+		_, err := Pack(optsIncomp)
+		require.NoError(t, err)
+		require.NotNil(t, reportIncomp)
+		assert.Empty(t, reportIncomp.Aliased, "v9.0 must never alias to incomparable v8.6")
+
+		// v8.5 DOES satisfy v9.0, so v9.0 aliases cleanly to v8.5.
+		var reportComp *V3PruneReport
+		optsComp := optsIncomp
+		optsComp.OutputPath = filepath.Join(dir, "arm64-comp.fat")
+		optsComp.V3PruneReportCallback = func(r *V3PruneReport) { reportComp = r }
+		optsComp.Variants = map[string]string{
+			microarch.ARM64v8_0: pV80,
+			microarch.ARM64v8_5: pV86,
+			microarch.ARM64v9_0: pV90,
+		}
+		_, err = Pack(optsComp)
+		require.NoError(t, err)
+		require.NotNil(t, reportComp)
+		require.Len(t, reportComp.Aliased, 1)
+		assert.Equal(t, microarch.ARM64v9_0, reportComp.Aliased[0].Level)
+		assert.Equal(t, microarch.ARM64v8_5, reportComp.Aliased[0].AliasedTo)
+	})
+
+	t.Run("codec_mismatch_and_abi_mismatch_guards", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		stub := writePackPruneFixtureFile(t, dir, "stub", []byte("stub"))
+		shared := makeMultiBlockFixturePayload(4, 24*1024)
+		p1 := writePackPruneFixtureFile(t, dir, "v1", shared)
+		p3 := writePackPruneFixtureFile(t, dir, "v3", shared)
+
+		var warnings []string
+		var report *V3PruneReport
+		opts := DefaultOptions()
+		opts.StubPath = stub
+		opts.OutputPath = filepath.Join(dir, "codec-guard.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.V3PruneRedundant = true
+		opts.V3PruneMinUniqueBlocks = 10
+		opts.V3PruneReportCallback = func(r *V3PruneReport) { report = r }
+		opts.WarnFunc = func(msg string, _ ...any) { warnings = append(warnings, msg) }
+		opts.VariantCompression = map[string]VariantCompressionOptions{"v3": {Compression: codec.AlgorithmNone}}
+		opts.Variants = map[string]string{"v1": p1, "v3": p3}
+		opts.SkipELFValidation = true
+		_, err := Pack(opts)
+		require.NoError(t, err)
+		require.NotNil(t, report)
+		assert.Empty(t, report.Aliased)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "differs in block codec configuration")
+
+		// Mixed/missing ABI guards inside pruneRedundantV3Variants.
+		state := &v3BuildState{
+			blocks: []*v3PendingBlock{
+				{codecByte: format.V3CodecZstd},
+			},
+			blockIdxByID: make(map[v3BlockKey]uint32),
+		}
+		variants := []format.V3VariantMeta{
+			{Level: "v1", Extents: []format.V3Extent{{BlockIdx: 0, Length: 16}}},
+			{Level: "v3", Extents: []format.V3Extent{{BlockIdx: 0, Length: 16}}},
+			{Level: "v4", Extents: []format.V3Extent{{BlockIdx: 0, Length: 16}}},
+		}
+		var abiWarnings []string
+		guardOpts := &Options{
+			TargetArch:       microarch.ArchAMD64,
+			V3PruneRedundant: true,
+			WarnFunc:         func(msg string, _ ...any) { abiWarnings = append(abiWarnings, msg) },
+		}
+		abiReport := &ArtifactABIReport{
+			Status:     ComparisonInconsistent,
+			Consistent: false,
+			Variants: []*VariantABIReport{
+				{Level: "v1", Linkage: LinkageStatic, Completeness: MetadataComplete},
+				{Level: "v3", Linkage: LinkageStatic, Completeness: MetadataComplete},
+				{Level: "v4", Linkage: LinkageDynamic, Interpreter: testLdLinux, Completeness: MetadataComplete},
+			},
+		}
+		abiPrune := pruneRedundantV3Variants(state, variants, guardOpts, abiReport)
+		// (v1, v3) is ABI-consistent and aliases; (v1, v4) is ABI-inconsistent and skips.
+		require.Len(t, abiPrune.Aliased, 1)
+		assert.Equal(t, "v3", abiPrune.Aliased[0].Level)
+		assert.Equal(t, "v1", abiPrune.Aliased[0].AliasedTo)
+		require.Len(t, abiWarnings, 2)
+		assert.Contains(t, abiWarnings[1], "incompatible or incomplete declared ABI")
+
+		// Missing variant ABI metadata skips aliasing safely.
+		var missingWarnings []string
+		missingOpts := &Options{
+			TargetArch:       microarch.ArchAMD64,
+			V3PruneRedundant: true,
+			WarnFunc:         func(msg string, _ ...any) { missingWarnings = append(missingWarnings, msg) },
+		}
+		missingReport := &ArtifactABIReport{
+			Status:     ComparisonInconsistent,
+			Consistent: false,
+			Variants:   []*VariantABIReport{{Level: "v1", Linkage: LinkageStatic, Completeness: MetadataComplete}},
+		}
+		missingPrune := pruneRedundantV3Variants(state, variants[:2], missingOpts, missingReport)
+		assert.Empty(t, missingPrune.Aliased)
+		require.Len(t, missingWarnings, 1)
+		assert.Contains(t, missingWarnings[0], "missing variant ABI metadata")
+
+		// Uncomparable foreign target architecture yields predIdx < 0 cleanly.
+		noPredOpts := &Options{TargetArch: "riscv64", V3PruneRedundant: true}
+		noPredRep := pruneRedundantV3Variants(state, variants, noPredOpts, nil)
+		assert.Empty(t, noPredRep.Aliased)
+	})
+}

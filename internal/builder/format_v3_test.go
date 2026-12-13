@@ -46,4 +46,51 @@ func TestAssemblePackOptionsFormatVersionPrecedence(t *testing.T) {
 	// Valid BuildOptions check accepts both FormatVersion2 and FormatVersion3 cleanly.
 	require.NoError(t, validateBuildOptions(m, BuildOptions{FormatVersion: format.FormatVersion3}))
 	require.NoError(t, validateBuildOptions(m, BuildOptions{FormatVersion: format.FormatVersion2}))
+	require.NoError(t, validateBuildOptions(m, BuildOptions{PruneRedundant: true}))
+}
+
+func TestManifestAndBuildOptionsPruneRedundant(t *testing.T) {
+	t.Parallel()
+
+	mValid, err := ParseManifest([]byte(
+		"name: app\nformat_version: 3\nprune_redundant: true\nprune_min_unique_blocks: 2\nvariants:\n  - level: v1\n",
+	), ".yaml")
+	require.NoError(t, err)
+	assert.True(t, mValid.PruneRedundant)
+	assert.Equal(t, 2, mValid.PruneMinUniqueBlocks)
+	require.NoError(t, ValidateManifest(mValid))
+
+	cloned := cloneManifest(mValid)
+	assert.Equal(t, mValid.PruneRedundant, cloned.PruneRedundant)
+	assert.Equal(t, mValid.PruneMinUniqueBlocks, cloned.PruneMinUniqueBlocks)
+
+	// Invalid manifest combinations.
+	for _, yamlSrc := range []string{
+		"format_version: 3\nprune_min_unique_blocks: -1\nvariants:\n  - level: v1\n",
+		"format_version: 3\nprune_min_unique_blocks: 2\nvariants:\n  - level: v1\n",
+		"format_version: 2\nprune_redundant: true\nvariants:\n  - level: v1\n",
+	} {
+		parsed, pErr := ParseManifest([]byte(yamlSrc), ".yaml")
+		require.NoError(t, pErr)
+		require.ErrorIs(t, ValidateManifest(parsed), ErrInvalidManifest)
+	}
+
+	// BuildOptions precedence and validation.
+	compiled := map[string]string{"v1": filepath.Join(t.TempDir(), "v1")}
+	mPlain := &Manifest{TargetOS: testOSLinux, TargetArch: testArchAMD64, FormatVersion: format.FormatVersion3}
+	require.ErrorContains(t, validateBuildOptions(mPlain, BuildOptions{PruneMinUniqueBlocks: -1}), "must be >= 1")
+	require.ErrorContains(t, validateBuildOptions(mPlain, BuildOptions{PruneMinUniqueBlocks: 2}), "requires --prune-redundant")
+	require.ErrorContains(t, validateBuildOptions(mPlain, BuildOptions{
+		FormatVersion: format.FormatVersion2, PruneRedundant: true,
+	}), "only supported with Format v3")
+
+	optsMerged := assemblePackOptions(mValid, "stub", "out", "app", compiled, BuildOptions{})
+	assert.True(t, optsMerged.V3PruneRedundant)
+	assert.Equal(t, 2, optsMerged.V3PruneMinUniqueBlocks)
+
+	optsCLI := assemblePackOptions(mPlain, "stub", "out", "app", compiled, BuildOptions{
+		PruneRedundant: true, PruneMinUniqueBlocks: 3,
+	})
+	assert.True(t, optsCLI.V3PruneRedundant)
+	assert.Equal(t, 3, optsCLI.V3PruneMinUniqueBlocks)
 }

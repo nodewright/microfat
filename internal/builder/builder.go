@@ -28,34 +28,38 @@ const (
 
 // BuildOptions contains configuration parameters for building and packaging PGO variants.
 type BuildOptions struct {
-	ManifestPath       string
-	OutputPath         string
-	StubPath           string
-	StubProfile        string
-	Concurrency        int
-	KeepIntermediates  bool
-	GoBinary           string
-	SkipELFValidation  bool
-	AllowMixedABI      bool
-	ABIReportCallback  func(report *pack.ArtifactABIReport)
-	Profile            string
-	Compression        string
-	CompressionLevel   string
-	VariantCompression map[string]pack.VariantCompressionOptions
-	EnableDict         bool
-	DictProfitable     bool
-	DictSize           int
-	FormatVersion      int
-	CreatedUnix        *int64 // Optional creation metadata for Pack; nil retains wall-clock time.
-	Stdout             io.Writer
-	Stderr             io.Writer
-	WarnFunc           pack.WarnFunc
+	ManifestPath          string
+	OutputPath            string
+	StubPath              string
+	StubProfile           string
+	Concurrency           int
+	KeepIntermediates     bool
+	GoBinary              string
+	SkipELFValidation     bool
+	AllowMixedABI         bool
+	ABIReportCallback     func(report *pack.ArtifactABIReport)
+	Profile               string
+	Compression           string
+	CompressionLevel      string
+	VariantCompression    map[string]pack.VariantCompressionOptions
+	EnableDict            bool
+	DictProfitable        bool
+	DictSize              int
+	FormatVersion         int
+	PruneRedundant        bool
+	PruneMinUniqueBlocks  int
+	V3PruneReportCallback func(report *pack.V3PruneReport)
+	CreatedUnix           *int64 // Optional creation metadata for Pack; nil retains wall-clock time.
+	Stdout                io.Writer
+	Stderr                io.Writer
+	WarnFunc              pack.WarnFunc
 }
 
 // BuildResult contains metadata about the compiled and packaged fat binary.
 type BuildResult struct {
 	Index             *format.Index
 	ABIReport         *pack.ArtifactABIReport
+	V3PruneReport     *pack.V3PruneReport
 	OutputPath        string
 	IntermediatesDir  string
 	CompiledVariants  map[string]string // level -> temporary binary path
@@ -92,6 +96,9 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 		return fmt.Errorf("%w: got version %d, expected %d or %d",
 			format.ErrUnsupportedVersion, opts.FormatVersion, format.FormatVersion2, format.FormatVersion3)
 	}
+	if err := validatePruneBuildOptions(m, opts); err != nil {
+		return err
+	}
 	effProfile, effAlgo, effLevel := resolveEffectiveCompression(m, opts)
 	if effProfile != "" || effAlgo != "" || effLevel != "" {
 		if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
@@ -118,6 +125,35 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 		}
 	}
 	return nil
+}
+
+func validatePruneBuildOptions(m *Manifest, opts BuildOptions) error {
+	if opts.PruneMinUniqueBlocks < 0 {
+		return fmt.Errorf("invalid --prune-min-unique-blocks %d: must be >= 1", opts.PruneMinUniqueBlocks)
+	}
+	pruneRedundant := opts.PruneRedundant || m.PruneRedundant
+	pruneMinUnique := opts.PruneMinUniqueBlocks
+	if pruneMinUnique == 0 {
+		pruneMinUnique = m.PruneMinUniqueBlocks
+	}
+	if pruneMinUnique > 0 && !pruneRedundant {
+		return errors.New("--prune-min-unique-blocks requires --prune-redundant")
+	}
+	effFormat := effectiveFormatVersion(opts.FormatVersion, m.FormatVersion)
+	if pruneRedundant && effFormat != format.FormatVersion3 {
+		return errors.New("--prune-redundant is only supported with Format v3 (--format-version 3)")
+	}
+	return nil
+}
+
+func effectiveFormatVersion(cliVersion, manifestVersion int) int {
+	if cliVersion != 0 {
+		return cliVersion
+	}
+	if manifestVersion != 0 {
+		return manifestVersion
+	}
+	return format.FormatVersionCurrent
 }
 
 // BuildAndPack orchestrates concurrent Go compilation of all manifest variants with Profile-Guided
@@ -229,6 +265,15 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 		}
 	}
 
+	var pruneReport *pack.V3PruneReport
+	userPruneCB := opts.V3PruneReportCallback
+	opts.V3PruneReportCallback = func(report *pack.V3PruneReport) {
+		pruneReport = report
+		if userPruneCB != nil {
+			userPruneCB(report)
+		}
+	}
+
 	packOpts := assemblePackOptions(m, stubPath, finalOutput, appName, compiledMap, opts)
 
 	idx, err := pack.Pack(packOpts)
@@ -239,6 +284,7 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 	return &BuildResult{
 		Index:             idx,
 		ABIReport:         artifactABIReport,
+		V3PruneReport:     pruneReport,
 		OutputPath:        finalOutput,
 		IntermediatesDir:  tmpDir,
 		CompiledVariants:  compiledMap,
@@ -525,6 +571,13 @@ func assemblePackOptions(
 	if opts.FormatVersion != 0 {
 		packOpts.FormatVersion = opts.FormatVersion
 	}
+	packOpts.V3PruneRedundant = opts.PruneRedundant || m.PruneRedundant
+	if opts.PruneMinUniqueBlocks > 0 {
+		packOpts.V3PruneMinUniqueBlocks = opts.PruneMinUniqueBlocks
+	} else if m.PruneMinUniqueBlocks > 0 {
+		packOpts.V3PruneMinUniqueBlocks = m.PruneMinUniqueBlocks
+	}
+	packOpts.V3PruneReportCallback = opts.V3PruneReportCallback
 
 	if m.Compression != nil {
 		if m.Compression.EnableDict {
