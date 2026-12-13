@@ -728,9 +728,6 @@ func (p *v3CompressedPool) store(idx int, data []byte) error {
 		if err != nil {
 			return fmt.Errorf("spooling compressed block %d: %w", idx, err)
 		}
-		if n != len(data) {
-			return fmt.Errorf("spooling compressed block %d: short write (%d of %d)", idx, n, len(data))
-		}
 		p.writeOff += int64(n)
 	}
 	p.spans[idx] = v3SpoolSpan{offset: off, size: size}
@@ -957,6 +954,7 @@ func runV3CompressWorker(
 		}
 	}()
 	for {
+		var blk *v3PendingBlock
 		mu.Lock()
 		if *firstEr == nil && tracker != nil {
 			if used := tracker.used.Load(); used > tracker.limit {
@@ -964,17 +962,16 @@ func runV3CompressWorker(
 			}
 		}
 		idx := int(*nextIdx)
-		if *firstEr == nil && idx < len(blocks) {
+		if *firstEr == nil && idx >= 0 && idx < len(blocks) {
+			blk = blocks[idx]
 			*nextIdx++
-		} else {
-			idx = -1
 		}
 		mu.Unlock()
-		if idx < 0 {
+		if blk == nil {
 			return
 		}
 
-		out, encErr := encodeV3Block(blocks[idx], idx, dict, maxBlockBytes, zstdEncs, &scratch, &zstdScratch, useSpool)
+		out, encErr := encodeV3Block(blk, idx, dict, maxBlockBytes, zstdEncs, &scratch, &zstdScratch, useSpool)
 		if encErr != nil {
 			setV3FirstError(mu, firstEr, encErr)
 			return
@@ -988,7 +985,7 @@ func runV3CompressWorker(
 			return
 		}
 		if releaseRaw {
-			blocks[idx].raw = nil
+			blk.raw = nil
 		}
 	}
 }

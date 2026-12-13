@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -1679,6 +1680,42 @@ func TestPackV3RawReleaseAndCompressedPoolEdgeCases(t *testing.T) {
 		assert.Equal(t, lz4Total, int64(lz4Written.Len()))
 		require.NoError(t, lz4Pool.Close())
 		assertNoV3SpoolFiles(t, lz4SpoolDir)
+	})
+
+	t.Run("worker_budget_pre_exceeded_and_spool_store_error", func(t *testing.T) {
+		t.Parallel()
+		lz4Codec, lzErr := codec.Get(codec.AlgorithmLZ4)
+		require.NoError(t, lzErr)
+
+		tracker := newSpoolBudgetTracker(1)
+		tracker.used.Store(2)
+		var (
+			nextIdx uint32
+			mu      sync.Mutex
+			firstEr error
+		)
+		runV3CompressWorker(
+			[]*v3PendingBlock{{codecByte: format.V3CodecLZ4, codecImpl: lz4Codec, compLevel: testCompressionFastest, raw: []byte("ab")}},
+			nil, 2, tracker, false, false, &v3CompressedPool{mem: make([][]byte, 1), sizes: make([]uint32, 1)},
+			&nextIdx, &mu, &firstEr,
+		)
+		require.ErrorIs(t, firstEr, ErrSpoolBudgetExceeded)
+		assert.Equal(t, uint32(0), nextIdx)
+
+		errSpoolDir := t.TempDir()
+		closedPool, poolErr := newV3CompressedPool(true, errSpoolDir, 1)
+		require.NoError(t, poolErr)
+		require.NoError(t, closedPool.file.Close())
+		nextIdx = 0
+		firstEr = nil
+		runV3CompressWorker(
+			[]*v3PendingBlock{{codecByte: format.V3CodecLZ4, codecImpl: lz4Codec, compLevel: testCompressionFastest, raw: []byte("ab")}},
+			nil, 2, nil, true, false, closedPool,
+			&nextIdx, &mu, &firstEr,
+		)
+		require.ErrorContains(t, firstEr, "spooling compressed block 0")
+		_ = os.Remove(closedPool.path)
+		assertNoV3SpoolFiles(t, errSpoolDir)
 	})
 
 	t.Run("evaluate_dict_profitability_pass2_budget_and_marshal_errors", func(t *testing.T) {
