@@ -24,6 +24,9 @@ const (
 	gitSHALen          = 40
 	submatchPair       = 3
 	twoByteTokenLen    = 2
+
+	pinKeyZ3LinuxAMD64   = "Z3_LINUX_AMD64"
+	dsReleaseAttachments = "github-release-attachments"
 )
 
 type pinKind int
@@ -37,6 +40,15 @@ const (
 	kindMiriNightly
 	kindGlibcSuffix
 )
+
+func (k pinKind) hasDigest() bool {
+	switch k {
+	case kindArchive64, kindGitCommit40, kindRawSHA256, kindOCIDigest:
+		return true
+	default:
+		return false
+	}
+}
 
 type pinSpec struct {
 	key         string
@@ -83,7 +95,7 @@ var expectedPinSpecs = []pinSpec{
 	{key: "COSIGN_LINUX_ARM64", kind: kindArchive64, pattern: reTagV64, pairedGroup: "cosign"},
 	{key: "HOMEBREW_SOURCE", kind: kindGitCommit40, pattern: reGit40Pin},
 	{key: "GOBRA_LINUX_AMD64", kind: kindOCIDigest, pattern: reOCIDigest},
-	{key: "Z3_LINUX_AMD64", kind: kindArchive64, pattern: reZ3Pin},
+	{key: pinKeyZ3LinuxAMD64, kind: kindArchive64, pattern: reZ3Pin},
 	{key: "Z3_LINUX_AMD64_GLIBC", kind: kindGlibcSuffix, pattern: reGlibcSuffix},
 	{key: "KANI_LINUX_AMD64", kind: kindArchive64, pattern: reKaniPin},
 	{key: "ELAN_LINUX_AMD64", kind: kindArchive64, pattern: reTagV64},
@@ -118,14 +130,28 @@ var AllowedReleaseAttachmentRepos = map[string]bool{
 	"gohugoio/hugo":          true,
 }
 
-// DashboardApprovalBinaryRepos lists binary-hash pins managed via github-releases / github-tags
-// that require dependencyDashboardApproval: true in renovate.json5.
-var DashboardApprovalBinaryRepos = []string{
+// ManagedPairedDigestRepos lists repositories whose multi-asset, slash-tagged, or
+// sidecar-bearing pins are managed via tool-pin-updates.yml and excluded from Renovate.
+var ManagedPairedDigestRepos = []string{
 	"Z3Prover/z3",
 	"verus-lang/verus",
 	"rustsec/rustsec",
 	"EmbarkStudios/cargo-deny",
 	"imfing/hextra",
+}
+
+// ManagedPairedDigestKeys lists .config/tool-versions.env keys owned by tool-pin-updates.yml
+// that must never carry # renovate annotations.
+var ManagedPairedDigestKeys = map[string]bool{
+	"Z3_LINUX_AMD64":          true,
+	"VERUS_LINUX_AMD64":       true,
+	"VERUS_LINUX_ARM64":       true,
+	"CARGO_AUDIT_LINUX_AMD64": true,
+	"CARGO_AUDIT_LINUX_ARM64": true,
+	"CARGO_DENY_LINUX_AMD64":  true,
+	"CARGO_DENY_LINUX_ARM64":  true,
+	"HEXTRA_SOURCE":           true,
+	"HEXTRA_TARBALL_SHA256":   true,
 }
 
 type envEntry struct {
@@ -193,6 +219,10 @@ func CheckStatic(repoRoot string) error {
 		return fmt.Errorf("reading %s: %w", installBootRelPath, err)
 	}
 
+	return checkStaticBytes(envRaw, renovateRaw, z3ScriptRaw, bootRaw)
+}
+
+func checkStaticBytes(envRaw, renovateRaw, z3ScriptRaw, bootRaw []byte) error {
 	entries, entryMap, err := parseEnvEntries(string(envRaw))
 	if err != nil {
 		return err
@@ -302,59 +332,7 @@ func validatePinSpecs(entries []envEntry, entryMap map[string]envEntry) []error 
 
 	for _, spec := range expectedPinSpecs {
 		specByKey[spec.key] = spec
-		entry, ok := entryMap[spec.key]
-		if !ok {
-			errs = append(errs, fmt.Errorf("%s: missing required pin %s", toolVersionsRelPath, spec.key))
-			continue
-		}
-		if !spec.pattern.MatchString(entry.Value) {
-			errs = append(errs, fmt.Errorf("%s:%d: pin %s=%q failed format validation",
-				toolVersionsRelPath, entry.Line, spec.key, entry.Value))
-			continue
-		}
-		switch spec.kind {
-		case kindArchive64:
-			ver, digest, _ := strings.Cut(entry.Value, "@")
-			if digest == zeroSHA256 {
-				errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero SHA-256 digest",
-					toolVersionsRelPath, entry.Line, spec.key))
-			}
-			if spec.pairedGroup != "" {
-				if pairedVersions[spec.pairedGroup] == nil {
-					pairedVersions[spec.pairedGroup] = make(map[string]string)
-				}
-				pairedVersions[spec.pairedGroup][spec.key] = ver
-			}
-		case kindGitCommit40:
-			_, commit, _ := strings.Cut(entry.Value, "@")
-			if commit == zeroGitSHA {
-				errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero commit SHA",
-					toolVersionsRelPath, entry.Line, spec.key))
-			}
-		case kindRawSHA256:
-			if entry.Value == zeroSHA256 {
-				errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero SHA-256 digest",
-					toolVersionsRelPath, entry.Line, spec.key))
-			}
-		case kindOCIDigest:
-			_, digest, _ := strings.Cut(entry.Value, "@sha256:")
-			if digest == zeroSHA256 {
-				errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero OCI digest",
-					toolVersionsRelPath, entry.Line, spec.key))
-			}
-		case kindGlibcSuffix:
-			if entry.Renovate != "" {
-				errs = append(errs, fmt.Errorf("%s:%d: %s must not carry a # renovate annotation",
-					toolVersionsRelPath, entry.Line, spec.key))
-			}
-		}
-
-		if entry.Datasource == "github-release-attachments" && !AllowedReleaseAttachmentRepos[entry.DepName] {
-			errs = append(errs, fmt.Errorf(
-				"%s:%d: repo %q uses datasource=github-release-attachments outside verified allowlist (use github-releases + dashboard approval)",
-				toolVersionsRelPath, entry.Line, entry.DepName,
-			))
-		}
+		errs = append(errs, validateRequiredPinSpec(spec, entryMap, pairedVersions)...)
 	}
 
 	for _, entry := range entries {
@@ -363,6 +341,86 @@ func validatePinSpecs(entries []envEntry, entryMap map[string]envEntry) []error 
 		}
 	}
 
+	return append(errs, validatePairedPinGroups(pairedVersions)...)
+}
+
+func validateRequiredPinSpec(spec pinSpec, entryMap map[string]envEntry, pairedVersions map[string]map[string]string) []error {
+	entry, ok := entryMap[spec.key]
+	if !ok {
+		return []error{fmt.Errorf("%s: missing required pin %s", toolVersionsRelPath, spec.key)}
+	}
+	if !spec.pattern.MatchString(entry.Value) {
+		return []error{fmt.Errorf("%s:%d: pin %s=%q failed format validation",
+			toolVersionsRelPath, entry.Line, spec.key, entry.Value)}
+	}
+
+	var errs []error
+	errs = append(errs, validatePinKindValue(spec, entry, pairedVersions)...)
+
+	if ManagedPairedDigestKeys[spec.key] && entry.Renovate != "" {
+		errs = append(errs, fmt.Errorf(
+			"%s:%d: pin %s must not carry a # renovate annotation (managed by tool-pin-updates.yml)",
+			toolVersionsRelPath, entry.Line, spec.key,
+		))
+	}
+	if spec.kind == kindArchive64 && entry.Renovate != "" && entry.Datasource != dsReleaseAttachments {
+		errs = append(errs, fmt.Errorf(
+			"%s:%d: archive pin %s uses Renovate datasource %q; digest-pinned archives require github-release-attachments",
+			toolVersionsRelPath, entry.Line, spec.key, entry.Datasource,
+		))
+	}
+	if entry.Datasource == dsReleaseAttachments && !AllowedReleaseAttachmentRepos[entry.DepName] {
+		errs = append(errs, fmt.Errorf(
+			"%s:%d: repo %q uses datasource=github-release-attachments outside verified allowlist (use tool-pin-updates.yml)",
+			toolVersionsRelPath, entry.Line, entry.DepName,
+		))
+	}
+	return errs
+}
+
+func validatePinKindValue(spec pinSpec, entry envEntry, pairedVersions map[string]map[string]string) []error {
+	var errs []error
+	switch spec.kind {
+	case kindArchive64:
+		ver, digest, _ := strings.Cut(entry.Value, "@")
+		if digest == zeroSHA256 {
+			errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero SHA-256 digest",
+				toolVersionsRelPath, entry.Line, spec.key))
+		}
+		if spec.pairedGroup != "" {
+			if pairedVersions[spec.pairedGroup] == nil {
+				pairedVersions[spec.pairedGroup] = make(map[string]string)
+			}
+			pairedVersions[spec.pairedGroup][spec.key] = ver
+		}
+	case kindGitCommit40:
+		_, commit, _ := strings.Cut(entry.Value, "@")
+		if commit == zeroGitSHA {
+			errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero commit SHA",
+				toolVersionsRelPath, entry.Line, spec.key))
+		}
+	case kindRawSHA256:
+		if entry.Value == zeroSHA256 {
+			errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero SHA-256 digest",
+				toolVersionsRelPath, entry.Line, spec.key))
+		}
+	case kindOCIDigest:
+		_, digest, _ := strings.Cut(entry.Value, "@sha256:")
+		if digest == zeroSHA256 {
+			errs = append(errs, fmt.Errorf("%s:%d: pin %s has all-zero OCI digest",
+				toolVersionsRelPath, entry.Line, spec.key))
+		}
+	case kindGlibcSuffix:
+		if entry.Renovate != "" {
+			errs = append(errs, fmt.Errorf("%s:%d: %s must not carry a # renovate annotation",
+				toolVersionsRelPath, entry.Line, spec.key))
+		}
+	}
+	return errs
+}
+
+func validatePairedPinGroups(pairedVersions map[string]map[string]string) []error {
+	var errs []error
 	groupNames := make([]string, 0, len(pairedVersions))
 	for group := range pairedVersions {
 		groupNames = append(groupNames, group)
@@ -456,6 +514,14 @@ func validateBootstrapCosign(entryMap map[string]envEntry, script string) []erro
 	return errs
 }
 
+type compiledEnvMatcher struct {
+	managerIdx    int
+	raw           string
+	re            *regexp.Regexp
+	capturesValue bool
+	capturesDig   bool
+}
+
 func validateRenovateContract(entries []envEntry, envRaw, renovateRaw string) []error {
 	cfg, err := parseRenovateJSON5(renovateRaw)
 	if err != nil {
@@ -466,9 +532,35 @@ func validateRenovateContract(entries []envEntry, envRaw, renovateRaw string) []
 		errs = append(errs, fmt.Errorf("%s: dependencyDashboard.enabled must be true", renovateRelPath))
 	}
 
-	var envMatchers []*regexp.Regexp
-	for idx, mgr := range cfg.CustomManagers {
-		if mgr.DatasourceTemplate == "github-release-attachments" && mgr.DepNameTemplate != "" {
+	envMatchers, mgrErrs := compileAndCheckCustomManagers(cfg.CustomManagers)
+	errs = append(errs, mgrErrs...)
+
+	pinDigestDatasources, pinDigestPackages := collectPinDigestRules(cfg.PackageRules)
+	specByKey := make(map[string]pinSpec, len(expectedPinSpecs))
+	for _, spec := range expectedPinSpecs {
+		specByKey[spec.key] = spec
+	}
+
+	normEnv := strings.ReplaceAll(envRaw, "\r\n", "\n")
+	for _, entry := range entries {
+		if entry.Renovate == "" {
+			continue
+		}
+		errs = append(errs, validateEntryRenovateMatch(entry, specByKey[entry.Key], envMatchers,
+			pinDigestDatasources, pinDigestPackages)...)
+	}
+	if len(normEnv) == 0 {
+		errs = append(errs, fmt.Errorf("%s: file is empty", toolVersionsRelPath))
+	}
+
+	return errs
+}
+
+func compileAndCheckCustomManagers(managers []renovateCustomManager) ([]compiledEnvMatcher, []error) {
+	var errs []error
+	var envMatchers []compiledEnvMatcher
+	for idx, mgr := range managers {
+		if mgr.DatasourceTemplate == dsReleaseAttachments && mgr.DepNameTemplate != "" {
 			if !AllowedReleaseAttachmentRepos[mgr.DepNameTemplate] {
 				errs = append(errs, fmt.Errorf(
 					"%s: customManagers[%d] uses github-release-attachments for unverified repo %q",
@@ -476,19 +568,35 @@ func validateRenovateContract(entries []envEntry, envRaw, renovateRaw string) []
 				))
 			}
 		}
-
-		isAttachmentMgr := mgr.DatasourceTemplate == "github-release-attachments"
-		for _, ms := range mgr.MatchStrings {
-			if strings.Contains(ms, "github-release-attachments") {
-				isAttachmentMgr = true
+		for _, repo := range ManagedPairedDigestRepos {
+			if mgr.DepNameTemplate == repo {
+				errs = append(errs, fmt.Errorf(
+					"%s: customManagers[%d] must exclude paired-digest repo %q (managed by tool-pin-updates.yml)",
+					renovateRelPath, idx, repo,
+				))
 			}
-			if isAttachmentMgr {
-				if !strings.Contains(ms, "(?<currentValue>") || !strings.Contains(ms, "(?<currentDigest>") {
+			for _, ms := range mgr.MatchStrings {
+				if strings.Contains(ms, repo) {
 					errs = append(errs, fmt.Errorf(
-						"%s: customManagers[%d] github-release-attachments regex must capture both currentValue and currentDigest",
-						renovateRelPath, idx,
+						"%s: customManagers[%d] matchStrings must exclude paired-digest repo %q (managed by tool-pin-updates.yml)",
+						renovateRelPath, idx, repo,
 					))
 				}
+			}
+		}
+
+		isAttachmentMgr := mgr.DatasourceTemplate == dsReleaseAttachments
+		for _, ms := range mgr.MatchStrings {
+			if strings.Contains(ms, dsReleaseAttachments) {
+				isAttachmentMgr = true
+			}
+			hasVal := strings.Contains(ms, "(?<currentValue>")
+			hasDig := strings.Contains(ms, "(?<currentDigest>")
+			if isAttachmentMgr && (!hasVal || !hasDig) {
+				errs = append(errs, fmt.Errorf(
+					"%s: customManagers[%d] github-release-attachments regex must capture both currentValue and currentDigest",
+					renovateRelPath, idx,
+				))
 			}
 			if containsToolVersionsPattern(mgr.ManagerFilePattern) {
 				goPattern := reJSNamedGroup.ReplaceAllString(ms, "(?P<$1>")
@@ -498,50 +606,71 @@ func validateRenovateContract(entries []envEntry, envRaw, renovateRaw string) []
 						renovateRelPath, idx, compileErr))
 					continue
 				}
-				envMatchers = append(envMatchers, re)
+				envMatchers = append(envMatchers, compiledEnvMatcher{
+					managerIdx:    idx,
+					raw:           ms,
+					re:            re,
+					capturesValue: hasVal,
+					capturesDig:   hasDig,
+				})
 			}
 		}
 	}
+	return envMatchers, errs
+}
 
-	approved := make(map[string]bool)
-	for _, rule := range cfg.PackageRules {
-		if !rule.DependencyDashboardApproval {
+func collectPinDigestRules(rules []renovatePackageRule) (datasources, packages map[string]bool) {
+	datasources = make(map[string]bool)
+	packages = make(map[string]bool)
+	for _, rule := range rules {
+		if !rule.PinDigests {
 			continue
+		}
+		for _, ds := range rule.MatchDatasources {
+			datasources[ds] = true
 		}
 		for _, pkg := range rule.MatchPackageNames {
-			approved[pkg] = true
+			packages[pkg] = true
 		}
 	}
-	for _, repo := range DashboardApprovalBinaryRepos {
-		if !approved[repo] {
-			errs = append(errs, fmt.Errorf("%s: missing dependencyDashboardApproval: true for %s", renovateRelPath, repo))
-		}
-	}
+	return datasources, packages
+}
 
-	normEnv := strings.ReplaceAll(envRaw, "\r\n", "\n")
-	for _, entry := range entries {
-		if entry.Renovate == "" {
+func validateEntryRenovateMatch(
+	entry envEntry,
+	spec pinSpec,
+	envMatchers []compiledEnvMatcher,
+	pinDigestDatasources map[string]bool,
+	pinDigestPackages map[string]bool,
+) []error {
+	var errs []error
+	snippet := entry.Renovate + "\n" + entry.Key + "=" + entry.Value + "\n"
+	matched := false
+	for _, m := range envMatchers {
+		if !m.re.MatchString(snippet) {
 			continue
 		}
-		snippet := entry.Renovate + "\n" + entry.Key + "=" + entry.Value + "\n"
-		matched := false
-		for _, re := range envMatchers {
-			if re.MatchString(snippet) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		matched = true
+		if spec.kind.hasDigest() && (!m.capturesValue || !m.capturesDig) {
 			errs = append(errs, fmt.Errorf(
-				"%s:%d: pin %s (%s %s) is not matched by any customManager in %s",
-				toolVersionsRelPath, entry.Line, entry.Key, entry.Datasource, entry.DepName, renovateRelPath,
+				"%s: customManagers[%d] matches digest pin %s without capturing both currentValue and currentDigest",
+				renovateRelPath, m.managerIdx, entry.Key,
 			))
 		}
 	}
-	if len(normEnv) == 0 {
-		errs = append(errs, fmt.Errorf("%s: file is empty", toolVersionsRelPath))
+	if !matched {
+		errs = append(errs, fmt.Errorf(
+			"%s:%d: pin %s (%s %s) is not matched by any customManager in %s",
+			toolVersionsRelPath, entry.Line, entry.Key, entry.Datasource, entry.DepName, renovateRelPath,
+		))
+		return errs
 	}
-
+	if spec.kind.hasDigest() && !pinDigestDatasources[entry.Datasource] && !pinDigestPackages[entry.DepName] {
+		errs = append(errs, fmt.Errorf(
+			"%s: digest pin %s (%s %s) lacks pinDigests: true packageRule",
+			renovateRelPath, entry.Key, entry.Datasource, entry.DepName,
+		))
+	}
 	return errs
 }
 

@@ -541,11 +541,31 @@ tasks:
     - task: lint-pins
     - task: lint-licenses
   lint-pins:
-    desc: Validate .config/tool-versions.env, Renovate custom managers, and Z3/Cosign pin invariants
+    desc: Validate .config/tool-versions.env, Renovate digest/exclusion contracts, and Z3/Cosign pin invariants
     cmds:
     - |-
       {{.TASK_ENV}}
       "$GO" run ./internal/cmd/tool-pin-check --root .
+  refresh-tool-pin:
+    desc: Refresh paired SHA-256 pins in .config/tool-versions.env (TOOL required; optional PIN_VERSION or VERSION)
+    cmds:
+    - |-
+      {{.TASK_ENV}}
+      tool={{.TOOL | default "" | shellQuote}}
+      if [ -z "$tool" ]; then
+        echo 'Pass TOOL=<name> (e.g. task refresh-tool-pin TOOL=verus)' >&2
+        exit 2
+      fi
+      args=(--root . --refresh "$tool" --write)
+      pin_version={{.PIN_VERSION | default "" | shellQuote}}
+      if [ -z "$pin_version" ] && [ {{.VERSION | shellQuote}} != {{.VERSION_DEFAULT | shellQuote}} ]; then
+        pin_version={{.VERSION | shellQuote}}
+      fi
+      if [ -n "$pin_version" ]; then
+        args+=(--version "$pin_version")
+      fi
+      "$GO" run ./internal/cmd/tool-pin-check "${args[@]}"
+    - task: lint-pins
   lint-licenses:
     desc: Enforce Go module and Rust cargo-deny dependency license policy
     cmds:

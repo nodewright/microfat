@@ -1,7 +1,9 @@
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   // Dependabot owns Go modules, Cargo workspace crates (/rust), GitHub Actions and Dockerfiles.
-  // Restrict Renovate to the gaps in those native ecosystems.
+  // Paired-digest binary tools (verus, z3, cargo-audit, cargo-deny, hextra) are intentionally excluded
+  // from Renovate and monitored by .github/workflows/tool-pin-updates.yml + `task refresh-tool-pin`.
+  // Restrict Renovate to the remaining gaps without stale-SHA-256 hazards.
   enabledManagers: ['custom.regex'],
   dependencyDashboard: {
     enabled: true,
@@ -36,17 +38,6 @@
     },
     {
       customType: 'regex',
-      description: 'Z3 release assets: notify on dashboard for z3-X.Y.Z tags because upstream changes glibc-X.Y asset names across Ubuntu LTS runners',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=Z3Prover/z3\\r?\\nZ3_LINUX_AMD64=(?<currentValue>z3-\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'Z3Prover/z3',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'regex:^z3-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$',
-    },
-    {
-      customType: 'regex',
       description: 'Kani release assets: keep kani-X.Y.Z tag prefix and SHA-256 digest together',
       managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
       matchStrings: [
@@ -55,41 +46,6 @@
       depNameTemplate: 'model-checking/kani',
       datasourceTemplate: 'github-release-attachments',
       versioningTemplate: 'regex:^kani-(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'Verus release assets: notify on dashboard for release/0.YYYY.MM.DD.<sha> tags with paired SHA-256 review',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=verus-lang/verus release=verus\\r?\\nVERUS_LINUX_(?:AMD64|ARM64)=v(?<currentValue>0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'verus-lang/verus',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'loose',
-      extractVersionTemplate: '^release/(?<version>0\\.\\d{4}\\.\\d{2}\\.\\d{2}\\.[0-9a-f]+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'cargo-audit release assets: notify on dashboard for cargo-audit/vX.Y.Z tags with paired SHA-256 review',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=rustsec/rustsec release=cargo-audit\\r?\\nCARGO_AUDIT_LINUX_(?:AMD64|ARM64)=(?<currentValue>v\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'rustsec/rustsec',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'semver',
-      extractVersionTemplate: '^cargo-audit/(?<version>v\\d+\\.\\d+\\.\\d+)$',
-    },
-    {
-      customType: 'regex',
-      description: 'cargo-deny release assets: notify on dashboard because upstream ships single-column .sha256 sidecars',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny\\r?\\nCARGO_DENY_LINUX_(?:AMD64|ARM64)=(?<currentValue>\\d+\\.\\d+\\.\\d+)@[a-f0-9]{64}(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'EmbarkStudios/cargo-deny',
-      datasourceTemplate: 'github-releases',
-      versioningTemplate: 'semver',
     },
     {
       customType: 'regex',
@@ -110,18 +66,6 @@
         '# renovate: datasource=github-tags depName=Homebrew/brew\\r?\\nHOMEBREW_SOURCE=v?(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{40})(?:\\r?\\n|$)',
       ],
       depNameTemplate: 'Homebrew/brew',
-      datasourceTemplate: 'github-tags',
-      versioningTemplate: 'semver-coerced',
-      extractVersionTemplate: '^v?(?<version>.*)$',
-    },
-    {
-      customType: 'regex',
-      description: 'Hextra theme source: keep the release tag and exact source commit together',
-      managerFilePatterns: ['/^\\.config/tool-versions\\.env$/'],
-      matchStrings: [
-        '# renovate: datasource=github-tags depName=imfing/hextra\\r?\\nHEXTRA_SOURCE=v?(?<currentValue>\\d+\\.\\d+\\.\\d+)@(?<currentDigest>[a-f0-9]{40})(?:\\r?\\n|$)',
-      ],
-      depNameTemplate: 'imfing/hextra',
       datasourceTemplate: 'github-tags',
       versioningTemplate: 'semver-coerced',
       extractVersionTemplate: '^v?(?<version>.*)$',
@@ -179,22 +123,12 @@
       pinDigests: true,
     },
     {
-      description: 'Z3 Linux x64 release zips encode the builder glibc version (e.g. glibc-2.39 vs glibc-2.43); gate on dashboard for paired runner/script and SHA-256 review',
-      matchPackageNames: ['Z3Prover/z3'],
-      dependencyDashboardApproval: true,
-    },
-    {
       matchPackageNames: ['fortio.org/fortio'],
       pinDigests: true,
     },
     {
-      matchPackageNames: ['Homebrew/brew', 'imfing/hextra'],
+      matchPackageNames: ['Homebrew/brew'],
       pinDigests: true,
-    },
-    {
-      description: 'Slash-prefixed release tags, single-column sidecars, and paired tarball/commit pins cannot auto-resolve secondary digests; gate on dashboard for paired SHA-256 refresh',
-      matchPackageNames: ['verus-lang/verus', 'rustsec/rustsec', 'EmbarkStudios/cargo-deny', 'imfing/hextra'],
-      dependencyDashboardApproval: true,
     },
     {
       description: 'Stay on the supported Go 1.27 series; review language upgrades explicitly',

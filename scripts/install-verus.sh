@@ -30,10 +30,16 @@ verus_sha="${verus_pin#*@}"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf -- "${tmp_dir}"' EXIT
 
+verus_url="https://github.com/verus-lang/verus/releases/download/release/${verus_ver}/verus-${verus_ver}-${verus_arch}-linux.zip"
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.3 --max-time 300 \
-    "https://github.com/verus-lang/verus/releases/download/release/${verus_ver}/verus-${verus_ver}-${verus_arch}-linux.zip" \
-    -o "${tmp_dir}/verus.zip"
-printf '%s  %s\n' "${verus_sha}" "${tmp_dir}/verus.zip" | sha256sum --check --status
+    "${verus_url}" -o "${tmp_dir}/verus.zip"
+sha_line="$(sha256sum "${tmp_dir}/verus.zip")"
+actual_sha="${sha_line%% *}"
+if [[ "${actual_sha}" != "${verus_sha}" ]]; then
+    printf 'SHA-256 mismatch for Verus (%s): expected %s, got %s\nRun %ctask refresh-tool-pin TOOL=verus%c to refresh paired digests.\n' \
+        "${verus_pin}" "${verus_sha}" "${actual_sha}" '`' '`' >&2
+    exit 1
+fi
 
 mkdir -p -- "${verus_dest}"
 dest_abs="$(cd -- "${verus_dest}" && pwd)"

@@ -22,7 +22,7 @@ with one tuple per supported platform.
 | Go patch in root, runtimeinfo example, and archive `go.mod` files | Renovate custom manager | Five synchronized Go directives, restricted to Go 1.27 |
 | Task, GoReleaser, golangci-lint, govulncheck, actionlint, gotestsum, Codecov CLI, and Rust toolchain | Renovate custom manager | Exact release or module version in the shared environment file |
 | ShellCheck, Gitleaks, cdxgen, Cosign, Elan, `cargo-llvm-cov`, Hugo, and Kani downloads | Renovate release attachments | Exact release tag (`v*` or `kani-*`) and SHA-256 of each asset |
-| Z3, Verus, `cargo-audit`, `cargo-deny`, and Hextra downloads | Renovate releases / tags (dashboard approval) | Dashboard alert for `z3-*` / `glibc-*`, slash-prefixed tags, single-column `.sha256` sidecars, or paired tarball hashes; maintainers refresh paired SHA-256 digests together |
+| Z3, Verus, `cargo-audit`, `cargo-deny`, and Hextra downloads | `tool-pin-updates.yml` + `task refresh-tool-pin` (excluded from Renovate) | Paired archive/tarball SHA-256 digests and `Z3_LINUX_AMD64_GLIBC` refreshed atomically together via `tool-pin-check` and verified on PRs |
 | Gobra container image (`ghcr.io/viperproject/gobra`) | Renovate docker manager | OCI release tag and `sha256:` manifest digest in the shared environment file |
 | Homebrew qualification source | Renovate GitHub tags | Release tag and exact source commit in the shared environment file |
 | Fortio benchmark tool | Renovate Go datasource | Module version, source commit and source URL in `benchmarks/tools.lock.json` |
@@ -75,15 +75,19 @@ The [release attachments datasource](https://docs.renovatebot.com/modules/dataso
 identifies the existing asset from its checksum, finds the corresponding asset
 in the next release and computes its replacement digest. Each architecture is
 matched separately; copies of the same package are updated in one PR. A
-version-only edit with the previous release's hash is incomplete. Only upstream
-releases verified free of single-column `.sha256` sidecar ambiguity may use
-`github-release-attachments`. Tools whose releases vary builder suffixes across
+version-only edit with the previous release's hash is incomplete, and `task lint-pins`
+statically forbids any Renovate custom manager for digest-bearing pins unless it
+captures both `currentValue` and `currentDigest` with `pinDigests: true`. Only
+upstream releases verified free of single-column `.sha256` sidecar ambiguity may
+use `github-release-attachments`. Tools whose releases vary builder suffixes across
 Ubuntu LTS upgrades (`Z3_LINUX_AMD64` paired with `Z3_LINUX_AMD64_GLIBC` for
-[`scripts/install-z3.sh`](../scripts/install-z3.sh)), use slash-prefixed tags
-(`verus-lang/verus`, `rustsec/rustsec`), or ship single-column `.sha256` sidecars
-(`EmbarkStudios/cargo-deny`) instead use `github-releases` with
-`dependencyDashboardApproval: true` so maintainers refresh and verify the paired
-archive SHA-256 digests together.
+[`scripts/install-z3.sh`](../scripts/install-z3.sh)), use slash-prefixed tags or
+rolling prereleases (`verus-lang/verus`, `rustsec/rustsec`), ship single-column
+`.sha256` sidecars (`EmbarkStudios/cargo-deny`), or pair git-tag commits with
+tarball SHA-256 digests (`imfing/hextra`) are excluded from Renovate, carry
+`# managed-by: tool-pin-updates.yml` annotations, and are monitored daily by
+[`.github/workflows/tool-pin-updates.yml`](../.github/workflows/tool-pin-updates.yml).
+Maintainers refresh them atomically with `task refresh-tool-pin TOOL=<name>`.
 
 Renovate owns the Gitleaks engine and its Linux amd64 archive digest together.
 The secret detection job verifies that digest before unpacking and runs the
@@ -148,14 +152,18 @@ these protocol contracts require a reviewed bundle update.
 
 Review the whole pin tuple and upstream release before merging. Run `task lint-pins`
 (offline validation of `.config/tool-versions.env`, `scripts/install-z3.sh`,
-`scripts/install.sh` Cosign parity, and `renovate.json5` sidecar/dashboard
-rules), `task all`, and the CI qualification jobs. To verify pinned archive
-checksums against live GitHub releases or compute copy-ready pin lines for a
-dashboard-approved update, run:
+`scripts/install.sh` Cosign parity, Renovate digest-capture contracts, and
+paired-digest exclusions), `task all`, and the CI qualification jobs. On pull
+requests touching `.config/tool-versions.env` or `scripts/install.sh`,
+`ci.yml`'s `pins-gate` step automatically verifies every modified tool's
+upstream `amd64` and `arm64` digests via `--verify-upstream --changed-from`.
+To verify all pinned archive checksums, check for paired-digest updates, or
+refresh a tool atomically in place, run:
 
 ```bash
 go run ./internal/cmd/tool-pin-check --root . --verify-upstream
-go run ./internal/cmd/tool-pin-check --root . --refresh cargo-deny
+go run ./internal/cmd/tool-pin-check --root . --check-updates .work/tool-pin-updates
+task refresh-tool-pin TOOL=verus
 ```
 
 Tool-download tests must exercise

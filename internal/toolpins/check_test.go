@@ -59,17 +59,43 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		wantError string
 	}{
 		{
-			name: "cargo_deny_using_github_release_attachments",
+			name: "cosign_using_unverified_github_release_attachments",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
 				env = strings.Replace(
 					env,
-					"# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny",
-					"# renovate: datasource=github-release-attachments depName=EmbarkStudios/cargo-deny",
+					"# renovate: datasource=github-release-attachments depName=sigstore/cosign",
+					"# renovate: datasource=github-release-attachments depName=evil/sidecar",
 					1,
 				)
 				return env, ren, z3s, boot
 			},
 			wantError: "outside verified allowlist",
+		},
+		{
+			name: "managed_paired_digest_key_carries_renovate_annotation",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"# managed-by: tool-pin-updates.yml (paired archive SHA-256; run: task refresh-tool-pin TOOL=verus)",
+					"# renovate: datasource=github-releases depName=verus-lang/verus release=verus",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "must not carry a # renovate annotation",
+		},
+		{
+			name: "archive_pin_non_attachment_renovate_datasource",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				env = strings.Replace(
+					env,
+					"# renovate: datasource=github-release-attachments depName=sigstore/cosign",
+					"# renovate: datasource=github-releases depName=sigstore/cosign",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "digest-pinned archives require github-release-attachments",
 		},
 		{
 			name: "hardcoded_glibc_2_39_in_install_z3",
@@ -224,12 +250,56 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 			wantError: "dependencyDashboard.enabled must be true",
 		},
 		{
-			name: "renovate_missing_dashboard_approval",
+			name: "renovate_includes_managed_paired_digest_repo",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				ren = strings.Replace(ren, "'EmbarkStudios/cargo-deny', ", "", 1)
+				ren = strings.Replace(
+					ren,
+					"depNameTemplate: 'model-checking/kani',",
+					"depNameTemplate: 'verus-lang/verus',",
+					1,
+				)
 				return env, ren, z3s, boot
 			},
-			wantError: "missing dependencyDashboardApproval: true for EmbarkStudios/cargo-deny",
+			wantError: "must exclude paired-digest repo \"verus-lang/verus\"",
+		},
+		{
+			name: "renovate_matchstring_mentions_managed_repo",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"depName=model-checking/kani",
+					"depName=Z3Prover/z3",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "matchStrings must exclude paired-digest repo \"Z3Prover/z3\"",
+		},
+		{
+			name: "renovate_digest_manager_missing_currentDigest",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"(?<currentDigest>[a-f0-9]{40})",
+					"[a-f0-9]{40}",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "without capturing both currentValue and currentDigest",
+		},
+		{
+			name: "renovate_digest_pin_lacks_pinDigests_rule",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(
+					ren,
+					"matchPackageNames: ['Homebrew/brew'],\n      pinDigests: true,",
+					"matchPackageNames: ['Homebrew/brew'],\n      pinDigests: false,",
+					1,
+				)
+				return env, ren, z3s, boot
+			},
+			wantError: "lacks pinDigests: true packageRule",
 		},
 		{
 			name: "renovate_attachment_missing_digest_capture",
@@ -242,7 +312,7 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 		{
 			name: "renovate_unmatched_env_entry",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
-				ren = strings.Replace(ren, "CARGO_DENY_LINUX_(?:AMD64|ARM64)", "OTHER_VAR", 1)
+				ren = strings.Replace(ren, "KANI_LINUX_AMD64", "OTHER_VAR", 1)
 				return env, ren, z3s, boot
 			},
 			wantError: "is not matched by any customManager",
@@ -272,8 +342,8 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
 				ren = strings.Replace(
 					ren,
-					"CARGO_DENY_LINUX_(?:AMD64|ARM64)",
-					"CARGO_DENY_LINUX_(((",
+					"KANI_LINUX_AMD64",
+					"KANI_LINUX_(((",
 					1,
 				)
 				return env, ren, z3s, boot
