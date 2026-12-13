@@ -28,7 +28,7 @@ const (
 	maxSidecarBytes      = 64 << 10
 	dirPerm              = 0o750
 	envFilePerm          = 0o644
-	releasesPageSize     = 30
+	releasesPageSize     = 100
 	z3MatchGroups        = 3
 	glibcPartsCount      = 2
 	decimalBase          = 10

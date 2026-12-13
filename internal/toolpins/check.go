@@ -520,11 +520,12 @@ func validateBootstrapCosign(entryMap map[string]envEntry, script string) []erro
 }
 
 type compiledEnvMatcher struct {
-	managerIdx    int
-	raw           string
-	re            *regexp.Regexp
-	capturesValue bool
-	capturesDig   bool
+	managerIdx         int
+	raw                string
+	re                 *regexp.Regexp
+	datasourceTemplate string
+	capturesValue      bool
+	capturesDig        bool
 }
 
 func isCustomDatasource(ds string) bool {
@@ -701,11 +702,12 @@ func compileAndCheckCustomManagers(managers []renovateCustomManager) ([]compiled
 					continue
 				}
 				envMatchers = append(envMatchers, compiledEnvMatcher{
-					managerIdx:    idx,
-					raw:           ms,
-					re:            re,
-					capturesValue: hasVal,
-					capturesDig:   hasDig,
+					managerIdx:         idx,
+					raw:                ms,
+					re:                 re,
+					datasourceTemplate: mgr.DatasourceTemplate,
+					capturesValue:      hasVal,
+					capturesDig:        hasDig,
 				})
 			}
 		}
@@ -765,6 +767,12 @@ func validateEntryRenovateMatch(
 			continue
 		}
 		matched = true
+		if m.datasourceTemplate != "" && m.datasourceTemplate != entry.Datasource {
+			errs = append(errs, fmt.Errorf(
+				"%s: customManagers[%d] matches %s (%s) with mismatched datasourceTemplate %q",
+				renovateRelPath, m.managerIdx, entry.Key, entry.Datasource, m.datasourceTemplate,
+			))
+		}
 		if spec.kind.hasDigest() && (!m.capturesValue || !m.capturesDig) {
 			errs = append(errs, fmt.Errorf(
 				"%s: customManagers[%d] matches digest pin %s without capturing both currentValue and currentDigest",

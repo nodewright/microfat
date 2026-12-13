@@ -172,6 +172,14 @@ func TestCheckStaticRejectsPinAndConfigMutations(t *testing.T) {
 			wantError: "paired-arch custom datasource pin VERUS_LINUX_AMD64 (custom.verus-linux verus-lang/verus) lacks groupName packageRule",
 		},
 		{
+			name: "custom_manager_datasource_template_mismatch",
+			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
+				ren = strings.Replace(ren, "datasourceTemplate: 'custom.verus-linux',", "datasourceTemplate: 'github-releases',", 1)
+				return env, ren, z3s, boot
+			},
+			wantError: "mismatched datasourceTemplate",
+		},
+		{
 			name: "hardcoded_glibc_2_39_in_install_z3",
 			mutate: func(env, ren, z3s, boot string) (string, string, string, string) {
 				z3s = strings.ReplaceAll(z3s, "${Z3_LINUX_AMD64_GLIBC}", "2.39")
