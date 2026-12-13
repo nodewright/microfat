@@ -129,42 +129,26 @@ func VerifyBinary(path string, expectedSize int64, expectedSHA256 string) bool {
 	return hex.EncodeToString(hasher.Sum(nil)) == expectedSHA256
 }
 
-// VerifyVariant inspects the cache directory for an existing variant binary using portable file operations.
-func VerifyVariant(entry *format.VariantEntry, cacheDir string) format.PrewarmResult {
-	res := format.PrewarmResult{
-		Level:            entry.Level,
-		SHA256:           entry.SHA256,
-		UncompressedSize: entry.UncompressedSize,
+// VerifyVariantAtFD inspects cached variant presence and SHA-256 integrity inside cleanDir.
+func VerifyVariantAtFD(_ int, cleanDir string, entry *format.VariantEntry) format.PrewarmResult {
+	res := newBasePrewarmResult(entry)
+	if entry == nil {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = "nil variant entry"
+		return res
 	}
-
-	if cacheDir == "" {
-		resolved, err := format.ResolveExistingCacheDir("")
-		if err != nil {
-			res.Status = format.PrewarmStatusMissing
-			res.Error = fmt.Sprintf("resolving cache directory: %v", err)
-			return res
-		}
-		cacheDir = resolved
-	} else {
-		if _, err := format.OpenAndValidateCacheDirFD(cacheDir, false); err != nil {
-			if isNotExistErr(err) {
-				res.Status = format.PrewarmStatusMissing
-			} else {
-				res.Status = format.PrewarmStatusCorrupted
-			}
-			res.Error = fmt.Sprintf("validating cache directory %s: %v", cacheDir, err)
-			return res
-		}
+	if cleanDir == "" {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = "invalid empty cache directory path"
+		return res
 	}
-
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		res.Status = format.PrewarmStatusCorrupted
 		res.Error = fmt.Sprintf("invalid checksum format %q", entry.SHA256)
 		return res
 	}
 
-	cleanDir := filepath.Clean(cacheDir)
-	cachedBinary := filepath.Join(cleanDir, filepath.Clean(entry.SHA256))
+	cachedBinary := filepath.Join(filepath.Clean(cleanDir), filepath.Clean(entry.SHA256))
 	res.CachedPath = cachedBinary
 
 	stat, err := os.Stat(cachedBinary)
@@ -312,7 +296,8 @@ func MaterializeVariantAtFD(
 	}
 	tmpPath = ""
 
-	if !VerifyBinary(cachedBinary, entry.UncompressedSize, entry.SHA256) {
+	fi, err := os.Stat(cachedBinary)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != entry.UncompressedSize {
 		_ = os.Remove(cachedBinary)
 		return "", fmt.Errorf("%w: failed to verify cached binary %s post-extraction", format.ErrCacheWrite, cachedBinary)
 	}

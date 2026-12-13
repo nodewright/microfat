@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nodewright/microfat/internal/cache"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/microarch"
@@ -106,25 +107,28 @@ func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error 
 		return err
 	}
 	if opts.planOnly {
-		idx, plan, err := pack.PlanPrewarmBinary(f, stat.Size(), levels, opts.cacheDir, admission)
+		plan, err := pack.PlanPrewarmBinaryWithIndex(f, idx, levels, opts.cacheDir, admission)
 		if err != nil {
 			return fmt.Errorf("planning prewarm: %w", err)
 		}
 		return printPrewarmPlan(cmd.OutOrStdout(), idx, plan, opts.jsonOutput)
 	}
 	if opts.verifyOnly {
-		resolvedDir, err := format.ResolveExistingCacheDir(opts.cacheDir)
+		dirFD, resolvedDir, err := format.ResolveExistingCacheDirFD(opts.cacheDir)
 		if err != nil {
 			return fmt.Errorf("resolving cache directory: %w", err)
 		}
-		idx, results, err := pack.VerifyCacheBinary(f, stat.Size(), levels, resolvedDir)
+		if dirFD >= 0 {
+			defer func() { _ = cache.CloseFD(dirFD) }()
+		}
+		results, err := pack.VerifyCacheBinaryAtFD(idx, levels, dirFD, resolvedDir)
 		if err != nil {
 			return fmt.Errorf("verifying cache: %w", err)
 		}
 		return printPrewarmVerification(cmd.OutOrStdout(), path, idx, results, resolvedDir, opts.jsonOutput)
 	}
-	idx, results, runErr := pack.PrewarmBinaryWithOptions(f, stat.Size(), levels, opts.cacheDir, admission)
-	if idx != nil && (runErr == nil || len(results) > 0) {
+	results, runErr := pack.PrewarmBinaryWithIndex(f, idx, levels, opts.cacheDir, admission)
+	if runErr == nil || len(results) > 0 {
 		resolvedDir := opts.cacheDir
 		if len(results) > 0 {
 			resolvedDir = filepath.Dir(results[0].CachedPath)

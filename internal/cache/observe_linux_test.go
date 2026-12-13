@@ -309,3 +309,20 @@ func TestClassifyObservationError(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveVariantAtFDInvalidInputs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fd, resolved, failure := OpenCacheDirForObserve(dir)
+	require.Nil(t, failure)
+	require.GreaterOrEqual(t, fd, 0)
+	defer func() { _ = CloseFD(fd) }()
+
+	nilObs := ObserveVariantAtFD(fd, resolved, nil)
+	require.Equal(t, ObservationUnavailable, nilObs.Status)
+	require.Contains(t, nilObs.Error, "nil variant")
+
+	badObs := ObserveVariantAtFD(fd, resolved, &format.VariantEntry{SHA256: "invalid"})
+	require.Equal(t, ObservationUnavailable, badObs.Status)
+	require.Contains(t, badObs.Error, "SHA-256 identity")
+}

@@ -325,42 +325,19 @@ func VerifyBinary(path string, expectedSize int64, expectedSHA256 string) bool {
 	return true
 }
 
-// VerifyVariant inspects the cache directory for an existing variant binary, validating
-// its existence, uncompressed size, and SHA-256 checksum over an open descriptor without modifying disk state.
-func VerifyVariant(entry *format.VariantEntry, cacheDir string) format.PrewarmResult {
-	res := format.PrewarmResult{
-		Level:            entry.Level,
-		SHA256:           entry.SHA256,
-		UncompressedSize: entry.UncompressedSize,
+// VerifyVariantAtFD inspects cached variant presence and SHA-256 integrity relative to a validated dirFD.
+func VerifyVariantAtFD(dirFD int, cleanDir string, entry *format.VariantEntry) format.PrewarmResult {
+	res := newBasePrewarmResult(entry)
+	if entry == nil {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = "nil variant entry"
+		return res
 	}
-
-	var dirFD int
-	var cleanDir string
-	if cacheDir == "" {
-		resolvedFD, resolved, err := format.ResolveExistingCacheDirFD("")
-		if err != nil {
-			res.Status = format.PrewarmStatusMissing
-			res.Error = fmt.Sprintf("resolving cache directory: %v", err)
-			return res
-		}
-		cleanDir = resolved
-		dirFD = resolvedFD
-	} else {
-		cleanDir = filepath.Clean(cacheDir)
-		resolvedFD, err := format.OpenAndValidateCacheDirFD(cleanDir, false)
-		if err != nil {
-			if isNotExistErr(err) {
-				res.Status = format.PrewarmStatusMissing
-			} else {
-				res.Status = format.PrewarmStatusCorrupted
-			}
-			res.Error = fmt.Sprintf("validating cache directory %s: %v", cacheDir, err)
-			return res
-		}
-		dirFD = resolvedFD
+	if dirFD < 0 || cleanDir == "" {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = "invalid cache directory descriptor"
+		return res
 	}
-	defer func() { _ = CloseFD(dirFD) }()
-
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		res.Status = format.PrewarmStatusCorrupted
 		res.Error = fmt.Sprintf("invalid checksum format %q", entry.SHA256)
@@ -368,8 +345,7 @@ func VerifyVariant(entry *format.VariantEntry, cacheDir string) format.PrewarmRe
 	}
 
 	cachedName := filepath.Clean(entry.SHA256)
-	cachedBinary := filepath.Join(cleanDir, cachedName)
-	res.CachedPath = cachedBinary
+	res.CachedPath = filepath.Join(cleanDir, cachedName)
 
 	fd, err := OpenAndValidateVariantAtFD(dirFD, cachedName, entry, false)
 	if err != nil {
@@ -414,10 +390,11 @@ func createTempFileAt(dirFD int, dirPath string) (int, string, string, error) {
 //  1. Generates a secure temporary file name (.exec-<hex>.tmp) and opens it via Openat with O_CREAT|O_EXCL.
 //  2. Streams the payload via writePayload into an io.MultiWriter(f, hasher).
 //  3. Verifies the computed SHA-256 matches entry.SHA256.
-//  4. Sets permissions to PrivateExecMode (0700), flushes via Sync(), and closes the descriptor.
+//  4. Sets permissions to PrivateExecMode (0700), flushes via Sync(), records staged (dev, ino), and closes it.
 //  5. Atomically renames the temporary file to entry.SHA256 via Renameat.
-//  6. Re-opens and verifies the file descriptor via OpenAndValidateVariantAtFD, then closes it before returning the path.
-//  7. On any error, all temporary files are unlinked via Unlinkat.
+//  6. Opens the target relative to dirFD, checks metadata/size via Fstat, and closes it; if a concurrent writer
+//     replaced the inode after renameat, verifies the descriptor content via SHA-256 before returning.
+//  7. On any error, temporary files (or invalid published targets) are unlinked via Unlinkat.
 //
 // On Unix platforms (Linux, Darwin, BSD), publication and validation are relative to
 // the pinned directory descriptor. The returned path is informational; execution
@@ -429,12 +406,24 @@ func MaterializeVariantAtFD(
 	entry *format.VariantEntry,
 	writePayload func(w io.Writer) error,
 ) (string, error) {
-	path, fd, err := MaterializeAndOpenVariantAtFD(dirFD, dirPath, entry, writePayload)
+	return materializeVariantAtFD(dirFD, dirPath, entry, writePayload, nil)
+}
+
+func materializeVariantAtFD(
+	dirFD int,
+	dirPath string,
+	entry *format.VariantEntry,
+	writePayload func(w io.Writer) error,
+	opener func(int, string) (int, error),
+) (string, error) {
+	pub, err := stageAndPublishVariantAtFD(dirFD, dirPath, entry, writePayload, defaultMaterializeFileOps())
 	if err != nil {
 		return "", err
 	}
-	_ = closeFD(fd)
-	return path, nil
+	if err := validatePublishedNonExecAtFD(dirFD, pub, entry, opener); err != nil {
+		return "", err
+	}
+	return pub.cachedBinary, nil
 }
 
 // MaterializeAndOpenVariantAtFD materializes a variant using the same atomic publication
@@ -464,13 +453,7 @@ func MaterializeAndOpenVariantAtFDWithOpener(
 	writePayload func(w io.Writer) error,
 	opener func(int, string) (int, error),
 ) (string, int, error) {
-	return materializeAndOpenVariantAtFD(dirFD, dirPath, entry, writePayload, opener, materializeFileOps{
-		create: createTempFileAt,
-		chmod:  (*os.File).Chmod,
-		sync:   (*os.File).Sync,
-		close:  (*os.File).Close,
-		rename: renameAtFunc,
-	})
+	return materializeAndOpenVariantAtFD(dirFD, dirPath, entry, writePayload, opener, defaultMaterializeFileOps())
 }
 
 // File-operation injection remains internal so failures can be checked without
@@ -483,43 +466,60 @@ type materializeFileOps struct {
 	rename func(int, string, int, string) error
 }
 
-func materializeAndOpenVariantAtFD(
+func defaultMaterializeFileOps() materializeFileOps {
+	return materializeFileOps{
+		create: createTempFileAt,
+		chmod:  (*os.File).Chmod,
+		sync:   (*os.File).Sync,
+		close:  (*os.File).Close,
+		rename: renameAtFunc,
+	}
+}
+
+type publishedVariant struct {
+	cachedBinary string
+	cachedName   string
+	stagedStat   unix.Stat_t
+	hasStagedID  bool
+}
+
+func stageAndPublishVariantAtFD(
 	dirFD int,
 	dirPath string,
 	entry *format.VariantEntry,
 	writePayload func(w io.Writer) error,
-	opener func(int, string) (int, error),
 	fileOps materializeFileOps,
-) (string, int, error) {
+) (publishedVariant, error) {
 	if dirFD < 0 {
-		return "", -1, fmt.Errorf("%w: invalid directory descriptor", format.ErrCacheWrite)
+		return publishedVariant{}, fmt.Errorf("%w: invalid directory descriptor", format.ErrCacheWrite)
 	}
 	if dirPath == "" {
-		return "", -1, fmt.Errorf("%w: invalid empty cache directory path", format.ErrCacheWrite)
+		return publishedVariant{}, fmt.Errorf("%w: invalid empty cache directory path", format.ErrCacheWrite)
 	}
 	if entry == nil {
-		return "", -1, errors.New("nil variant entry")
+		return publishedVariant{}, errors.New("nil variant entry")
 	}
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
-		return "", -1, fmt.Errorf("%w: invalid variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
+		return publishedVariant{}, fmt.Errorf("%w: invalid variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
 	}
 	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
-		return "", -1, fmt.Errorf("%w: invalid variant uncompressed size %d", format.ErrPayloadTooLarge, entry.UncompressedSize)
+		return publishedVariant{}, fmt.Errorf("%w: invalid variant uncompressed size %d",
+			format.ErrPayloadTooLarge, entry.UncompressedSize)
 	}
 	if writePayload == nil {
-		return "", -1, errors.New("nil writePayload function")
+		return publishedVariant{}, errors.New("nil writePayload function")
 	}
 
 	cleanDir := filepath.Clean(dirPath)
 	cachedName := filepath.Clean(entry.SHA256)
 	cachedBinary := filepath.Join(cleanDir, cachedName)
 	if err := validateCacheReplacementAt(dirFD, cachedName); err != nil {
-		return "", -1, fmt.Errorf("%w: refusing cache replacement: %w", format.ErrCacheWrite, err)
+		return publishedVariant{}, fmt.Errorf("%w: refusing cache replacement: %w", format.ErrCacheWrite, err)
 	}
 
 	tmpFD, tmpName, tmpPath, createErr := fileOps.create(dirFD, cleanDir)
 	if createErr != nil {
-		return "", -1, fmt.Errorf("%w: cannot create temp file in %s: %w", format.ErrCacheWrite, cleanDir, createErr)
+		return publishedVariant{}, fmt.Errorf("%w: cannot create temp file in %s: %w", format.ErrCacheWrite, cleanDir, createErr)
 	}
 
 	tmpFile := os.NewFile(uintptr(tmpFD), tmpPath)
@@ -538,37 +538,115 @@ func materializeAndOpenVariantAtFD(
 	}
 	mw := io.MultiWriter(tmpFile, hasher)
 	if err := writePayload(mw); err != nil {
-		return "", -1, fmt.Errorf("%w: writing variant payload: %w", format.ErrCacheExtract, err)
+		return publishedVariant{}, fmt.Errorf("%w: writing variant payload: %w", format.ErrCacheExtract, err)
 	}
 
 	var sum [sha256.Size]byte
 	var hexBuf [verifyHexDigestLen]byte
 	hex.Encode(hexBuf[:], hasher.Sum(sum[:0]))
 	if string(hexBuf[:]) != entry.SHA256 {
-		return "", -1, fmt.Errorf("%w: expected %s, got %s", format.ErrPayloadCorrupted, entry.SHA256, string(hexBuf[:]))
+		return publishedVariant{}, fmt.Errorf("%w: expected %s, got %s",
+			format.ErrPayloadCorrupted, entry.SHA256, string(hexBuf[:]))
 	}
 
 	if err := fileOps.chmod(tmpFile, format.PrivateExecMode); err != nil {
-		return "", -1, fmt.Errorf("%w: setting permissions on %s: %w", format.ErrCacheWrite, tmpPath, err)
+		return publishedVariant{}, fmt.Errorf("%w: setting permissions on %s: %w", format.ErrCacheWrite, tmpPath, err)
 	}
 	if err := fileOps.sync(tmpFile); err != nil {
-		return "", -1, fmt.Errorf("%w: syncing temp cache file %s: %w", format.ErrCacheWrite, tmpPath, err)
+		return publishedVariant{}, fmt.Errorf("%w: syncing temp cache file %s: %w", format.ErrCacheWrite, tmpPath, err)
 	}
+	var stagedStat unix.Stat_t
+	hasStagedID := unix.Fstat(tmpFD, &stagedStat) == nil
 	if err := fileOps.close(tmpFile); err != nil {
-		return "", -1, fmt.Errorf("%w: closing temp cache file %s: %w", format.ErrCacheWrite, tmpPath, err)
+		return publishedVariant{}, fmt.Errorf("%w: closing temp cache file %s: %w", format.ErrCacheWrite, tmpPath, err)
 	}
 	tmpFile = nil
 
 	if err := fileOps.rename(dirFD, tmpName, dirFD, cachedName); err != nil {
-		return "", -1, fmt.Errorf("%w: renaming temp cache file %s to %s: %w", format.ErrCacheWrite, tmpPath, cachedBinary, err)
+		return publishedVariant{}, fmt.Errorf("%w: renaming temp cache file %s to %s: %w",
+			format.ErrCacheWrite, tmpPath, cachedBinary, err)
 	}
 	tmpName = ""
 
-	vfd, openErr := OpenAndValidateVariantAtFDWithOpener(dirFD, cachedName, entry, false, opener)
+	return publishedVariant{
+		cachedBinary: cachedBinary,
+		cachedName:   cachedName,
+		stagedStat:   stagedStat,
+		hasStagedID:  hasStagedID,
+	}, nil
+}
+
+func validatePublishedNonExecAtFD(
+	dirFD int,
+	pub publishedVariant,
+	entry *format.VariantEntry,
+	opener func(int, string) (int, error),
+) error {
+	if opener == nil {
+		opener = OpenFileAtFunc
+	}
+	fd, openErr := opener(dirFD, pub.cachedName)
 	if openErr != nil {
-		_ = unlinkAtFunc(dirFD, cachedName, 0)
-		return "", -1, fmt.Errorf("%w: opening verified cache file %s: %w", format.ErrCacheWrite, cachedBinary, openErr)
+		var stat unix.Stat_t
+		statErr := unix.Fstatat(dirFD, pub.cachedName, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		classified := classifyFailedCacheOpen(pub.cachedName, openErr, stat, statErr)
+		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
+		return fmt.Errorf("%w: opening verified cache file %s: %w", format.ErrCacheWrite, pub.cachedBinary, classified)
+	}
+	defer func() { _ = closeFD(fd) }()
+
+	var stat unix.Stat_t
+	if statErr := unix.Fstat(fd, &stat); statErr != nil {
+		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
+		return fmt.Errorf("%w: opening verified cache file %s: fstat cache descriptor: %w",
+			format.ErrCacheWrite, pub.cachedBinary, statErr)
+	}
+	if err := checkCacheEntryFields(
+		stat.Uid,
+		stat.Mode&unix.S_IFMT == unix.S_IFREG,
+		stat.Mode&cacheUnsafeModeBits != 0,
+		stat.Mode&unix.S_IXUSR != 0,
+		stat.Size,
+		os.Geteuid(),
+		entry.UncompressedSize,
+		true,
+		true,
+	); err != nil {
+		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
+		return fmt.Errorf("%w: opening verified cache file %s: %w: %s",
+			format.ErrCacheWrite, pub.cachedBinary, err, pub.cachedName)
+	}
+	// Non-executing prewarm can skip a redundant full-file re-hash when renameat
+	// resolved to the exact synced inode we just streamed and hashed.
+	if pub.hasStagedID && stat.Dev == pub.stagedStat.Dev && stat.Ino == pub.stagedStat.Ino {
+		return nil
+	}
+	if !verifyCachedFD(fd, entry.SHA256) {
+		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
+		return fmt.Errorf("%w: opening verified cache file %s: %w: cache file %s checksum mismatch",
+			format.ErrCacheWrite, pub.cachedBinary, ErrChecksumMismatch, pub.cachedName)
+	}
+	return nil
+}
+
+func materializeAndOpenVariantAtFD(
+	dirFD int,
+	dirPath string,
+	entry *format.VariantEntry,
+	writePayload func(w io.Writer) error,
+	opener func(int, string) (int, error),
+	fileOps materializeFileOps,
+) (string, int, error) {
+	pub, err := stageAndPublishVariantAtFD(dirFD, dirPath, entry, writePayload, fileOps)
+	if err != nil {
+		return "", -1, err
 	}
 
-	return cachedBinary, vfd, nil
+	vfd, openErr := OpenAndValidateVariantAtFDWithOpener(dirFD, pub.cachedName, entry, false, opener)
+	if openErr != nil {
+		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
+		return "", -1, fmt.Errorf("%w: opening verified cache file %s: %w", format.ErrCacheWrite, pub.cachedBinary, openErr)
+	}
+
+	return pub.cachedBinary, vfd, nil
 }
