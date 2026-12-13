@@ -14,6 +14,7 @@ import (
 	"github.com/nodewright/microfat/internal/format"
 	"golang.org/x/sys/unix"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -781,4 +782,215 @@ func TestOpenAndValidateFD_RetriesPreadOnEINTR(t *testing.T) {
 		require.ErrorIs(t, err, ErrChecksumMismatch)
 		require.Equal(t, -1, fd)
 	})
+}
+
+func TestMaterializeVariantAtFD_SingleHashAndConcurrentSwap(t *testing.T) {
+	origStream := StreamHashStartedFunc
+	origVerify := VerifyHashStartedFunc
+	t.Cleanup(func() {
+		StreamHashStartedFunc = origStream
+		VerifyHashStartedFunc = origVerify
+	})
+
+	payload := []byte("single-pass-materialize-payload-0123456789abcdef")
+	sum := sha256.Sum256(payload)
+	entry := &format.VariantEntry{
+		Level:            "v1",
+		SHA256:           hex.EncodeToString(sum[:]),
+		UncompressedSize: int64(len(payload)),
+	}
+	writer := func(w io.Writer) error {
+		_, err := w.Write(payload)
+		return err
+	}
+
+	var streamCount, verifyCount int
+	StreamHashStartedFunc = func() { streamCount++ }
+	VerifyHashStartedFunc = func() { verifyCount++ }
+
+	t.Run("NonExecutingMaterializeHashesOnceAndExecutingHashesTwice", func(t *testing.T) {
+		dir := t.TempDir()
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(dirFD) }()
+
+		streamCount, verifyCount = 0, 0
+		outPath, err := MaterializeVariantAtFD(dirFD, dir, entry, writer)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, entry.SHA256), outPath)
+		assert.Equal(t, 1, streamCount, "staging stream hashes once")
+		assert.Equal(t, 0, verifyCount, "same-inode non-executing materialization skips second full-file hash")
+
+		// Executing callers retain full post-rename descriptor re-verification.
+		require.NoError(t, os.Remove(outPath))
+		streamCount, verifyCount = 0, 0
+		openPath, vfd, err := MaterializeAndOpenVariantAtFD(dirFD, dir, entry, writer)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = closeFD(vfd) })
+		assert.Equal(t, outPath, openPath)
+		assert.Equal(t, 1, streamCount)
+		assert.Equal(t, 1, verifyCount)
+	})
+
+	t.Run("ConcurrentInodeSwapValidTriggersFallbackHashAndSucceeds", func(t *testing.T) {
+		dir := t.TempDir()
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(dirFD) }()
+
+		swappedSrc := filepath.Join(t.TempDir(), "valid-swap")
+		require.NoError(t, os.WriteFile(swappedSrc, payload, 0o700))
+
+		streamCount, verifyCount = 0, 0
+		outPath, err := materializeVariantAtFD(dirFD, dir, entry, writer, func(d int, name string) (int, error) {
+			require.NoError(t, os.Rename(swappedSrc, filepath.Join(dir, name)))
+			return OpenFileAtFunc(d, name)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(dir, entry.SHA256), outPath)
+		assert.Equal(t, 1, streamCount)
+		assert.Equal(t, 1, verifyCount, "changed inode must trigger fallback full-file verification")
+	})
+
+	t.Run("ConcurrentInodeSwapCorruptTriggersFallbackHashAndUnlinks", func(t *testing.T) {
+		dir := t.TempDir()
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(dirFD) }()
+
+		corrupt := bytes.Repeat([]byte{0xCC}, len(payload))
+		swappedSrc := filepath.Join(t.TempDir(), "corrupt-swap")
+		require.NoError(t, os.WriteFile(swappedSrc, corrupt, 0o700))
+
+		streamCount, verifyCount = 0, 0
+		_, err = materializeVariantAtFD(dirFD, dir, entry, writer, func(d int, name string) (int, error) {
+			require.NoError(t, os.Rename(swappedSrc, filepath.Join(dir, name)))
+			return OpenFileAtFunc(d, name)
+		})
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		require.ErrorIs(t, err, ErrChecksumMismatch)
+		assert.Equal(t, 1, verifyCount)
+		require.NoFileExists(t, filepath.Join(dir, entry.SHA256))
+	})
+
+	t.Run("PostRenameMetadataAndFstatRejections", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			opener func(dir string, dirFD int, name string) (int, error)
+			want   error
+		}{
+			{
+				name: "fstat_bad_fd",
+				opener: func(_ string, dirFD int, name string) (int, error) {
+					fd, err := OpenFileAtFunc(dirFD, name)
+					if err == nil {
+						_ = CloseFD(fd)
+					}
+					return fd, err
+				},
+				want: format.ErrCacheWrite,
+			},
+			{
+				name: "unsafe_mode",
+				opener: func(dir string, dirFD int, name string) (int, error) {
+					const unsafePerm = 0o720
+					require.NoError(t, os.Chmod(filepath.Join(dir, name), unsafePerm))
+					return OpenFileAtFunc(dirFD, name)
+				},
+				want: ErrUnsafeFile,
+			},
+			{
+				name: "missing_exec_bit",
+				opener: func(dir string, dirFD int, name string) (int, error) {
+					require.NoError(t, os.Chmod(filepath.Join(dir, name), 0o600))
+					return OpenFileAtFunc(dirFD, name)
+				},
+				want: ErrNotExecutable,
+			},
+			{
+				name: "size_mismatch",
+				opener: func(dir string, dirFD int, name string) (int, error) {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("short"), 0o700))
+					return OpenFileAtFunc(dirFD, name)
+				},
+				want: ErrSizeMismatch,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+				require.NoError(t, err)
+				defer func() { _ = unix.Close(dirFD) }()
+
+				_, err = materializeVariantAtFD(dirFD, dir, entry, writer, func(d int, name string) (int, error) {
+					return tc.opener(dir, d, name)
+				})
+				require.ErrorIs(t, err, format.ErrCacheWrite)
+				require.ErrorIs(t, err, tc.want)
+				if errors.Is(tc.want, ErrSizeMismatch) {
+					assert.Contains(t, err.Error(), "expected ")
+					assert.Contains(t, err.Error(), "got ")
+				}
+				require.NoFileExists(t, filepath.Join(dir, entry.SHA256))
+			})
+		}
+	})
+
+	t.Run("PostRenameVanishedReturnsNotExistNotUnsafe", func(t *testing.T) {
+		dir := t.TempDir()
+		dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		defer func() { _ = unix.Close(dirFD) }()
+
+		_, err = materializeVariantAtFD(dirFD, dir, entry, writer, func(d int, name string) (int, error) {
+			require.NoError(t, os.Remove(filepath.Join(dir, name)))
+			return OpenFileAtFunc(d, name)
+		})
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		require.ErrorIs(t, err, unix.ENOENT)
+		assert.NotErrorIs(t, err, ErrUnsafeFile)
+	})
+}
+
+func TestVerifyVariantAtFDAndNilGuards(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	defer func() { _ = unix.Close(dirFD) }()
+
+	nilRes := VerifyVariant(nil, dir)
+	assert.False(t, nilRes.Valid)
+	assert.Equal(t, format.PrewarmStatusCorrupted, nilRes.Status)
+	assert.Contains(t, nilRes.Error, "nil variant entry")
+
+	nilAtFD := VerifyVariantAtFD(dirFD, dir, nil)
+	assert.False(t, nilAtFD.Valid)
+	assert.Equal(t, format.PrewarmStatusCorrupted, nilAtFD.Status)
+
+	payload := []byte("verify-variant-at-fd-payload")
+	sum := sha256.Sum256(payload)
+	entry := &format.VariantEntry{
+		Level:            "v1",
+		SHA256:           hex.EncodeToString(sum[:]),
+		UncompressedSize: int64(len(payload)),
+	}
+
+	badFD := VerifyVariantAtFD(-1, dir, entry)
+	assert.False(t, badFD.Valid)
+	assert.Equal(t, format.PrewarmStatusCorrupted, badFD.Status)
+
+	badSum := VerifyVariantAtFD(dirFD, dir, &format.VariantEntry{Level: "v1", SHA256: "bad"})
+	assert.Equal(t, format.PrewarmStatusCorrupted, badSum.Status)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, entry.SHA256), payload, 0o700))
+	okRes := VerifyVariantAtFD(dirFD, dir, entry)
+	assert.True(t, okRes.Valid)
+	assert.Equal(t, format.PrewarmStatusValid, okRes.Status)
+
+	emptyDirErr := VerifyVariantDirError(entry, "", unix.ENOENT)
+	assert.False(t, emptyDirErr.Valid)
+	assert.Equal(t, format.PrewarmStatusMissing, emptyDirErr.Status)
+	assert.Contains(t, emptyDirErr.Error, "resolving cache directory")
 }

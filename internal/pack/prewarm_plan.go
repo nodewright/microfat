@@ -156,12 +156,35 @@ func PlanPrewarmBinary(
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading index: %w", err)
 	}
-	selected, total, err := selectPrewarmVariants(idx, targetLevels, opts)
+	plan, err := PlanPrewarmBinaryWithIndex(r, idx, targetLevels, cacheDir, opts)
 	if err != nil {
 		return nil, nil, err
 	}
+	return idx, plan, nil
+}
+
+// PlanPrewarmBinaryWithIndex plans cache prewarming using a pre-parsed index and a single pinned cache directory FD.
+func PlanPrewarmBinaryWithIndex(
+	r io.ReaderAt,
+	idx *format.Index,
+	targetLevels []string,
+	cacheDir string,
+	opts PrewarmOptions,
+) (*PrewarmPlan, error) {
+	if r == nil {
+		return nil, errors.New("nil binary reader")
+	}
+	selected, total, err := selectPrewarmVariants(idx, targetLevels, opts)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := readVerifiedDictionary(r, idx); err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+
+	dirFD, resolvedDir, dirFailure := cache.OpenCacheDirForObserve(cacheDir)
+	if dirFD >= 0 {
+		defer func() { _ = cache.CloseFD(dirFD) }()
 	}
 
 	plan := &PrewarmPlan{Entries: make([]PrewarmPlanEntry, 0, len(selected)), UniquePayloadBytes: total}
@@ -170,7 +193,11 @@ func PlanPrewarmBinary(
 	for _, entry := range selected {
 		observation, seen := observations[entry.SHA256]
 		if !seen {
-			observation = cache.ObserveVariant(&entry, cacheDir)
+			if dirFailure != nil {
+				observation = cache.ObserveVariantDirError(*dirFailure, &entry)
+			} else {
+				observation = cache.ObserveVariantAtFD(dirFD, resolvedDir, &entry)
+			}
 			observations[entry.SHA256] = observation
 			plan.UniquePayloadCount++
 			// #nosec G115 -- selectPrewarmVariants requires a positive size bounded by format.MaxPayloadSize.
@@ -194,7 +221,7 @@ func PlanPrewarmBinary(
 		}
 		plan.Entries = append(plan.Entries, result)
 	}
-	return idx, plan, nil
+	return plan, nil
 }
 
 func checkPrewarmDecoders(idx *format.Index, entry format.VariantEntry) error {
