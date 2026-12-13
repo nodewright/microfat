@@ -33,14 +33,16 @@ import (
 )
 
 const (
-	percentMultiplier       = 100.0
-	keyValueParts           = 2
-	defaultDirMode          = 0o750
-	pprofHeaderTimeoutSec   = 3
-	pprofReadHeaderTimeout  = pprofHeaderTimeoutSec * time.Second
-	sourceDateEpochEnv      = pack.SourceDateEpochEnv
-	creationDateUnavailable = "unavailable"
-	flagNameFormatVersion   = "format-version"
+	percentMultiplier            = 100.0
+	keyValueParts                = 2
+	defaultDirMode               = 0o750
+	pprofHeaderTimeoutSec        = 3
+	pprofReadHeaderTimeout       = pprofHeaderTimeoutSec * time.Second
+	sourceDateEpochEnv           = pack.SourceDateEpochEnv
+	creationDateUnavailable      = "unavailable"
+	flagNameFormatVersion        = "format-version"
+	flagNamePruneRedundant       = "prune-redundant"
+	flagNamePruneMinUniqueBlocks = "prune-min-unique-blocks"
 	// UTC RFC3339 dates have four-digit years, from 0000 through 9999.
 	minCreationDateUnix int64 = -62167219200
 	maxCreationDateUnix int64 = 253402300799
@@ -249,13 +251,14 @@ func newInspectCmd() *cobra.Command {
 			if jsonOutput {
 				out := struct {
 					*format.Index
-					ContainerFormat        string                `json:"container_format"`
-					StubEngine             string                `json:"stub_engine"`
-					TotalBlockCount        int                   `json:"total_block_count,omitempty,omitzero"`
-					UniqueBlockCount       int                   `json:"unique_block_count,omitempty,omitzero"`
-					DeduplicatedBlockCount int                   `json:"deduplicated_block_count,omitempty,omitzero"`
-					ElfFilterVersion       string                `json:"elffilter_version,omitempty"`
-					BuildInfo              *pack.BinaryBuildInfo `json:"buildinfo,omitempty"`
+					ContainerFormat        string                         `json:"container_format"`
+					StubEngine             string                         `json:"stub_engine"`
+					TotalBlockCount        int                            `json:"total_block_count,omitempty,omitzero"`
+					UniqueBlockCount       int                            `json:"unique_block_count,omitempty,omitzero"`
+					DeduplicatedBlockCount int                            `json:"deduplicated_block_count,omitempty,omitzero"`
+					ElfFilterVersion       string                         `json:"elffilter_version,omitempty"`
+					VariantContributions   []format.V3VariantContribution `json:"variant_contributions,omitempty"`
+					BuildInfo              *pack.BinaryBuildInfo          `json:"buildinfo,omitempty"`
 				}{
 					Index:                  idx,
 					ContainerFormat:        diag.ContainerFormat,
@@ -264,6 +267,7 @@ func newInspectCmd() *cobra.Command {
 					UniqueBlockCount:       diag.UniqueBlockCount,
 					DeduplicatedBlockCount: diag.DeduplicatedBlockCount,
 					ElfFilterVersion:       diag.ElfFilterVersion,
+					VariantContributions:   diag.VariantContributions,
 					BuildInfo:              buildInfoReport,
 				}
 				if err := json.MarshalWrite(cmd.OutOrStdout(), out, jsontext.WithIndent("  ")); err != nil {
@@ -292,11 +296,7 @@ func newInspectCmd() *cobra.Command {
 			_, _ = fmt.Fprintf(out, "Created Unix:      %d\n\n", idx.CreatedUnix)
 
 			_, _ = fmt.Fprintf(out, "Embedded Variants (%d total):\n", len(idx.Variants))
-			for _, v := range idx.Variants {
-				ratio := float64(v.CompressedSize) / float64(v.UncompressedSize) * percentMultiplier
-				_, _ = fmt.Fprintf(out, "  • %-6s [%s] offset: %10d | comp: %10d B | raw: %10d B (%.1f%%) | sha256: %.12s...\n",
-					v.Level, v.Compression, v.Offset, v.CompressedSize, v.UncompressedSize, ratio, v.SHA256)
-			}
+			printInspectVariants(out, idx, diag)
 			if buildInfoReport != nil {
 				printInspectBuildInfo(out, buildInfoReport)
 			}
@@ -650,6 +650,33 @@ func explicitFormatVersion(cmd *cobra.Command, version int) int {
 	return 0
 }
 
+func explicitPruneMinUniqueBlocks(cmd *cobra.Command, threshold int) int {
+	if cmd.Flags().Changed(flagNamePruneMinUniqueBlocks) {
+		return threshold
+	}
+	return 0
+}
+
+func printInspectVariants(out io.Writer, idx *format.Index, diag format.V3Diagnostics) {
+	hasContrib := len(diag.VariantContributions) == len(idx.Variants)
+	for i, v := range idx.Variants {
+		ratio := float64(v.CompressedSize) / float64(v.UncompressedSize) * percentMultiplier
+		if hasContrib {
+			c := diag.VariantContributions[i]
+			_, _ = fmt.Fprintf(
+				out,
+				"  • %-6s [%s] offset: %10d | comp: %10d B | raw: %10d B (%.1f%%) | "+
+					"blocks: %d total, %d unique (+%d B marginal) | sha256: %.12s...\n",
+				v.Level, v.Compression, v.Offset, v.CompressedSize, v.UncompressedSize, ratio,
+				c.TotalBlockCount, c.UniqueBlockCount, c.MarginalCompressedBytes, v.SHA256,
+			)
+			continue
+		}
+		_, _ = fmt.Fprintf(out, "  • %-6s [%s] offset: %10d | comp: %10d B | raw: %10d B (%.1f%%) | sha256: %.12s...\n",
+			v.Level, v.Compression, v.Offset, v.CompressedSize, v.UncompressedSize, ratio, v.SHA256)
+	}
+}
+
 func validateTrimFlags(cmd *cobra.Command, targetLevel, maxLevel, disabledVariants, policyName string) error {
 	if cmd.Flags().Changed("level") {
 		if strings.TrimSpace(targetLevel) == "" {
@@ -752,6 +779,12 @@ func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
 	if flags.FormatVersion != 0 {
 		opts.FormatVersion = flags.FormatVersion
 	}
+	if flags.PruneRedundant {
+		opts.V3PruneRedundant = true
+	}
+	if flags.PruneMinUniqueBlocks > 0 {
+		opts.V3PruneMinUniqueBlocks = flags.PruneMinUniqueBlocks
+	}
 }
 
 func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) error {
@@ -769,6 +802,9 @@ func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) erro
 	}
 	if cmd.Flags().Changed("dict-size") && (flags.DictSize <= 0 || flags.DictSize > codec.MaxDictSize) {
 		return fmt.Errorf("flag --dict-size must be between 1 and %d bytes (got %d)", codec.MaxDictSize, flags.DictSize)
+	}
+	if cmd.Flags().Changed(flagNamePruneMinUniqueBlocks) && flags.PruneMinUniqueBlocks <= 0 {
+		return fmt.Errorf("flag --%s must be >= 1 (got %d)", flagNamePruneMinUniqueBlocks, flags.PruneMinUniqueBlocks)
 	}
 	return nil
 }
@@ -803,6 +839,34 @@ func printPackV3Summary(idx *format.Index) {
 	}
 }
 
+func printPackResultDetails(idx *format.Index, pgoApplied map[string]string, pruneReport *pack.V3PruneReport) {
+	diag := idx.Diagnostics()
+	hasContrib := len(diag.VariantContributions) == len(idx.Variants)
+	printPackV3Summary(idx)
+	for i, v := range idx.Variants {
+		pgoSegment := ""
+		if pgoApplied != nil {
+			pgoSegment = fmt.Sprintf(" (pgo: %-20s)", pgoApplied[v.Level])
+		}
+		blockSegment := ""
+		if hasContrib {
+			c := diag.VariantContributions[i]
+			blockSegment = fmt.Sprintf(" | blocks: %d total, %d unique (+%d B marginal)",
+				c.TotalBlockCount, c.UniqueBlockCount, c.MarginalCompressedBytes)
+		}
+		fmt.Printf("  • %-6s [%s]%s -> uncompressed: %d B | compressed: %d B%s\n",
+			v.Level, v.Compression, pgoSegment, v.UncompressedSize, v.CompressedSize, blockSegment)
+	}
+	if pruneReport != nil && len(pruneReport.Aliased) > 0 {
+		fmt.Printf("  • Format v3 --prune-redundant: %d variant(s) aliased (%d pool block(s) dropped, min-unique-blocks=%d)\n",
+			len(pruneReport.Aliased), pruneReport.DroppedBlocks, pruneReport.MinUniqueBlocks)
+		for _, a := range pruneReport.Aliased {
+			fmt.Printf("    - %s -> aliased to %s (%d unique block(s) before pruning)\n",
+				a.Level, a.AliasedTo, a.UniqueBlocksBefore)
+		}
+	}
+}
+
 func runManifestPack(cmd *cobra.Command, flags builder.BuildOptions, rawCompression []string) error {
 	m, err := builder.LoadManifest(flags.ManifestPath)
 	if err != nil {
@@ -819,10 +883,7 @@ func runManifestPack(cmd *cobra.Command, flags builder.BuildOptions, rawCompress
 		return fmt.Errorf("packaging error: %w", err)
 	}
 	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
-	printPackV3Summary(res.Index)
-	for _, v := range res.Index.Variants {
-		fmt.Printf("  • %-6s [%s] -> uncompressed: %d B | compressed: %d B\n", v.Level, v.Compression, v.UncompressedSize, v.CompressedSize)
-	}
+	printPackResultDetails(res.Index, nil, res.V3PruneReport)
 	if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 	}
@@ -900,6 +961,10 @@ func runDirectPack(
 	opts.ABIReportCallback = func(report *pack.ArtifactABIReport) {
 		artifactABIReport = report
 	}
+	var pruneReport *pack.V3PruneReport
+	opts.V3PruneReportCallback = func(report *pack.V3PruneReport) {
+		pruneReport = report
+	}
 	applyDirectPackFlags(&opts, flags)
 	opts.WarnFunc = func(format string, args ...any) {
 		var msg string
@@ -918,10 +983,7 @@ func runDirectPack(
 	}
 
 	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(idx.Variants), flags.OutputPath)
-	printPackV3Summary(idx)
-	for _, v := range idx.Variants {
-		fmt.Printf("  • %-6s [%s] -> uncompressed: %d B | compressed: %d B\n", v.Level, v.Compression, v.UncompressedSize, v.CompressedSize)
-	}
+	printPackResultDetails(idx, nil, pruneReport)
 	if err := printABIReport(cmd.OutOrStdout(), artifactABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", flags.OutputPath, err)
 	}
@@ -933,6 +995,7 @@ func runDirectPack(
 func manifestBuildOptions(cmd *cobra.Command, flags builder.BuildOptions) builder.BuildOptions {
 	flags.DictSize = explicitDictionarySize(cmd, flags.DictSize)
 	flags.FormatVersion = explicitFormatVersion(cmd, flags.FormatVersion)
+	flags.PruneMinUniqueBlocks = explicitPruneMinUniqueBlocks(cmd, flags.PruneMinUniqueBlocks)
 	flags.Stdout = cmd.OutOrStdout()
 	flags.Stderr = cmd.ErrOrStderr()
 	if flags.WarnFunc == nil {
@@ -957,6 +1020,10 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Target shared Zstandard dictionary size in bytes (default: 112 KB)")
 	cmd.Flags().IntVar(&flags.FormatVersion, flagNameFormatVersion, format.FormatVersionCurrent,
 		"Binary format specification version (2 = compact binary table, 3 = block-deduplicated container; Format v1 was removed in v0.4.0)")
+	cmd.Flags().BoolVar(&flags.PruneRedundant, flagNamePruneRedundant, false,
+		"Statically alias higher Format v3 variants with insufficient unique blocks to compatible predecessors")
+	cmd.Flags().IntVar(&flags.PruneMinUniqueBlocks, flagNamePruneMinUniqueBlocks, 0,
+		"Minimum unique blocks required to retain a higher Format v3 tier under --prune-redundant (default: 1)")
 	cmd.Flags().BoolVar(&flags.SkipELFValidation, "skip-elf-validation", false,
 		"Skip ELF platform, architecture and executable structure validation")
 	cmd.Flags().BoolVar(&flags.AllowMixedABI, "allow-mixed-abi", false,
@@ -1018,12 +1085,7 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 			}
 
 			fmt.Printf("\nSuccessfully built and packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
-			printPackV3Summary(res.Index)
-			for _, v := range res.Index.Variants {
-				pgoFlag := res.VariantPGOApplied[v.Level]
-				fmt.Printf("  • %-6s [%s] (pgo: %-20s) -> uncompressed: %d B | compressed: %d B\n",
-					v.Level, v.Compression, pgoFlag, v.UncompressedSize, v.CompressedSize)
-			}
+			printPackResultDetails(res.Index, res.VariantPGOApplied, res.V3PruneReport)
 			if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
 				return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 			}

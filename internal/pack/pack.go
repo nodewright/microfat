@@ -55,32 +55,35 @@ type WarnFunc func(format string, args ...any)
 
 // Options configures the packaging process.
 type Options struct {
-	StubPath           string
-	OutputPath         string
-	AppName            string
-	TargetOS           string
-	TargetArch         string
-	Variants           map[string]string // level -> binary path
-	Profile            string            // "latency", "balanced", "size"
-	Compression        string            // "zstd", "lz4", "none" (or "zstd:best")
-	CompressionLevel   string            // level string or numeric
-	EnableDict         bool              // Train and embed a shared Zstandard dictionary across variants
-	DictProfitable     bool              // Train a candidate dictionary and embed it only when strictly smaller than no-dictionary
-	DictSize           int               // Target dictionary size in bytes (default: 112 KB)
-	MaxSpoolBytes      int64             // Optional staging spool limit in bytes for DictProfitable (0 uses MaxDictProfitabilitySpoolBytes)
-	VariantCompression map[string]VariantCompressionOptions
-	Permissions        os.FileMode
-	FormatVersion      int                                       // FormatVersion2 (default) or FormatVersion3
-	V3AvgChunkSize     int                                       // Optional target FastCDC average chunk size for Format v3 (0 uses 128 KiB)
-	V3DisableELFFilter bool                                      // Disable reversible ISA filter normalization in Format v3
-	CreatedUnix        *int64                                    // Optional creation epoch in Unix seconds; nil uses the wall clock
-	SkipELFValidation  bool                                      // Optional flag to bypass ELF header validation (primarily for testing)
-	AllowMixedABI      bool                                      // Allow packaging variants with differing declared ABI requirements
-	ABIReportCallback  func(report *ArtifactABIReport)           // Optional callback receiving the aggregate ABI report
-	WarnFunc           WarnFunc                                  // Optional diagnostic warning callback for non-fatal assembly telemetry
-	VariantValidator   func(level, snapshottedPath string) error // Optional validation callback on privately snapshotted variants
-	VariantWorkerLimit int                                       // Optional positive limit for outer variant workers
-	VariantWorkers     func(int)                                 // Optional callback reporting the selected outer worker count
+	StubPath               string
+	OutputPath             string
+	AppName                string
+	TargetOS               string
+	TargetArch             string
+	Variants               map[string]string // level -> binary path
+	Profile                string            // "latency", "balanced", "size"
+	Compression            string            // "zstd", "lz4", "none" (or "zstd:best")
+	CompressionLevel       string            // level string or numeric
+	EnableDict             bool              // Train and embed a shared Zstandard dictionary across variants
+	DictProfitable         bool              // Train a candidate dictionary and embed it only when strictly smaller than no-dictionary
+	DictSize               int               // Target dictionary size in bytes (default: 112 KB)
+	MaxSpoolBytes          int64             // Optional staging spool limit for DictProfitable (0 uses MaxDictProfitabilitySpoolBytes)
+	VariantCompression     map[string]VariantCompressionOptions
+	Permissions            os.FileMode
+	FormatVersion          int                                       // FormatVersion2 (default) or FormatVersion3
+	V3AvgChunkSize         int                                       // Optional FastCDC average chunk size for Format v3 (0 = 128 KiB)
+	V3DisableELFFilter     bool                                      // Disable reversible ISA filter normalization in Format v3
+	V3PruneRedundant       bool                                      // Statically alias redundant higher Format v3 tiers to predecessors
+	V3PruneMinUniqueBlocks int                                       // Min unique blocks to keep a higher v3 tier (0 defaults to 1)
+	V3PruneReportCallback  func(report *V3PruneReport)               // Optional callback receiving Format v3 pruning telemetry
+	CreatedUnix            *int64                                    // Optional creation epoch in Unix seconds; nil uses wall clock
+	SkipELFValidation      bool                                      // Bypass ELF validation (primarily for tests)
+	AllowMixedABI          bool                                      // Allow packaging variants with differing declared ABI requirements
+	ABIReportCallback      func(report *ArtifactABIReport)           // Optional callback receiving the aggregate ABI report
+	WarnFunc               WarnFunc                                  // Optional diagnostic warning callback for non-fatal assembly telemetry
+	VariantValidator       func(level, snapshottedPath string) error // Optional validator on snapshotted variants
+	VariantWorkerLimit     int                                       // Optional positive limit for outer variant workers
+	VariantWorkers         func(int)                                 // Optional callback reporting the selected outer worker count
 }
 
 func (o *Options) warnf(format string, args ...any) {
@@ -289,12 +292,26 @@ func Pack(opts Options) (*format.Index, error) {
 		}
 	}
 
+	var abiReport *ArtifactABIReport
+	if opts.V3PruneRedundant && opts.FormatVersion == format.FormatVersion3 {
+		userABICB := opts.ABIReportCallback
+		opts.ABIReportCallback = func(report *ArtifactABIReport) {
+			abiReport = report
+			if userABICB != nil {
+				userABICB(report)
+			}
+		}
+		defer func() {
+			opts.ABIReportCallback = userABICB
+		}()
+	}
+
 	if err := validatePayloadABIs(&opts, levels); err != nil {
 		return nil, err
 	}
 
 	if opts.FormatVersion == format.FormatVersion3 {
-		return packV3(&opts, levels, createdUnix)
+		return packV3(&opts, levels, createdUnix, abiReport)
 	}
 
 	dictBytes, dictSHAHex, err := prepareSharedDictionary(&opts, levels)
@@ -499,8 +516,17 @@ func validateDictionaryAndFormatOptions(opts *Options) error {
 		return fmt.Errorf("%w: got version %d, expected %d or %d",
 			format.ErrUnsupportedVersion, opts.FormatVersion, format.FormatVersion2, format.FormatVersion3)
 	}
+	if opts.V3PruneMinUniqueBlocks < 0 {
+		return fmt.Errorf("invalid --prune-min-unique-blocks %d: must be >= 1", opts.V3PruneMinUniqueBlocks)
+	}
+	if opts.V3PruneMinUniqueBlocks > 0 && !opts.V3PruneRedundant {
+		return errors.New("--prune-min-unique-blocks requires --prune-redundant")
+	}
 	if opts.FormatVersion == 0 {
 		opts.FormatVersion = format.FormatVersionCurrent
+	}
+	if opts.V3PruneRedundant && opts.FormatVersion != format.FormatVersion3 {
+		return errors.New("--prune-redundant is only supported with Format v3 (--format-version 3)")
 	}
 	return nil
 }
