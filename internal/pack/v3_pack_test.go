@@ -1491,6 +1491,11 @@ func TestPackV3ProbeFilterEquivalenceAndDidSplit(t *testing.T) {
 	}
 	_, _, _, err = v3ExtractCandidateChunk(bigRaw, nil, splitChunks[0], bigRange, true, format.V3MachineNone+99, true, &chunkScratch)
 	require.ErrorIs(t, err, format.ErrInvalidELFRange)
+	_, _, _, err = v3ExtractCandidateChunk(
+		bigRaw, nil, format.V3ExecRange{Start: 0, End: uint64(format.V3MaxBlockRawSize) + 1},
+		bigRange, true, format.V3MachineX86_64, true, &chunkScratch,
+	)
+	require.ErrorIs(t, err, format.ErrInvalidV3Block)
 
 	// 4. Full Pack + VerifyBinary + ExtractVariantBytes round-trip on oversized (>4 MiB) exec ELF.
 	work := t.TempDir()
@@ -1615,10 +1620,128 @@ func TestPackV3RawReleaseAndCompressedPoolEdgeCases(t *testing.T) {
 		require.NoError(t, spoolPool.writeBlocksTo(&okOut))
 		assert.Equal(t, "spooled-payload", okOut.String())
 
-		// Store after underlying file closed fails cleanly; Close() handles already-closed file error or nil gracefully.
+		// Truncating spool file triggers short-copy detection deterministically in writeBlocksTo.
+		require.NoError(t, os.Truncate(spoolPath, 2))
+		require.ErrorContains(t, spoolPool.writeBlocksTo(&okOut), "short copy")
+
+		// Store/Close after underlying file closed fails cleanly while still removing spool file.
 		require.NoError(t, spoolPool.file.Close())
 		require.ErrorContains(t, spoolPool.store(1, []byte("after-close")), "spooling compressed block 1")
-		_ = os.Remove(spoolPath)
+		require.Error(t, spoolPool.Close())
+		_, statErr := os.Stat(spoolPath)
+		assert.True(t, os.IsNotExist(statErr))
 		assertNoV3SpoolFiles(t, spoolDir)
+
+		// Close propagates os.Remove failure when spool path points to a non-empty directory.
+		nonEmptyDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(nonEmptyDir, "keep"), []byte("x"), defaultFileMode))
+		badRemovePool := &v3CompressedPool{path: nonEmptyDir}
+		require.Error(t, badRemovePool.Close())
+
+		// writeV3FatBinaryFile surfaces pool writeBlocksTo failures cleanly.
+		stubPath := filepath.Join(nonEmptyDir, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+		brokenSpoolDir := t.TempDir()
+		brokenPool, err := newV3CompressedPool(true, brokenSpoolDir, 1)
+		require.NoError(t, err)
+		require.NoError(t, brokenPool.store(0, []byte("blk")))
+		require.NoError(t, brokenPool.file.Close()) // force ReadAt error in writeBlocksTo while file path stays clean
+		badWriteOpts := DefaultOptions()
+		badWriteOpts.StubPath = stubPath
+		badWriteOpts.OutputPath = filepath.Join(t.TempDir(), "broken.fat")
+		_, err = writeV3FatBinaryFile(
+			&badWriteOpts, 0, 0, nil,
+			[]*v3PendingBlock{{codecByte: format.V3CodecLZ4, rawSize: 3}},
+			brokenPool, nil,
+		)
+		require.ErrorContains(t, err, "writing spooled compressed block 0")
+		_ = os.Remove(brokenPool.path)
+
+		// Non-zstd codec with reuseOutput (spooled) and invalid spoolDir error path in compressV3BlocksToPool.
+		lz4Codec, lzErr := codec.Get(codec.AlgorithmLZ4)
+		require.NoError(t, lzErr)
+		_, _, _, err = compressV3BlocksToPool(
+			[]*v3PendingBlock{{codecByte: format.V3CodecLZ4, codecImpl: lz4Codec, compLevel: testCompressionFastest, raw: []byte("lz4-spool")}},
+			nil, 1, nil, true, filepath.Join(t.TempDir(), "missing-spool-dir"), false,
+		)
+		require.ErrorContains(t, err, "creating v3 spool file")
+
+		lz4SpoolDir := t.TempDir()
+		lz4Pool, lz4Total, _, err := compressV3BlocksToPool(
+			[]*v3PendingBlock{{codecByte: format.V3CodecLZ4, codecImpl: lz4Codec, compLevel: testCompressionFastest, raw: []byte("lz4-spool")}},
+			nil, 1, nil, true, lz4SpoolDir, true,
+		)
+		require.NoError(t, err)
+		assert.Positive(t, lz4Total)
+		var lz4Written bytes.Buffer
+		require.NoError(t, lz4Pool.writeBlocksTo(&lz4Written))
+		assert.Equal(t, lz4Total, int64(lz4Written.Len()))
+		require.NoError(t, lz4Pool.Close())
+		assertNoV3SpoolFiles(t, lz4SpoolDir)
+	})
+
+	t.Run("evaluate_dict_profitability_pass2_budget_and_marshal_errors", func(t *testing.T) {
+		t.Parallel()
+		const (
+			evalRows     = 512
+			dictTargetSz = 4096
+		)
+		var bufA, bufB bytes.Buffer
+		for i := range evalRows {
+			bufA.WriteString("eval_prof_block_a_" + strconv.Itoa(i) + "\n")
+			bufB.WriteString("eval_prof_block_b_" + strconv.Itoa(i) + "\n")
+		}
+		makeBlocks := func() []*v3PendingBlock {
+			return []*v3PendingBlock{
+				{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: testCompressionFastest, raw: bytes.Clone(bufA.Bytes())},
+				{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: testCompressionFastest, raw: bytes.Clone(bufB.Bytes())},
+			}
+		}
+		baseBlocks := makeBlocks()
+		dict, err := trainV3SharedDictionary(
+			baseBlocks, []string{"v1", "v2"}, &Options{EnableDict: true, DictSize: dictTargetSz},
+		)
+		require.NoError(t, err)
+		require.NotEmpty(t, dict)
+
+		// nil variants triggers MarshalV3Index error inside evaluateV3DictProfitability and closes both pools.
+		errDir := t.TempDir()
+		errOpts := DefaultOptions()
+		errOpts.FormatVersion = format.FormatVersion3
+		errOpts.DictProfitable = true
+		errOpts.OutputPath = filepath.Join(errDir, "marshal-err.fat")
+		_, errPool, err := selectV3ProfitableBlocks(&v3BuildState{blocks: makeBlocks()}, dict, 0, &errOpts, nil)
+		require.Error(t, err)
+		assert.Nil(t, errPool)
+		assertNoV3SpoolFiles(t, errDir)
+
+		// Tight MaxSpoolBytes fitting dict + Pass 1 fails in Pass 2 and cleans up both pools.
+		pass1Pool, pass1Bytes, _, err := compressV3BlocksToPool(makeBlocks(), dict, 1, nil, false, "", false)
+		require.NoError(t, err)
+		require.NoError(t, pass1Pool.Close())
+
+		variants := []format.V3VariantMeta{
+			{
+				Level:            "v1",
+				UncompressedSize: uint64(len(bufA.Bytes())),
+				Extents:          []format.V3Extent{{BlockIdx: 0, Length: uint32(len(bufA.Bytes()))}},
+			},
+			{
+				Level:            "v2",
+				UncompressedSize: uint64(len(bufB.Bytes())),
+				Extents:          []format.V3Extent{{BlockIdx: 1, Length: uint32(len(bufB.Bytes()))}},
+			},
+		}
+		pass2Dir := t.TempDir()
+		pass2Opts := DefaultOptions()
+		pass2Opts.FormatVersion = format.FormatVersion3
+		pass2Opts.DictProfitable = true
+		pass2Opts.VariantWorkerLimit = 1
+		pass2Opts.MaxSpoolBytes = int64(len(dict)) + pass1Bytes + 1
+		pass2Opts.OutputPath = filepath.Join(pass2Dir, "pass2-budget.fat")
+		_, budgetPool, err := selectV3ProfitableBlocks(&v3BuildState{blocks: makeBlocks()}, dict, 0, &pass2Opts, variants)
+		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+		assert.Nil(t, budgetPool)
+		assertNoV3SpoolFiles(t, pass2Dir)
 	})
 }
