@@ -37,6 +37,10 @@ This directory archives the 18 historical investigation protocols, confirmatory 
 - [Hosted service-p99 investigation protocol](hosted-p99-investigation.md) — Prospective four-cohort protocol investigating historical hosted `v0.2.4` service-p99 regression signals.
 - [Hosted service-p99 investigation results](hosted-p99-investigation-results.md) — Bounded inconclusive disposition and retained checksummed evidence cohorts (`benchmarks/testdata/p99-230/`).
 
+### `#742` `v0.6.0` Codec & Format v4 Track 4A Evaluations
+
+- [`zrip-decode` 0.8.25 & offline `minlz` / OpenZL Track 4A evaluation](codec-zrip-minlz-openzl.md) — `zrip-decode 0.8.25` `#![no_std]` promotion (`0.8.18 -> 0.8.25`), `fearless_simd` `std`/`x86_64`-only rejection, and offline `minio/minlz` / OpenZL / PivCo-Huffman Track 4A gate evaluation.
+
 ## Related References
 
 - [Formal Verification & Format v3 Research Lab (`ADR-0001`)](../design/adr-0001-formal-verification-and-v3-lab.md)
