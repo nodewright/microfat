@@ -19,6 +19,7 @@ import (
 
 // Test actual cryptographic verification separately from mocked installer flow.
 func TestPublishedReleaseSignatureContract(t *testing.T) {
+	t.Parallel()
 	cosign, err := exec.LookPath("cosign")
 	if err != nil {
 		if os.Getenv("MICROFAT_SIGNATURE_TESTS") == "required" {
@@ -56,6 +57,7 @@ func TestPublishedReleaseSignatureContract(t *testing.T) {
 		{"missing signature", identity, issuer, source, checksum, filepath.Join(root, "missing"), "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			const timeout = 45 * time.Second
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()

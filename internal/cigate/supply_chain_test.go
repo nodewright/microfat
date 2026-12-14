@@ -133,6 +133,47 @@ func TestCIBuildReproducibilityAndLicenseGates(t *testing.T) {
 	assert.True(t, reproCapture, "ci.yml build job must capture concurrent checksums and clear rust/target")
 	assert.True(t, reproDiff, "ci.yml build job must diff concurrent vs serialized snapshot checksums")
 
+	const buildGoCachePath = "${{ runner.temp }}/microfat-build-gocache"
+	const buildCacheStepCount = 2
+	var foundBuildCache, foundCompileCache bool
+	var snapshotCacheCount int
+	for _, step := range ci.Jobs["build"].Steps {
+		if strings.HasPrefix(step.Uses, "actions/cache@") && step.With["path"] == buildGoCachePath {
+			foundBuildCache = true
+		}
+		if step.Name == "Compile Standard Binaries" && step.Env["GOCACHE"] == buildGoCachePath {
+			foundCompileCache = true
+		}
+		if strings.HasPrefix(step.Uses, "goreleaser/goreleaser-action@") && step.Env["GOCACHE"] == buildGoCachePath {
+			snapshotCacheCount++
+		}
+	}
+	assert.True(t, foundBuildCache, "ci.yml build job must cache cross-arch GoReleaser build cache")
+	assert.True(t, foundCompileCache, "ci.yml build Compile Standard Binaries step must use build Go cache")
+	assert.Equal(t, buildCacheStepCount, snapshotCacheCount,
+		"ci.yml build concurrent and serialized GoReleaser snapshot steps must use build Go cache")
+	for _, step := range ci.Jobs["test-shards"].Steps {
+		pathVal, _ := step.With["path"].(string)
+		assert.NotContains(t, pathVal, "microfat-build-gocache",
+			"test-shards must not touch GoReleaser build cache")
+		assert.NotContains(t, step.Env["GOCACHE"], "microfat-build-gocache",
+			"test-shards must not write GoReleaser build cache")
+	}
+
+	var foundCosignInstall, foundSignaturePolicy bool
+	for _, step := range ci.Jobs["contracts"].Steps {
+		if strings.HasPrefix(step.Uses, "sigstore/cosign-installer@") {
+			foundCosignInstall = true
+		}
+		if step.Env["MICROFAT_SIGNATURE_TESTS"] == "required" &&
+			strings.Contains(step.Run, "TestPublishedReleaseSignatureContract") &&
+			strings.Contains(step.Run, "TestCosignPublishedSignature|TestDefaultPinnedVerifier") {
+			foundSignaturePolicy = true
+		}
+	}
+	assert.True(t, foundCosignInstall, "ci.yml contracts job must install pinned cosign verifier")
+	assert.True(t, foundSignaturePolicy, "ci.yml contracts job must enforce published signature rejection policy")
+
 	taskfile, err := os.ReadFile(filepath.Join("..", "..", "Taskfile.yml"))
 	require.NoError(t, err)
 	text := string(taskfile)

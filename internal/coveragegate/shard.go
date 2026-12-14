@@ -18,39 +18,41 @@ const (
 	shardArtifactPrefix        = "unit-coverage-shard-"
 	shardCoverageFile          = "default.out"
 	shardJUnitFile             = "junit.xml"
-	weightCmdMicrofat          = 510
-	weightInternalPack         = 240
-	weightInternalReleaseCheck = 105
-	weightBenchmarksRunner     = 90
-	weightInternalReleaseAudit = 90
-	weightBenchmarksCI         = 60
-	weightInternalReleaseSBOM  = 60
-	weightRuntimeinfoExamples  = 50
-	weightP99Investigation     = 50
-	weightInternalCodec        = 48
-	weightRuntimeQualify       = 37
-	weightInternalBuilder      = 35
+	weightInternalPack         = 165
+	weightCmdMicrofat          = 155
+	weightBenchmarksRunner     = 125
+	weightInternalReleaseAudit = 120
+	weightRuntimeinfoExamples  = 95
+	weightInternalReleaseCheck = 95
+	weightInternalReleaseSBOM  = 86
+	weightBenchmarksCI         = 85
+	weightInternalCodec        = 70
+	weightP99Investigation     = 60
+	weightRuntimeinfoCheck     = 50
+	weightInternalBuilder      = 45
+	weightInstallRelease       = 33
+	weightRuntimeQualify       = 27
 	weightInternalSBOM         = 25
-	weightRuntimeinfoCheck     = 25
 	weightInternalCigate       = 18
 	weightDefault              = 3
 )
 
 var packageWeights = map[string]int{
-	"cmd/microfat":                      weightCmdMicrofat,
 	"internal/pack":                     weightInternalPack,
-	"internal/releasecheck":             weightInternalReleaseCheck,
+	"cmd/microfat":                      weightCmdMicrofat,
 	"benchmarks/runner":                 weightBenchmarksRunner,
 	"internal/releaseaudit":             weightInternalReleaseAudit,
-	"benchmarks/ci":                     weightBenchmarksCI,
-	"internal/releasesbom":              weightInternalReleaseSBOM,
 	"internal/cmd/runtimeinfo-examples": weightRuntimeinfoExamples,
-	"internal/p99investigation":         weightP99Investigation,
+	"internal/releasecheck":             weightInternalReleaseCheck,
+	"internal/releasesbom":              weightInternalReleaseSBOM,
+	"benchmarks/ci":                     weightBenchmarksCI,
 	"internal/codec":                    weightInternalCodec,
-	"internal/runtimequalify":           weightRuntimeQualify,
-	"internal/builder":                  weightInternalBuilder,
-	"internal/sbom":                     weightInternalSBOM,
+	"internal/p99investigation":         weightP99Investigation,
 	"internal/runtimeinfocheck":         weightRuntimeinfoCheck,
+	"internal/builder":                  weightInternalBuilder,
+	"internal/installrelease":           weightInstallRelease,
+	"internal/runtimequalify":           weightRuntimeQualify,
+	"internal/sbom":                     weightInternalSBOM,
 	"internal/cigate":                   weightInternalCigate,
 }
 

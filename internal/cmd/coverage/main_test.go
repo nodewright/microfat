@@ -27,7 +27,7 @@ func TestShardAndMergeShardsSubcommands(t *testing.T) {
 		"github.com/nodewright/microfat/internal/pack\n" +
 		"github.com/nodewright/microfat/internal/version\n"
 	require.NoError(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=2"}, "", strings.NewReader(pkgsIn), &out))
-	require.Equal(t, "github.com/nodewright/microfat/cmd/microfat\n", out.String())
+	require.Equal(t, "github.com/nodewright/microfat/internal/pack\n", out.String())
 
 	out.Reset()
 	require.NoError(t, run([]string{subcmdShard, "--index=1", "--total=2", "cmd/microfat", "internal/version"}, "", &out))

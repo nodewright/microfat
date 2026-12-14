@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -75,10 +77,22 @@ var (
 	currentHostLevel  string
 )
 
+func e2eRunPattern() string {
+	f := flag.Lookup("test.run")
+	if f == nil {
+		return ""
+	}
+	return f.Value.String()
+}
+
 func TestMain(m *testing.M) {
 	if runtime.GOOS != "linux" {
 		fmt.Println("[e2e] skipping E2E tests: linux target OS required for ELF microfat dispatch")
 		os.Exit(0)
+	}
+	flag.Parse()
+	if e2eRunPattern() == "^TestPublishedReleaseSignatureContract$" {
+		os.Exit(m.Run())
 	}
 
 	tempDir, err := os.MkdirTemp("", "microfat-e2e-*")
@@ -105,14 +119,49 @@ func TestMain(m *testing.M) {
 }
 
 func runSetupAndExecute(m *testing.M) int {
-	// 1. Compile microfat CLI
+	repoRoot, rootErr := filepath.Abs("../..")
+	if rootErr != nil {
+		fmt.Fprintf(os.Stderr, "failed to resolve repo root: %v\n", rootErr)
+		return 1
+	}
+	e2eRepoRoot = repoRoot
+
+	if e2eRunPattern() == "^TestHomebrewQualification$" {
+		if err := setupHomebrewFixtures(); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+		return m.Run()
+	}
+
+	// Phase A (parallel): compile CLI, Rust launcher stubs, and seccomp runner.
 	cliPath = filepath.Join(e2eRootDir, "microfat-cli")
-	if err := compileBinary(cliPackagePath, cliPath, nil); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to compile microfat CLI: %v\n", err)
+	stubPath = filepath.Join(e2eRootDir, "microfat-stub")
+	minimalStubPath = filepath.Join(e2eRootDir, "microfat-stub-minimal")
+	seccompRunnerPath = filepath.Join(e2eRootDir, "seccomp-runner")
+
+	var (
+		wg         sync.WaitGroup
+		cliErr     error
+		stubErr    error
+		seccompErr error
+	)
+	wg.Go(func() {
+		cliErr = compileBinary(cliPackagePath, cliPath, nil)
+	})
+	wg.Go(func() {
+		stubErr = buildHostStubPair(runtime.GOARCH)
+	})
+	wg.Go(func() {
+		seccompErr = compileBinary(seccompRunnerPkg, seccompRunnerPath, nil)
+	})
+	wg.Wait()
+	if err := checkSetupErrors(cliErr, stubErr, seccompErr); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
 
-	// 2. Discover host architecture and microarchitecture level purely via the compiled CLI
+	// Phase B: discover host arch/level via CLI and rebuild stubs only if arch differs from runtime.GOARCH.
 	detectCmd := exec.Command(cliPath, "detect", "--json")
 	detectBytes, err := detectCmd.Output()
 	if err != nil {
@@ -129,34 +178,100 @@ func runSetupAndExecute(m *testing.M) int {
 	}
 	currentHostArch = detect.Arch
 	currentHostLevel = detect.Level
+	if currentHostArch != runtime.GOARCH {
+		if err := buildHostStubPair(currentHostArch); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
+	}
 
-	// 3. Build Rust microfat-stub (full) and microfat-stub-minimal
-	repoRoot, rootErr := filepath.Abs("../..")
-	if rootErr != nil {
-		fmt.Fprintf(os.Stderr, "failed to resolve repo root: %v\n", rootErr)
+	// Phase C (parallel): compile golden application variants.
+	if err := buildGoldenVariantsParallel(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	e2eRepoRoot = repoRoot
+
+	// Phase D (parallel): pack baseline and shared-dictionary golden fat binaries.
+	if err := packGoldenFatBinariesParallel(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+
+	return m.Run()
+}
+
+func checkSetupErrors(cliErr, stubErr, seccompErr error) error {
+	if cliErr != nil {
+		return fmt.Errorf("failed to compile microfat CLI: %w", cliErr)
+	}
+	if stubErr != nil {
+		return stubErr
+	}
+	if seccompErr != nil {
+		return fmt.Errorf("failed to compile seccomp-runner: %w", seccompErr)
+	}
+	return nil
+}
+
+func buildHostStubPair(arch string) error {
+	if err := testutil.BuildRustStub(e2eRepoRoot, arch, "full", stubPath); err != nil {
+		return fmt.Errorf("failed to build Rust full stub: %w", err)
+	}
+	if err := testutil.BuildRustStub(e2eRepoRoot, arch, "minimal", minimalStubPath); err != nil {
+		return fmt.Errorf("failed to build Rust minimal stub: %w", err)
+	}
+	return nil
+}
+
+func setupHomebrewFixtures() error {
+	currentHostArch = runtime.GOARCH
 	stubPath = filepath.Join(e2eRootDir, "microfat-stub")
-	if err := testutil.BuildRustStub(e2eRepoRoot, currentHostArch, "full", stubPath); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to build Rust full stub: %v\n", err)
-		return 1
-	}
 	minimalStubPath = filepath.Join(e2eRootDir, "microfat-stub-minimal")
-	if err := testutil.BuildRustStub(e2eRepoRoot, currentHostArch, "minimal", minimalStubPath); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to build Rust minimal stub: %v\n", err)
-		return 1
+	variantsDir := filepath.Join(e2eRootDir, "variants")
+	if err := os.MkdirAll(variantsDir, defaultFilePerm); err != nil {
+		return fmt.Errorf("failed to create variants directory: %w", err)
 	}
+	baseLevel := baselineHostLevel()
+	basePath := filepath.Join(variantsDir, "golden_"+baseLevel)
 
-	// 4. Compile seccomp runner helper
-	seccompRunnerPath = filepath.Join(e2eRootDir, "seccomp-runner")
-	if err := compileBinary(seccompRunnerPkg, seccompRunnerPath, nil); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to compile seccomp-runner: %v\n", err)
-		return 1
+	var (
+		wg      sync.WaitGroup
+		stubErr error
+		varErr  error
+	)
+	wg.Go(func() {
+		stubErr = buildHostStubPair(currentHostArch)
+	})
+	wg.Go(func() {
+		varErr = compileGoldenVariant(baseLevel, basePath)
+	})
+	wg.Wait()
+	if stubErr != nil {
+		return stubErr
 	}
+	if varErr != nil {
+		return varErr
+	}
+	goldenVariantBins[baseLevel] = basePath
+	return nil
+}
 
-	// 5. Compile golden application variants
-	//
+func compileGoldenVariant(lvl, binPath string) error {
+	var envKV []string
+	switch currentHostArch {
+	case archAMD64:
+		envKV = append(envKV, "GOAMD64="+lvl)
+	case archARM64:
+		envKV = append(envKV, "GOARM64="+lvl)
+	}
+	ldflags := fmt.Sprintf("-ldflags=-s -w -X main.Variant=%s", lvl)
+	if err := compileBinaryWithFlags(goldenAppPkg, binPath, envKV, ldflags); err != nil {
+		return fmt.Errorf("failed to compile golden variant %s: %w", lvl, err)
+	}
+	return nil
+}
+
+func buildGoldenVariantsParallel() error {
 	// Architecture Note on Variant Fixtures:
 	// TestMain intentionally compiles and packs only native-executable golden variants for the host
 	// architecture (e.g. amd64 v1..v4 or arm64 v8.0..v9.0) to ensure every dispatch scenario can be executed
@@ -165,8 +280,7 @@ func runSetupAndExecute(m *testing.M) int {
 	// single negative packaging rejection test.
 	variantsDir := filepath.Join(e2eRootDir, "variants")
 	if err := os.MkdirAll(variantsDir, defaultFilePerm); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create variants directory: %v\n", err)
-		return 1
+		return fmt.Errorf("failed to create variants directory: %w", err)
 	}
 
 	var levelsToBuild []string
@@ -179,38 +293,48 @@ func runSetupAndExecute(m *testing.M) int {
 		levelsToBuild = []string{"v1"}
 	}
 
-	for _, lvl := range levelsToBuild {
-		binName := "golden_" + lvl
-		binPath := filepath.Join(variantsDir, binName)
-		envKV := []string{}
-		if currentHostArch == archAMD64 {
-			envKV = append(envKV, "GOAMD64="+lvl)
-		} else if currentHostArch == archARM64 {
-			envKV = append(envKV, "GOARM64="+lvl)
-		}
-		ldflags := fmt.Sprintf("-ldflags=-s -w -X main.Variant=%s", lvl)
-		if err := compileBinaryWithFlags(goldenAppPkg, binPath, envKV, ldflags); err != nil {
-			fmt.Fprintf(os.Stderr, "failed to compile golden variant %s: %v\n", lvl, err)
-			return 1
-		}
-		goldenVariantBins[lvl] = binPath
+	paths := make([]string, len(levelsToBuild))
+	errs := make([]error, len(levelsToBuild))
+	var wg sync.WaitGroup
+	for i, lvl := range levelsToBuild {
+		binPath := filepath.Join(variantsDir, "golden_"+lvl)
+		paths[i] = binPath
+		wg.Go(func() {
+			errs[i] = compileGoldenVariant(lvl, binPath)
+		})
 	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			return err
+		}
+		goldenVariantBins[levelsToBuild[i]] = paths[i]
+	}
+	return nil
+}
 
-	// 6. Pack baseline golden fat binary
+func packGoldenFatBinariesParallel() error {
 	goldenFatBin = filepath.Join(e2eRootDir, "app-golden.fat")
-	if err := packBinary(cliPath, stubPath, "golden-app", goldenFatBin, goldenVariantBins); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to pack baseline golden fat binary: %v\n", err)
-		return 1
-	}
-
-	// 6. Pack shared dictionary golden fat binary
 	goldenDictFatBin = filepath.Join(e2eRootDir, "app-golden-dict.fat")
-	if err := packBinaryWithDict(cliPath, stubPath, "golden-dict-app", goldenDictFatBin, goldenVariantBins); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to pack dictionary golden fat binary: %v\n", err)
-		return 1
+	var (
+		wg      sync.WaitGroup
+		fatErr  error
+		dictErr error
+	)
+	wg.Go(func() {
+		fatErr = packBinary(cliPath, stubPath, "golden-app", goldenFatBin, goldenVariantBins)
+	})
+	wg.Go(func() {
+		dictErr = packBinaryWithDict(cliPath, stubPath, "golden-dict-app", goldenDictFatBin, goldenVariantBins)
+	})
+	wg.Wait()
+	if fatErr != nil {
+		return fmt.Errorf("failed to pack baseline golden fat binary: %w", fatErr)
 	}
-
-	return m.Run()
+	if dictErr != nil {
+		return fmt.Errorf("failed to pack dictionary golden fat binary: %w", dictErr)
+	}
+	return nil
 }
 
 func buildStubForArch(arch, profile, outPath string) error {
