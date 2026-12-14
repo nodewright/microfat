@@ -21,10 +21,10 @@ func TestRuntimeinfoExamplesTaskAndWorkflowContract(t *testing.T) {
 
 	ci := readWorkflow(t, "ci.yml")
 	var ranExamples bool
-	for _, step := range ci.Jobs["lint"].Steps {
+	for _, step := range ci.Jobs["contracts"].Steps {
 		if step.Run == "task test-runtimeinfo-examples" {
 			ranExamples = true
 		}
 	}
-	assert.True(t, ranExamples, "CI lint job must run task test-runtimeinfo-examples")
+	assert.True(t, ranExamples, "CI contracts job must run task test-runtimeinfo-examples")
 }

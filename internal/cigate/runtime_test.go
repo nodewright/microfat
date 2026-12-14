@@ -30,6 +30,7 @@ func TestRuntimeQualificationIsRequiredAndRetainsEvidence(t *testing.T) {
 					qualified = true
 					assert.Contains(t, step.Run, "RUNTIME_TESTS=required")
 					assert.Contains(t, step.Run, "RUNTIME_BACKEND=sudo")
+					assert.Contains(t, step.Run, "RUNTIME_WORKERS=4")
 					assert.Empty(t, step.If)
 					assert.Nil(t, step.ContinueOnError)
 					if tc.candidate {

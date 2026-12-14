@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nodewright/microfat"
@@ -169,36 +170,193 @@ func (c *controller) qualify(out io.Writer) error {
 	return c.runCases(out)
 }
 
+const summarySaveInterval = 64
+
+type caseOutcome struct {
+	index int
+	entry Evidence
+	err   error
+}
+
 func (c *controller) runCases(out io.Writer) error {
-	for _, item := range c.summary.Expected {
-		entry, err := c.exercise(item)
-		if err != nil {
-			entry.Reason, entry.Status = err.Error(), Fail
-		} else {
-			entry.Status = Pass
-		}
+	workers := max(1, c.options.Workers)
+	if workers == 1 {
+		return c.runCasesSerial(out)
+	}
+	return c.runCasesParallel(out, workers)
+}
+
+func (c *controller) runCasesSerial(out io.Writer) error {
+	for i, item := range c.summary.Expected {
+		entry, err := c.exerciseAndRecord(c.runner.Context, item)
 		c.summary.Results = append(c.summary.Results, entry)
-		name := strings.ReplaceAll(item.ID, "/", "__") + ".json"
-		if writeErr := WriteJSON(filepath.Join(c.options.Output, name), entry); writeErr != nil {
-			return writeErr
+		if err != nil {
+			err = fmt.Errorf("%s: %w", item.ID, err)
+		} else if (i+1)%summarySaveInterval == 0 {
+			err = c.save()
 		}
-		if writeErr := c.save(); writeErr != nil {
-			return writeErr
-		}
-		if _, writeErr := fmt.Fprintf(out, "%s: %s\n", item.ID, entry.Status); writeErr != nil {
-			return writeErr
+		if _, writeErr := fmt.Fprintf(out, "%s: %s\n", item.ID, entry.Status); writeErr != nil && err == nil {
+			err = writeErr
 		}
 		if err != nil {
-			return fmt.Errorf("%s: %w", item.ID, err)
+			return errors.Join(err, c.save())
 		}
 		// Successful requests are reconstructible from retained products and JSON.
 		// Failed fixtures are retained for a minimized reproduction.
 		if err := os.RemoveAll(entry.Request.Root); err != nil {
-			return err
+			return errors.Join(err, c.save())
 		}
 	}
 	c.summary.Status = Pass
-	return nil
+	return c.save()
+}
+
+func (c *controller) runCasesParallel(out io.Writer, workers int) error {
+	total := len(c.summary.Expected)
+	if total == 0 {
+		c.summary.Status = Pass
+		return c.save()
+	}
+	runCtx, cancel := context.WithCancel(c.runner.Context)
+	defer cancel()
+
+	jobs := make(chan int, total)
+	for idx := range total {
+		jobs <- idx
+	}
+	close(jobs)
+
+	outcomes := make(chan caseOutcome, total)
+	heavySem := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	for range min(workers, total) {
+		wg.Go(func() {
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case idx, ok := <-jobs:
+					if !ok || runCtx.Err() != nil {
+						return
+					}
+					item := c.summary.Expected[idx]
+					entry, err := c.runWorkerCase(runCtx, item, heavySem)
+					if err != nil {
+						err = fmt.Errorf("%s: %w", item.ID, err)
+					}
+					outcomes <- caseOutcome{index: idx, entry: entry, err: err}
+				}
+			}
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(outcomes)
+	}()
+
+	return c.collectParallelOutcomes(out, total, cancel, outcomes)
+}
+
+func (c *controller) collectParallelOutcomes(
+	out io.Writer,
+	total int,
+	cancel context.CancelFunc,
+	outcomes <-chan caseOutcome,
+) error {
+	slots := make([]caseOutcome, total)
+	done := make([]bool, total)
+	completed, nextPrint := 0, 0
+	var firstErr error
+	firstErrIdx := total
+
+	recordErr := func(idx int, err error) {
+		if err == nil {
+			return
+		}
+		if firstErr == nil || (!errors.Is(err, context.Canceled) && (errors.Is(firstErr, context.Canceled) || idx < firstErrIdx)) {
+			firstErr = err
+			firstErrIdx = idx
+		}
+		cancel()
+	}
+
+	for outcome := range outcomes {
+		slots[outcome.index] = outcome
+		done[outcome.index] = true
+		completed++
+		recordErr(outcome.index, outcome.err)
+		for nextPrint < total && done[nextPrint] {
+			if _, writeErr := fmt.Fprintf(out, "%s: %s\n", slots[nextPrint].entry.Case.ID, slots[nextPrint].entry.Status); writeErr != nil {
+				recordErr(nextPrint, writeErr)
+			}
+			nextPrint++
+		}
+		if firstErr == nil && completed%summarySaveInterval == 0 {
+			c.summary.Results = collectOrderedResults(slots, done)
+			if saveErr := c.save(); saveErr != nil {
+				firstErr = saveErr
+				cancel()
+			}
+		}
+	}
+
+	c.summary.Results = collectOrderedResults(slots, done)
+	for i := nextPrint; i < total; i++ {
+		if done[i] {
+			if _, writeErr := fmt.Fprintf(out, "%s: %s\n", slots[i].entry.Case.ID, slots[i].entry.Status); writeErr != nil && firstErr == nil {
+				firstErr = writeErr
+			}
+		}
+	}
+	if firstErr != nil {
+		return errors.Join(firstErr, c.save())
+	}
+	c.summary.Status = Pass
+	return c.save()
+}
+
+func collectOrderedResults(slots []caseOutcome, done []bool) []Evidence {
+	results := make([]Evidence, 0, len(slots))
+	for i := range slots {
+		if done[i] {
+			results = append(results, slots[i].entry)
+		}
+	}
+	return results
+}
+
+func (c *controller) runWorkerCase(ctx context.Context, item Case, heavySem chan struct{}) (Evidence, error) {
+	if item.Workers > 1 {
+		select {
+		case heavySem <- struct{}{}:
+			defer func() { <-heavySem }()
+		case <-ctx.Done():
+			err := ctx.Err()
+			return Evidence{Case: item, Status: Fail, Reason: err.Error()}, err
+		}
+	}
+	entry, err := c.exerciseAndRecord(ctx, item)
+	if err != nil {
+		return entry, err
+	}
+	if err := os.RemoveAll(entry.Request.Root); err != nil {
+		return entry, err
+	}
+	return entry, nil
+}
+
+func (c *controller) exerciseAndRecord(ctx context.Context, item Case) (Evidence, error) {
+	entry, err := c.exercise(ctx, item)
+	if err != nil {
+		entry.Reason, entry.Status = err.Error(), Fail
+	} else {
+		entry.Status = Pass
+	}
+	name := strings.ReplaceAll(item.ID, "/", "__") + ".json"
+	if writeErr := WriteJSON(filepath.Join(c.options.Output, name), entry); writeErr != nil {
+		return entry, writeErr
+	}
+	return entry, err
 }
 
 func (c *controller) preflight() (bool, error) {
@@ -267,7 +425,7 @@ func (c *controller) retainSource() error {
 	return nil
 }
 
-func (c *controller) exercise(item Case) (Evidence, error) {
+func (c *controller) exercise(parentCtx context.Context, item Case) (Evidence, error) {
 	entry := Evidence{Case: item, Status: Fail, Lineage: c.bundles[item.Configuration.Name()]}
 	var err error
 	if item.Scenario == distributedCLI {
@@ -293,7 +451,10 @@ func (c *controller) exercise(item Case) (Evidence, error) {
 	}
 	entry.Command = namespaceCommand(c.options.Backend, c.helper, requestFile)
 	start := time.Now()
-	ctx, cancel := context.WithTimeout(c.runner.Context, commandTimeout)
+	if parentCtx == nil {
+		parentCtx = c.runner.Context
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, commandTimeout)
 	defer cancel()
 	result, err := c.runner.Execute(ctx, process.Spec{Path: entry.Command[0], Args: entry.Command[1:], Env: c.runner.Environment})
 	entry.Duration, entry.Stderr = time.Since(start), result.Stderr

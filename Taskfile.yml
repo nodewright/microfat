@@ -196,7 +196,8 @@ tasks:
         --output {{.RUNTIME_OUTPUT | default ".work/runtime-qualification" | shellQuote}} \
         --dist {{.RUNTIME_DIST | default "" | shellQuote}} \
         --tag {{.RUNTIME_TAG | default "" | shellQuote}} \
-        --source {{.RUNTIME_SOURCE | default "" | shellQuote}}
+        --source {{.RUNTIME_SOURCE | default "" | shellQuote}} \
+        --workers {{.RUNTIME_WORKERS | default "1" | shellQuote}}
   homebrew-prepare:
     desc: Authenticate a public immutable release and generate a Linux cask (TAG and OUTPUT required)
     cmds:
@@ -509,6 +510,32 @@ tasks:
     - |-
       {{.TASK_ENV}}
       bash scripts/test-profiles.sh coverage-unit
+    - |-
+      {{.TASK_ENV}}
+      "$GO" tool cover -func="$COVERAGE_FILE"
+  coverage-unit-shard:
+    desc: Run one sharded unit coverage slice (SHARD_INDEX, SHARD_TOTAL, SHARD_ATTEMPT, SHARD_RUN_ID)
+    cmds:
+    - |-
+      {{.TASK_ENV}}
+      SHARD_INDEX={{.SHARD_INDEX | default "0" | shellQuote}} \
+      SHARD_TOTAL={{.SHARD_TOTAL | default "1" | shellQuote}} \
+      SHARD_ATTEMPT={{.SHARD_ATTEMPT | default "1" | shellQuote}} \
+      SHARD_RUN_ID={{.SHARD_RUN_ID | default "local" | shellQuote}} \
+      bash scripts/test-profiles.sh coverage-unit-shard
+  coverage-unit-merge:
+    desc: Merge sharded coverage profiles and JUnit XML and enforce the statement coverage gate
+    cmds:
+    - |-
+      {{.TASK_ENV}}
+      artifact_dir="${TEST_ARTIFACT_DIR:-.work/tests}"
+      "$GO" run ./internal/cmd/coverage merge-shards \
+        --dir {{.SHARD_DIR | default ".work/shard-artifacts" | shellQuote}} \
+        --expect-shards {{.SHARD_TOTAL | default "3" | shellQuote}} \
+        --threshold "$COVERAGE_THRESHOLD" \
+        --out "$COVERAGE_FILE" \
+        --default-out "${artifact_dir}/default.out" \
+        --junit-out "${artifact_dir}/junit-default.xml"
     - |-
       {{.TASK_ENV}}
       "$GO" tool cover -func="$COVERAGE_FILE"

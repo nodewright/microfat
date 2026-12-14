@@ -10,10 +10,10 @@ import (
 func TestProductionGobraProofGates(t *testing.T) {
 	t.Parallel()
 	workflows := []struct {
-		workflow, job, condition string
+		workflow, job, jobCondition, stepCondition string
 	}{
-		{"ci.yml", handoffLintJob, "steps.changes.outputs.run-code-checks == 'true'"},
-		{"release.yml", "gate", ""},
+		{docGateWorkflowCI, "gobra", nonPushCodeCondition, ""},
+		{"release.yml", "gate", "", ""},
 	}
 	proofs := []struct {
 		stepID, command string
@@ -32,7 +32,7 @@ func TestProductionGobraProofGates(t *testing.T) {
 			t.Parallel()
 			job, ok := readWorkflow(t, tc.workflow).Jobs[tc.job]
 			require.True(t, ok)
-			assert.Empty(t, job.If)
+			assert.Equal(t, tc.jobCondition, job.If)
 			for _, proof := range proofs {
 				var proofSteps []workflowStep
 				for _, step := range job.Steps {
@@ -43,7 +43,7 @@ func TestProductionGobraProofGates(t *testing.T) {
 				require.Len(t, proofSteps, 1, "the %s proof must run in this gate", proof.stepID)
 				step := proofSteps[0]
 				assert.Equal(t, proof.command, step.Run)
-				assert.Equal(t, tc.condition, step.If)
+				assert.Equal(t, tc.stepCondition, step.If)
 				assert.Nil(t, step.ContinueOnError, "proof failure must fail the job")
 				assert.Positive(t, step.TimeoutMinutes)
 			}

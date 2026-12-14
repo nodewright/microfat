@@ -333,23 +333,32 @@ func validateWorkflowCodecovSteps(job workflowJob) error {
 		return errors.New("job must read shared tool pins with the toolchain step")
 	}
 
-	// Verify required coverage command invocation
 	var coverageStep *workflowStep
+	var downloadStep *workflowStep
 	var artifactStep *workflowStep
 	for i := range job.Steps {
 		step := &job.Steps[i]
-		if strings.Contains(step.Run, "task coverage-unit") {
+		if strings.Contains(step.Run, "task coverage-unit-merge") {
 			coverageStep = step
+		}
+		if strings.HasPrefix(step.Uses, "actions/download-artifact@") {
+			downloadStep = step
 		}
 		if step.Name == "Verify Coverage & Test Artifacts" {
 			artifactStep = step
 		}
 	}
-	if coverageStep == nil {
-		return errors.New("workflow missing step running task coverage-unit")
+	if downloadStep == nil || fmt.Sprint(downloadStep.With["pattern"]) != "unit-coverage-shard-*-${{ github.run_id }}-*" {
+		return errors.New("workflow test job must download shard coverage artifacts by run_id pattern")
 	}
-	if !strings.Contains(coverageStep.Run, "task coverage-unit COVERAGE_THRESHOLD=95") {
-		return errors.New("coverage step must explicitly specify COVERAGE_THRESHOLD=95")
+	if downloadStep.With["merge-multiple"] != false {
+		return errors.New("workflow test job must set merge-multiple: false to keep shard folders separated")
+	}
+	if coverageStep == nil {
+		return errors.New("workflow missing step running task coverage-unit-merge")
+	}
+	if !strings.Contains(coverageStep.Run, "task coverage-unit-merge SHARD_DIR=.work/shard-artifacts SHARD_TOTAL=3 COVERAGE_THRESHOLD=95") {
+		return errors.New("coverage step must explicitly specify SHARD_TOTAL=3 and COVERAGE_THRESHOLD=95")
 	}
 	if coverageStep.ContinueOnError != nil && *coverageStep.ContinueOnError {
 		return errors.New("coverage step must not allow continue-on-error")
@@ -477,9 +486,45 @@ func validateRustWorkflowCodecovStep(job workflowJob) error {
 	}, commitPin)
 }
 
+func validateWorkflowTestShardsStep(job workflowJob) error {
+	var shardStep *workflowStep
+	var uploadStep *workflowStep
+	for i := range job.Steps {
+		step := &job.Steps[i]
+		if strings.Contains(step.Run, "task coverage-unit-shard") {
+			shardStep = step
+		}
+		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
+			uploadStep = step
+		}
+	}
+	if shardStep == nil {
+		return errors.New("test-shards job missing task coverage-unit-shard step")
+	}
+	if !strings.Contains(shardStep.Run, "SHARD_TOTAL=3") {
+		return errors.New("test-shards step must specify SHARD_TOTAL=3")
+	}
+	if shardStep.Env["MICROFAT_SBOM_TESTS"] != "required" {
+		return errors.New("test-shards step must enforce MICROFAT_SBOM_TESTS=required")
+	}
+	if shardStep.ContinueOnError != nil && *shardStep.ContinueOnError {
+		return errors.New("test-shards step must not allow continue-on-error")
+	}
+	if strings.Contains(shardStep.Run, "|| true") {
+		return errors.New("test-shards step must not mask errors with || true")
+	}
+	if uploadStep == nil || fmt.Sprint(uploadStep.With["if-no-files-found"]) != "error" {
+		return errors.New("test-shards job must upload shard artifacts with if-no-files-found: error")
+	}
+	return nil
+}
+
 func TestCodecovWorkflowStepIntegrity(t *testing.T) {
 	t.Parallel()
 	w := readWorkflow(t, "ci.yml")
+	shardsJob, ok := w.Jobs["test-shards"]
+	require.True(t, ok)
+	require.NoError(t, validateWorkflowTestShardsStep(shardsJob))
 	testJob, ok := w.Jobs["test"]
 	require.True(t, ok)
 	require.NoError(t, validateWorkflowCodecovSteps(testJob))

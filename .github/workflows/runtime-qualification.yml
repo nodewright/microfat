@@ -56,6 +56,7 @@ jobs:
           go run ./internal/cmd/runtime-qualify required-tag "$RELEASE_TAG"
           test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
           task qualify-runtime RUNTIME_INPUT=candidate RUNTIME_TESTS=required RUNTIME_BACKEND=sudo \
+            RUNTIME_WORKERS=4 \
             RUNTIME_DIST="$PWD/.work/runtime-dist" RUNTIME_TAG="$RELEASE_TAG" RUNTIME_SOURCE="$RELEASE_SOURCE"
       - name: Preserve exact candidate evidence
         if: always()
