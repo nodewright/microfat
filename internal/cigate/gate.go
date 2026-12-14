@@ -23,14 +23,15 @@ type Job struct {
 // RequiredJobs must match the final CI job's explicit needs list. Keeping every
 // expected job here prevents a removed dependency from silently approving a PR.
 func RequiredJobs() []string {
-	return []string{"lint", "gitleaks", "vulncheck", "test", "formal", "rust", "integration", "dx", "build",
-		"benchmark-smoke", "kernel", "codeql", "installer", "mounts", "qemu", "homebrew", "runtime"}
+	return []string{"lint", "gitleaks", "vulncheck", "test-shards", "test", "gobra", "contracts", "fuzz",
+		"formal", "rust", "integration", "dx", "build", "benchmark-smoke", "kernel", "codeql",
+		"installer", "mounts", "qemu", "homebrew", "runtime"}
 }
 
 // PushBaselineJobs lists the jobs that run on push to main to maintain default-branch
 // lint, Codecov, and CodeQL baselines without duplicating the full PR qualification matrix.
 func PushBaselineJobs() []string {
-	return []string{"lint", "test", "codeql"}
+	return []string{"lint", "test-shards", "test", "codeql"}
 }
 
 func expectedResult(name, event, code string) string {

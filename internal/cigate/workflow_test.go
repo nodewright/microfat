@@ -47,10 +47,15 @@ const (
 	runAttemptExpr        = "github.run_attempt"
 	nonPushCodeCondition  = "github.event_name != 'push' && needs.lint.outputs.run-code-checks == 'true'"
 	prTitleTimeoutMinutes = 5
-	ciTestCondition       = "!cancelled() && needs.lint.result == 'success' && " +
+	ciTestShardsCondition = "!cancelled() && needs.lint.result == 'success' && " +
 		"needs.lint.outputs.run-code-checks == 'true' && " +
-		"((github.event_name == 'push' && needs.gitleaks.result == 'skipped' && needs.vulncheck.result == 'skipped') || " +
-		"(github.event_name != 'push' && needs.gitleaks.result == 'success' && needs.vulncheck.result == 'success'))"
+		"((github.event_name == 'push' && needs.gitleaks.result == 'skipped') || " +
+		"(github.event_name != 'push' && needs.gitleaks.result == 'success'))"
+	ciTestCondition = "!cancelled() && needs.lint.result == 'success' && " +
+		"needs.lint.outputs.run-code-checks == 'true' && " +
+		"needs.test-shards.result == 'success' && " +
+		"((github.event_name == 'push' && needs.gitleaks.result == 'skipped') || " +
+		"(github.event_name != 'push' && needs.gitleaks.result == 'success'))"
 	// Explicit !cancelled() is required so GitHub Actions' implicit success() does not
 	// transitively skip codeql on push when upstream ancestors gitleaks/vulncheck are skipped.
 	ciCodeQLCondition = "!cancelled() && needs.lint.result == 'success' && " +
@@ -117,6 +122,7 @@ type workflowJob struct {
 		Matrix   struct {
 			Include []map[string]string `yaml:"include"`
 			Arch    []string            `yaml:"arch"`
+			Shard   []int               `yaml:"shard"`
 		} `yaml:"matrix"`
 	} `yaml:"strategy"`
 }
@@ -173,7 +179,17 @@ func TestWorkflowDependencyContract(t *testing.T) {
 	assert.Empty(t, w.Jobs["lint"].If)
 	assert.Equal(t, "github.event_name != 'push'", w.Jobs["gitleaks"].If)
 	assert.Equal(t, nonPushCodeCondition, w.Jobs["vulncheck"].If)
-	assert.ElementsMatch(t, []string{"lint", "gitleaks", "vulncheck"}, needs(t, w.Jobs["test"]))
+	assert.ElementsMatch(t, []string{handoffLintJob}, needs(t, w.Jobs["vulncheck"]))
+
+	shardsJob := w.Jobs["test-shards"]
+	assert.ElementsMatch(t, []string{handoffLintJob, "gitleaks"}, needs(t, shardsJob))
+	assert.Equal(t, ciTestShardsCondition, shardsJob.If)
+	require.NotNil(t, shardsJob.Strategy.FailFast)
+	assert.False(t, *shardsJob.Strategy.FailFast)
+	assert.Equal(t, []int{0, 1, 2}, shardsJob.Strategy.Matrix.Shard)
+
+	assert.Equal(t, "Unit Tests & Coverage Gate (>= 95%)", w.Jobs["test"].Name)
+	assert.ElementsMatch(t, []string{handoffLintJob, "gitleaks", "test-shards"}, needs(t, w.Jobs["test"]))
 	assert.Equal(t, ciTestCondition, w.Jobs["test"].If)
 	assert.Equal(t, ciCodeQLCondition, w.Jobs["codeql"].If)
 	for _, name := range PushBaselineJobs() {
@@ -185,7 +201,7 @@ func TestWorkflowDependencyContract(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"lint", "test", "build"}, needs(t, w.Jobs["homebrew"]))
 	assert.Equal(t, nonPushCodeCondition, w.Jobs["homebrew"].If)
-	for _, name := range []string{"formal", "rust"} {
+	for _, name := range []string{"gobra", "contracts", "fuzz", "formal", "rust"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			assert.ElementsMatch(t, []string{handoffLintJob}, needs(t, w.Jobs[name]))
@@ -388,7 +404,7 @@ func TestCrossArchRustTestJobsInstallBothMuslTargets(t *testing.T) {
 		workflow string
 		job      string
 	}{
-		{ciWorkflowFile, "test"},
+		{ciWorkflowFile, "test-shards"},
 		{ciWorkflowFile, "build"},
 		{ciWorkflowFile, "installer"},
 		{ciWorkflowFile, "qemu"},

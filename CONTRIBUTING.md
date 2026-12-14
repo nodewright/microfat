@@ -113,9 +113,8 @@ and the >=95% overall gate counts statements rather than averaging package perce
 artifacts are written under `.work/tests/`. Temporary planning documents and verification evidence belong
 under ignored `.work/`, not published documentation directories.
 
-CI uses `task coverage-unit` with `MICROFAT_TEST_LEAKS=1` for its middle stage. It runs the unit tests in `cmd`, `internal`,
-`runtimeinit` and `benchmarks` with the same production statement universe, while the `rust` job enforces `task coverage-rust RUST_COVERAGE_THRESHOLD=95` via `cargo-llvm-cov` (`rust-core.lcov`).
-The dedicated black-box suite runs afterwards through `task e2e` with `MICROFAT_TEST_LEAKS=1`, exercising both full and minimal stubs in one pass.
+CI shards `coverage-unit` (`task coverage-unit-shard` across three parallel shards in `test-shards`) with `MICROFAT_TEST_LEAKS=1` and `MICROFAT_SBOM_TESTS=required`, then merges shard coverage and JUnit XML (`task coverage-unit-merge`) in `Unit Tests & Coverage Gate (>= 95%)` (`test`). It covers the exact same production statement universe across `cmd`, `internal`, `runtimeinit` and `benchmarks`, while the `rust` job enforces `task coverage-rust RUST_COVERAGE_THRESHOLD=95` via `cargo-llvm-cov` (`rust-core.lcov`).
+The dedicated black-box suite runs afterwards through `task e2e` with `MICROFAT_TEST_LEAKS=1`, exercising both full and minimal stubs in one pass, while fuzz targets run concurrently in Stage 2 (`fuzz`).
 Native amd64/arm64 mount qualification runs in a separate required stage using
 `task qualify-mounts MOUNT_TESTS=required MOUNT_BACKEND=sudo`. Locally,
 `task qualify-mounts` uses rootless namespaces and records prerequisite skips explicitly.
@@ -191,27 +190,31 @@ and the non-baseline stages on default-branch pushes, as described below.
 
 All heavy PR work shares one dependency graph in `.github/workflows/ci.yml` (`pull_request` types
 `opened`, `synchronize`, `reopened`), while `.github/workflows/pr-title.yml` enforces PR title
-syntax independently through the `main` ruleset. Formatting, module/configuration/workflow checks,
-Go/ShellCheck lint, secrets and vulnerability checks run first. Only after they succeed can
-unit/race/coverage/leak checks run. Integration/fuzz/leak checks, developer regressions and live
-leak probes, release snapshots, benchmark smoke, all three kernel modes, native qualification and
-CodeQL wait for the unit gate. `CI Complete` explicitly requires every stage in `ci.yml`,
+syntax independently through the `main` ruleset. Stage 1 runs fast documentation, formatting, tidy,
+ShellCheck, license, pin, and `golangci-lint` checks (`lint`) alongside secrets scanning (`gitleaks`).
+Only after `lint` succeeds do Stage-2 jobs fan out: vulnerability scanning (`vulncheck`), Gobra
+proofs (`gobra`), workflow/recipe/harness contracts (`contracts`), fuzz smoke (`fuzz`), Lean/Z3/Kani/Verus
+(`formal`), Rust stub quality/Miri/coverage (`rust`), and 3-way unit/race/coverage shards (`test-shards`
+feeding `test` merge + exact `>= 95%` gate). Integration/leak checks (`integration`), developer
+regressions and live leak probes (`dx`), release snapshots (`build` -> `homebrew`), benchmark smoke,
+all three kernel modes, native qualification (`runtime` with `--workers 4`), and CodeQL wait for `test`.
+`CI Complete` explicitly requires every stage in `ci.yml`,
 including the reusable workflow results. CodeFactor remains a separate quality signal and release
 acceptance check; it is not a named ruleset requirement.
 
 Because the `main` ruleset enforces up-to-date branches (`strict_required_status_checks_policy`)
 and squash merging, `push` runs on `main` execute only the default-branch baseline stages (`lint`,
-`test` for Codecov baselines, `codeql` for Code Scanning baselines, and `CI Complete`) and fail
+`test-shards`, `test` for Codecov baselines, `codeql` for Code Scanning baselines, and `CI Complete`) and fail
 closed if any baseline stage fails or any non-baseline stage runs unexpectedly. Manual
 `workflow_dispatch` runs and tag releases (`release.yml`) retain the full validation matrix.
 Scheduled/manual deep benchmarks, calibration, release evidence and publication retain their own
 workflows. Reusable jobs have distinct concurrency groups so they cannot cancel their parent CI
 run. Snapshots sharing `dist/` remain serialized within one job.
 
-The lint job also runs `task verify-cgroup-memory` for code changes, and the release gate runs
-the same task. It checks two [production memory arithmetic laws](docs/design/cgroup-memory-verification.md);
-it does not replace native tests or prove that a deployment avoids OOM. Use
-`task verify-cgroup-memory GOBRA_ENGINE=podman` to run it locally with Podman instead of Docker.
+The Stage-2 `gobra` job runs all eight Gobra arithmetic and safety proofs for code changes, and the
+release `gate` job runs the same proofs alongside fast checks. They verify the [production memory arithmetic laws](docs/design/cgroup-memory-verification.md) and container/cache bounds;
+they do not replace native tests or prove that a deployment avoids OOM. Use
+`task verify-cgroup-memory GOBRA_ENGINE=podman` to run the memory check locally with Podman instead of Docker.
 
 Maintainers can use the CI workflow's manual `failure_probe` input to verify propagation of a
 fast, unit, final-stage or matrix failure, or an unexpected skip. The `cancel` probe holds a

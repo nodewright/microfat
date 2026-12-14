@@ -36,6 +36,7 @@ func run(ctx context.Context, args []string, out io.Writer, execute releaseaudit
 	flags.StringVar(&options.Tag, "tag", "", "exact candidate tag")
 	flags.StringVar(&options.Source, "source", "", "full candidate source SHA")
 	flags.StringVar(&options.Go, "go", "go", "Go "+microfat.GoVersion()+" executable")
+	flags.IntVar(&options.Workers, "workers", 1, "concurrent isolated single-worker qualification cases")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}

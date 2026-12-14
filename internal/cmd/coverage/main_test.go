@@ -6,10 +6,144 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
+
+const (
+	subcmdShard       = "shard"
+	subcmdMergeShards = "merge-shards"
+	shardIndexZero    = "--index=0"
+	expectOneShard    = "--expect-shards=1"
+)
+
+func TestShardAndMergeShardsSubcommands(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	pkgsIn := "github.com/nodewright/microfat/cmd/microfat\n" +
+		"github.com/nodewright/microfat/internal/pack\n" +
+		"github.com/nodewright/microfat/internal/version\n"
+	require.NoError(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=2"}, "", strings.NewReader(pkgsIn), &out))
+	require.Equal(t, "github.com/nodewright/microfat/cmd/microfat\n", out.String())
+
+	out.Reset()
+	require.NoError(t, run([]string{subcmdShard, "--index=1", "--total=2", "cmd/microfat", "internal/version"}, "", &out))
+	require.Equal(t, "internal/version\n", out.String())
+
+	require.Error(t, run([]string{subcmdShard, "--bad"}, "", &out))
+	require.Error(t, run([]string{subcmdShard, shardIndexZero, "--total=0"}, "", &out))
+	require.Error(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=1"}, "", strings.NewReader(""), &out))
+	require.Error(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=1"}, "", iotest.ErrReader(errors.New("read failed")), &out))
+	require.Error(t, run([]string{subcmdShard, shardIndexZero, "--total=1", "pkg/a"}, "", failingWriter{}))
+
+	root := t.TempDir()
+	shardRoot := filepath.Join(root, "artifacts")
+	s0 := filepath.Join(shardRoot, "unit-coverage-shard-0-99-1")
+	s1 := filepath.Join(shardRoot, "unit-coverage-shard-1-99-1")
+	s1Rerun := filepath.Join(shardRoot, "unit-coverage-shard-1-99-2")
+	for _, dir := range []string{s0, s1, s1Rerun} {
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(s0, "default.out"),
+		[]byte("mode: atomic\np/a.go:1.1,2.1 50 1\np/b.go:1.1,2.1 50 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(s1, "default.out"),
+		[]byte("mode: atomic\np/b.go:1.1,2.1 50 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(s1Rerun, "default.out"),
+		[]byte("mode: atomic\np/b.go:1.1,2.1 50 1\n"), 0o600))
+
+	const junitTemplate = `<?xml version="1.0" encoding="UTF-8"?>` +
+		`<testsuites tests="1" failures="0" errors="0" time="0.5">` +
+		`<testsuite name="%s" tests="1" failures="0" time="0.5">` +
+		`<testcase classname="%s" name="T" time="0.5"></testcase>` +
+		`</testsuite></testsuites>`
+	require.NoError(t, os.WriteFile(filepath.Join(s0, "junit.xml"), []byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/a")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(s1, "junit.xml"), []byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/stale")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(s1Rerun, "junit.xml"), []byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/b")), 0o600))
+
+	outCov := filepath.Join(root, "out", "coverage.out")
+	outDefault := filepath.Join(root, "out", "default.out")
+	outJUnit := filepath.Join(root, "out", "junit-default.xml")
+
+	out.Reset()
+	require.NoError(t, run([]string{
+		subcmdMergeShards,
+		"--dir=" + shardRoot,
+		"--expect-shards=2",
+		"--threshold=95",
+		"--out=" + outCov,
+		"--default-out=" + outDefault,
+		"--junit-out=" + outJUnit,
+	}, "", &out))
+	require.Equal(t, "Exact coverage: 100/100 statements (100.000000%)\n", out.String())
+
+	covData, err := os.ReadFile(outCov)
+	require.NoError(t, err)
+	defData, err := os.ReadFile(outDefault)
+	require.NoError(t, err)
+	require.Equal(t, string(covData), string(defData))
+
+	junitData, err := os.ReadFile(outJUnit)
+	require.NoError(t, err)
+	require.Contains(t, string(junitData), "pkg/a")
+	require.Contains(t, string(junitData), "pkg/b")
+	require.NotContains(t, string(junitData), "pkg/stale")
+
+	require.ErrorContains(t, run([]string{
+		subcmdMergeShards, "--dir=" + shardRoot, "--expect-shards=3",
+		"--out=" + outCov, "--default-out=" + outDefault, "--junit-out=" + outJUnit,
+	}, "", &out), "missing artifacts for shard 2")
+	require.Error(t, run([]string{subcmdMergeShards, "--unknown"}, "", &out))
+	require.Error(t, run([]string{subcmdMergeShards, "extra"}, "", &out))
+	require.Error(t, run([]string{subcmdMergeShards}, "", &out))
+
+	// Below-threshold failure still persists merged coverage and JUnit artifacts.
+	lowRoot := filepath.Join(root, "low-shards")
+	ls0 := filepath.Join(lowRoot, "unit-coverage-shard-0-1-1")
+	require.NoError(t, os.MkdirAll(ls0, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "default.out"),
+		[]byte("mode: atomic\np/a.go:1.1,2.1 50 1\np/b.go:1.1,2.1 50 0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "junit.xml"),
+		[]byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/low")), 0o600))
+	lowCov := filepath.Join(root, "low-out", "coverage.out")
+	lowDefault := filepath.Join(root, "low-out", "default.out")
+	lowJUnit := filepath.Join(root, "low-out", "junit-default.xml")
+	out.Reset()
+	require.ErrorContains(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
+	}, "95", &out), "below 95%")
+	require.FileExists(t, lowCov)
+	require.FileExists(t, lowDefault)
+	require.FileExists(t, lowJUnit)
+
+	// Invalid profile, invalid JUnit XML, and unwritable output path fail closed.
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "default.out"), []byte("bad profile\n"), 0o600))
+	require.Error(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
+	}, "", &out))
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "default.out"), []byte("mode: atomic\np/a.go:1.1,2.1 1 1\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "junit.xml"), []byte("<broken"), 0o600))
+	require.Error(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
+	}, "", &out))
+	require.NoError(t, os.WriteFile(filepath.Join(ls0, "junit.xml"),
+		[]byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/ok")), 0o600))
+	require.Error(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + filepath.Join(root, "low-out"),
+	}, "", &out))
+	blockingFile := filepath.Join(root, "blocking-file")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
+	require.Error(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + filepath.Join(blockingFile, "nested", "junit.xml"),
+	}, "", &out))
+}
 
 func TestCoverageCommand(t *testing.T) {
 	t.Parallel()

@@ -36,7 +36,7 @@ func TestRequiredReleaseLineIncludingPrereleases(t *testing.T) {
 func TestArgumentsAndExecutionFailure(t *testing.T) {
 	t.Parallel()
 	for _, args := range [][]string{
-		{"required-tag", "latest"}, {"--unknown"}, {"positional"}, {"--input", "candidate"}, {"--backend", "host"},
+		{"required-tag", "latest"}, {"--unknown"}, {"positional"}, {"--input", "candidate"}, {"--backend", "host"}, {"--workers", "-1"},
 	} {
 		var out bytes.Buffer
 		require.Error(t, run(context.Background(), args, &out, nil))
@@ -44,7 +44,7 @@ func TestArgumentsAndExecutionFailure(t *testing.T) {
 	var out bytes.Buffer
 	path := filepath.Join(t.TempDir(), "output")
 	injected := errors.New("missing exact toolchain")
-	require.ErrorIs(t, run(context.Background(), []string{"--output", path}, &out,
+	require.ErrorIs(t, run(context.Background(), []string{"--output", path, "--workers", "4"}, &out,
 		func(context.Context, process.Spec) (releaseaudit.Result, error) {
 			return releaseaudit.Result{}, injected
 		}), injected)

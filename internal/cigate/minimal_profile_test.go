@@ -144,7 +144,7 @@ func TestGoroutineLeakChecksRunInUnitAndIntegrationStages(t *testing.T) {
 		assert.True(t, matched, "job %s missing step running %q", jobName, commandSubstr)
 	}
 
-	checkStepEnv("test", "task coverage-unit")
+	checkStepEnv("test-shards", "task coverage-unit-shard")
 	checkStepEnv("integration", "task e2e")
 
 	dxJob, ok := w.Jobs["dx"]

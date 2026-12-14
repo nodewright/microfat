@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nodewright/microfat"
@@ -29,11 +31,13 @@ import (
 
 // These are orchestration unit fakes, never accepted as native evidence.
 type runtimeFake struct {
-	t      *testing.T
-	c      *controller
-	calls  []process.Spec
-	failed string
-	next   int
+	mu       sync.Mutex
+	t        *testing.T
+	c        *controller
+	calls    []process.Spec
+	failed   string
+	next     int
+	findCase func(mountfixture.Request) Case
 }
 
 func flagValue(args []string, name string) string {
@@ -55,8 +59,11 @@ func fakeController(t *testing.T, arch string) (*controller, *runtimeFake) {
 }
 
 func (f *runtimeFake) execute(_ context.Context, spec process.Spec) (releaseaudit.Result, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, spec)
-	if f.failed != "" && (spec.Path == f.failed || (len(spec.Args) > 0 && spec.Args[0] == f.failed)) {
+	failed := f.failed
+	f.mu.Unlock()
+	if failed != "" && (spec.Path == failed || (len(spec.Args) > 0 && spec.Args[0] == failed)) {
 		return releaseaudit.Result{}, errors.New("injected command failure")
 	}
 	result := releaseaudit.Result{}
@@ -205,8 +212,15 @@ func (f *runtimeFake) observation(spec process.Spec) string {
 	require.NoError(t, err)
 	var request mountfixture.Request
 	require.NoError(t, json.Unmarshal(data, &request))
-	item := f.c.summary.Expected[f.next]
-	f.next++
+	var item Case
+	if f.findCase != nil {
+		item = f.findCase(request)
+	} else {
+		f.mu.Lock()
+		item = f.c.summary.Expected[f.next]
+		f.next++
+		f.mu.Unlock()
+	}
 	e := validEvidence(t, item)
 	lineage := f.c.bundles[item.Configuration.Name()]
 	hash := lineage.PayloadSHA256
@@ -267,7 +281,7 @@ func TestSourceControllerAndAllFixtures(t *testing.T) {
 			}
 			f.next = 0
 			c.summary.Expected = []Case{Cases()[len(Cases())-1]}
-			_, err := c.exercise(c.summary.Expected[0])
+			_, err := c.exercise(context.Background(), c.summary.Expected[0])
 			require.NoError(t, err)
 			require.NoError(t, c.retainSource())
 			_, err = os.Stat(filepath.Join(c.options.Output, "untracked-source", "scenarios.go"))
@@ -370,6 +384,9 @@ func TestFilesystemAndOptionBoundaries(t *testing.T) {
 	require.NoError(t, options.Validate("linux", arm64))
 	require.Error(t, options.Validate("darwin", amd64))
 	require.Error(t, options.Validate("linux", "386"))
+	badWorkers := options
+	badWorkers.Workers = -1
+	require.Error(t, badWorkers.Validate("linux", amd64))
 	options.Tag = testCandidateTag
 	require.Error(t, options.Validate("linux", amd64))
 	options.Input, options.Dist, options.Source = Candidate, t.TempDir(), testSource
@@ -586,4 +603,247 @@ func TestCorruptBundleFormatV3(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(emptyV2Path, emptyBuf.Bytes(), privateMode))
 	require.Error(t, corruptBundle(emptyV2Path, false))
+}
+
+func deriveScenarioFromRequest(t *testing.T, bundles map[string]Lineage, cfgName string, req mountfixture.Request) string {
+	t.Helper()
+	if len(req.Args) > 0 && req.Args[0] == "--policy-probe" {
+		return policyControl
+	}
+	if req.Proc != "normal" {
+		return "proc-" + req.Proc
+	}
+	cacheEntries, _ := os.ReadDir(filepath.Join(req.Root, "cache"))
+	cacheType := ""
+	if len(cacheEntries) > 0 {
+		de := cacheEntries[0]
+		switch {
+		case de.Type()&os.ModeSymlink != 0:
+			cacheType = symlink
+		case de.Type()&os.ModeNamedPipe != 0:
+			cacheType = fifo
+		case de.Type().IsRegular():
+			if b, err := os.ReadFile(filepath.Join(req.Root, "cache", de.Name())); err == nil && string(b) == "invalid cache image" {
+				cacheType = corruptCache
+			} else {
+				cacheType = insecure
+			}
+		}
+	}
+	switch {
+	case req.Runtime.Cache == Full:
+		return Full
+	case req.Runtime.Cache == noExec:
+		return noExec
+	case req.Runtime.Cache == readOnly && cacheType != "":
+		return readOnlyWarm
+	case req.Runtime.Cache == readOnly:
+		return readOnly
+	case req.Runtime.Capability:
+		return capability
+	case req.Runtime.BusyName != "":
+		return busy
+	case len(req.Args) > 0 && req.Args[0] == "--signal-term":
+		return "signal"
+	case cacheType != "":
+		return cacheType
+	case req.Runtime.Policy != "":
+		return req.Runtime.Policy
+	}
+	if appBytes, err := os.ReadFile(filepath.Join(req.Root, "source/app")); err == nil {
+		if bundleBytes, bErr := os.ReadFile(bundles[cfgName].Bundle); bErr == nil && !bytes.Equal(bundleBytes, appBytes) {
+			return corruptPayload
+		}
+	}
+	return "unrestricted"
+}
+
+func matchParallelFixtureCase(t *testing.T, bundles map[string]Lineage, expected []Case, req mountfixture.Request) Case {
+	t.Helper()
+	var mode string
+	for _, kv := range req.Env {
+		if v, ok := strings.CutPrefix(kv, "MICROFAT_EXEC_MODE="); ok {
+			mode = v
+		}
+	}
+	cfgName := Configurations()[0].Name()
+	if len(expected) > 0 && expected[len(expected)-1].Configuration.Name() != "" {
+		cfgName = expected[len(expected)-1].Configuration.Name()
+	}
+	wantScenario := deriveScenarioFromRequest(t, bundles, cfgName, req)
+	for _, item := range expected {
+		if item.Mode != mode || item.Workers != req.Runtime.Workers || item.Policy != req.Runtime.Policy || item.Runs != req.Runs {
+			continue
+		}
+		if req.Runtime.Workers > 1 && strings.HasPrefix(item.Scenario, "concurrent-") {
+			return item
+		}
+		if item.Scenario == wantScenario || (wantScenario == "unrestricted" && item.Scenario == "exit-42") {
+			return item
+		}
+	}
+	t.Fatalf("unmatched parallel request: wantScenario=%s mode=%s runtime=%+v", wantScenario, mode, req.Runtime)
+	return Case{}
+}
+
+const testUnshareCmd = "unshare"
+
+func TestParallelWorkerPoolPreservesDeterministicOrderAndLimits(t *testing.T) {
+	t.Parallel()
+	c, f := fakeController(t, runtime.GOARCH)
+	c.options.Workers = 4
+	c.summary.Expected = Cases()[:70]
+	var (
+		heavyActive   atomic.Int32
+		maxHeavySeen  atomic.Int32
+		singleActive  atomic.Int32
+		maxSingleSeen atomic.Int32
+	)
+	baseExec := f.execute
+	f.findCase = func(req mountfixture.Request) Case {
+		return matchParallelFixtureCase(t, c.bundles, c.summary.Expected, req)
+	}
+	c.runner.Execute = func(ctx context.Context, spec process.Spec) (releaseaudit.Result, error) {
+		if (spec.Path == testUnshareCmd || spec.Path == Sudo) && spec.Args[len(spec.Args)-1] != "true" {
+			data, err := os.ReadFile(spec.Args[len(spec.Args)-1])
+			require.NoError(t, err)
+			var req mountfixture.Request
+			require.NoError(t, json.Unmarshal(data, &req))
+			if req.Runtime.Workers > 1 {
+				cur := heavyActive.Add(1)
+				for prev := maxHeavySeen.Load(); cur > prev; prev = maxHeavySeen.Load() {
+					if maxHeavySeen.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				heavyActive.Add(-1)
+			} else {
+				cur := singleActive.Add(1)
+				for prev := maxSingleSeen.Load(); cur > prev; prev = maxSingleSeen.Load() {
+					if maxSingleSeen.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				singleActive.Add(-1)
+			}
+		}
+		return baseExec(ctx, spec)
+	}
+
+	var progress bytes.Buffer
+	require.NoError(t, c.qualify(&progress))
+	require.Equal(t, Pass, c.summary.Status)
+	require.LessOrEqual(t, maxHeavySeen.Load(), int32(1), "multi-worker cases must stay serialized")
+	require.Len(t, c.summary.Results, len(c.summary.Expected))
+
+	lines := strings.Split(strings.TrimSpace(progress.String()), "\n")
+	require.Len(t, lines, len(c.summary.Expected))
+	for i, want := range c.summary.Expected {
+		require.Equal(t, want, c.summary.Results[i].Case)
+		require.Equal(t, Pass, c.summary.Results[i].Status)
+		require.Equal(t, want.ID+": pass", lines[i])
+		_, statErr := os.Stat(c.summary.Results[i].Request.Root)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+	}
+}
+
+func TestParallelWorkerPoolRetainsFailedFixtureAndStopsQueue(t *testing.T) {
+	t.Parallel()
+	c, f := fakeController(t, runtime.GOARCH)
+	c.options.Workers = 4
+	require.NoError(t, c.acquire())
+	require.NoError(t, c.buildHelpers())
+	cfg := Configurations()[0]
+	packLineage, packErr := c.pack(cfg)
+	require.NoError(t, packErr)
+	c.bundles[cfg.Name()] = packLineage
+	c.summary.Expected = Cases()[:20]
+	f.findCase = func(req mountfixture.Request) Case {
+		return matchParallelFixtureCase(t, c.bundles, c.summary.Expected, req)
+	}
+	baseExec := f.execute
+	failID := c.summary.Expected[2].ID
+	c.runner.Execute = func(ctx context.Context, spec process.Spec) (releaseaudit.Result, error) {
+		if spec.Path == testUnshareCmd && spec.Args[len(spec.Args)-1] != "true" {
+			data, err := os.ReadFile(spec.Args[len(spec.Args)-1])
+			require.NoError(t, err)
+			var req mountfixture.Request
+			require.NoError(t, json.Unmarshal(data, &req))
+			if f.findCase(req).ID == failID {
+				return releaseaudit.Result{ExitCode: 9}, errors.New("injected worker failure")
+			}
+		}
+		return baseExec(ctx, spec)
+	}
+
+	err := c.runCases(io.Discard)
+	require.ErrorContains(t, err, failID)
+	var failedRoot string
+	for _, r := range c.summary.Results {
+		if r.Case.ID == failID {
+			require.Equal(t, Fail, r.Status)
+			failedRoot = r.Request.Root
+		}
+	}
+	require.NotEmpty(t, failedRoot)
+	require.DirExists(t, failedRoot, "failed parallel fixture must remain on disk")
+	summaryBytes, readErr := os.ReadFile(filepath.Join(c.options.Output, "summary.json"))
+	require.NoError(t, readErr)
+	require.NotEmpty(t, summaryBytes)
+
+	// Empty expected list, unwritable progress, periodic summary save failure, and canceled heavy worker.
+	emptyCtrl, _ := fakeController(t, runtime.GOARCH)
+	emptyCtrl.options.Workers = 4
+	emptyCtrl.summary.Expected = nil
+	require.NoError(t, emptyCtrl.runCases(io.Discard))
+	require.Equal(t, Pass, emptyCtrl.summary.Status)
+
+	progressCtrl, progressFake := fakeController(t, runtime.GOARCH)
+	progressCtrl.options.Workers = 4
+	require.NoError(t, progressCtrl.acquire())
+	require.NoError(t, progressCtrl.buildHelpers())
+	progressCtrl.summary.Expected = Cases()[:4]
+	progressFake.findCase = func(req mountfixture.Request) Case {
+		return matchParallelFixtureCase(t, progressCtrl.bundles, progressCtrl.summary.Expected, req)
+	}
+	require.Error(t, progressCtrl.runCases(brokenProgress{}))
+
+	if os.Getuid() != 0 {
+		saveFailCtrl, saveFailFake := fakeController(t, runtime.GOARCH)
+		saveFailCtrl.options.Workers = 4
+		require.NoError(t, saveFailCtrl.acquire())
+		require.NoError(t, saveFailCtrl.buildHelpers())
+		saveFailCtrl.summary.Expected = make([]Case, summarySaveInterval+2)
+		for i := range saveFailCtrl.summary.Expected {
+			saveFailCtrl.summary.Expected[i] = Cases()[0]
+		}
+		saveFailFake.findCase = func(req mountfixture.Request) Case { return Cases()[0] }
+		summaryPath := filepath.Join(saveFailCtrl.options.Output, "summary.json")
+		require.NoError(t, os.Remove(summaryPath))
+		require.NoError(t, os.Mkdir(summaryPath, privateMode))
+		require.Error(t, saveFailCtrl.runCases(io.Discard))
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	heavySem := make(chan struct{}, 1)
+	heavySem <- struct{}{}
+	_, heavyErr := emptyCtrl.runWorkerCase(canceledCtx, Case{ID: "heavy-canceled", Workers: 16}, heavySem)
+	require.ErrorIs(t, heavyErr, context.Canceled)
+
+	if os.Getuid() != 0 {
+		cleanupCtrl, cleanupFake := fakeController(t, runtime.GOARCH)
+		require.NoError(t, cleanupCtrl.acquire())
+		require.NoError(t, cleanupCtrl.buildHelpers())
+		cleanupCtrl.summary.Expected = Cases()[:1]
+		cleanupFake.findCase = func(req mountfixture.Request) Case { return Cases()[0] }
+		cleanupCtrl.runner.Execute = func(ctx context.Context, spec process.Spec) (releaseaudit.Result, error) {
+			res, execErr := cleanupFake.execute(ctx, spec)
+			fixturesDir := filepath.Join(cleanupCtrl.options.Output, "fixtures")
+			_ = os.Chmod(fixturesDir, 0o500)
+			t.Cleanup(func() { _ = os.Chmod(fixturesDir, privateMode) })
+			return res, execErr
+		}
+		require.Error(t, cleanupCtrl.runCasesParallel(io.Discard, 2))
+	}
 }

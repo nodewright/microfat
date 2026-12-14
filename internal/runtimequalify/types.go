@@ -48,14 +48,17 @@ var sourcePattern = regexp.MustCompile("^[0-9a-f]{40}$")
 var digestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 var tagPattern = regexp.MustCompile("^v[0-9]+\\.[0-9]+\\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
 
-type Options struct{ Input, Tests, Backend, Output, Dist, Tag, Source, Go string }
+type Options struct {
+	Input, Tests, Backend, Output, Dist, Tag, Source, Go string
+	Workers                                              int
+}
 
 func (o Options) Validate(goos, arch string) error {
 	if goos != "linux" || !slices.Contains([]string{amd64, arm64}, arch) {
 		return errors.New("runtime qualification requires native Linux amd64 or arm64")
 	}
 	if !slices.Contains([]string{Source, Candidate}, o.Input) || !slices.Contains([]string{"auto", Required}, o.Tests) ||
-		!slices.Contains([]string{"userns", Sudo}, o.Backend) || o.Output == "" || o.Go == "" {
+		!slices.Contains([]string{"userns", Sudo}, o.Backend) || o.Output == "" || o.Go == "" || o.Workers < 0 {
 		return errors.New("invalid runtime qualification options")
 	}
 	if o.Input == Candidate && (!filepath.IsAbs(o.Dist) || !tagPattern.MatchString(o.Tag) || !sourcePattern.MatchString(o.Source)) {
