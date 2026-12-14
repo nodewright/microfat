@@ -39,6 +39,7 @@ func TestShardPackagesCoversUniverseDisjointly(t *testing.T) {
 	for _, total := range []int{1, 2, 3, 4} {
 		seen := make(map[string]int, len(universe))
 		var union []string
+		heavyShards := make(map[string]int)
 		for idx := range total {
 			part, err := ShardPackages(universe, idx, total)
 			require.NoError(t, err)
@@ -46,10 +47,22 @@ func TestShardPackagesCoversUniverseDisjointly(t *testing.T) {
 			for _, pkg := range part {
 				seen[pkg]++
 				union = append(union, pkg)
+				heavyShards[pkg] = idx
 			}
-			if total == 3 && slices.Contains(part, "github.com/nodewright/microfat/cmd/microfat") {
-				require.Equal(t, []string{"github.com/nodewright/microfat/cmd/microfat"}, part,
-					"heaviest cmd/microfat package must run uncontended on its own shard")
+		}
+		if total == 3 {
+			heavy := []string{
+				"github.com/nodewright/microfat/benchmarks/runner",
+				"github.com/nodewright/microfat/internal/pack",
+				"github.com/nodewright/microfat/cmd/microfat",
+			}
+			distinct := make(map[int]string, len(heavy))
+			for _, pkg := range heavy {
+				shardIdx := heavyShards[pkg]
+				require.NotContains(t, distinct, shardIdx,
+					"heaviest packages must live on separate shards (%s collides with %s on shard %d)",
+					pkg, distinct[shardIdx], shardIdx)
+				distinct[shardIdx] = pkg
 			}
 		}
 		slices.Sort(union)

@@ -193,7 +193,7 @@ All heavy PR work shares one dependency graph in `.github/workflows/ci.yml` (`pu
 syntax independently through the `main` ruleset. Stage 1 runs fast documentation, formatting, tidy,
 ShellCheck, license, pin, and `golangci-lint` checks (`lint`) alongside secrets scanning (`gitleaks`).
 Only after `lint` succeeds do Stage-2 jobs fan out: vulnerability scanning (`vulncheck`), Gobra
-proofs (`gobra`), workflow/recipe/harness contracts (`contracts`), fuzz smoke (`fuzz`), Lean/Z3/Kani/Verus
+proofs (`gobra`), workflow/recipe/harness and published-signature policy contracts (`contracts`), fuzz smoke (`fuzz`), Lean/Z3/Kani/Verus
 (`formal`), Rust stub quality/Miri/coverage (`rust`), and 3-way unit/race/coverage shards (`test-shards`
 feeding `test` merge + exact `>= 95%` gate). Integration/leak checks (`integration`), developer
 regressions and live leak probes (`dx`), release snapshots (`build` -> `homebrew`), benchmark smoke,

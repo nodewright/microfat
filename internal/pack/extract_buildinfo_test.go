@@ -16,6 +16,7 @@ import (
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -115,14 +116,11 @@ func buildSyntheticRustStubELF(t *testing.T, profile string) []byte {
 func TestExtractVariantAndBytesAcrossFormats(t *testing.T) {
 	t.Parallel()
 
-	exePath, err := os.Executable()
-	require.NoError(t, err)
-	exeBytes, err := os.ReadFile(exePath)
-	require.NoError(t, err)
+	work := t.TempDir()
+	exePath, exeBytes := testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
 	sum := sha256.Sum256(exeBytes)
 	expectedHex := hex.EncodeToString(sum[:])
 
-	work := t.TempDir()
 	stubPath := filepath.Join(work, "rust-stub")
 	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
 
@@ -282,13 +280,10 @@ func TestExtractVariantErrorPaths(t *testing.T) {
 func TestInspectBuildInfoStubsAndErrors(t *testing.T) {
 	t.Parallel()
 
-	exePath, err := os.Executable()
-	require.NoError(t, err)
-	exeBytes, err := os.ReadFile(exePath)
-	require.NoError(t, err)
+	work := t.TempDir()
+	exePath, exeBytes := testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
 	require.Greater(t, len(exeBytes), 64)
 
-	work := t.TempDir()
 	plainStub := filepath.Join(work, "plain-stub")
 	require.NoError(t, os.WriteFile(plainStub, []byte("plain-non-elf-stub"), 0o755))
 
@@ -302,7 +297,7 @@ func TestInspectBuildInfoStubsAndErrors(t *testing.T) {
 	opts.Compression = codec.AlgorithmNone
 	opts.SkipELFValidation = true
 	opts.Variants = map[string]string{"v1": plainStub}
-	_, err = Pack(opts)
+	_, err := Pack(opts)
 	require.NoError(t, err)
 
 	f, err := os.Open(outPath)

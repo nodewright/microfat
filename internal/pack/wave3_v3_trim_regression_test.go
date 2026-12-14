@@ -14,6 +14,7 @@ import (
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -91,10 +92,7 @@ func TestBoundedELFSectionParsingIgnoresMalformedShstrtab(t *testing.T) {
 func TestInspectBuildInfoBoundsStubReaderToStubEnd(t *testing.T) {
 	t.Parallel()
 
-	exePath, err := os.Executable()
-	require.NoError(t, err)
-	exeBytes, err := os.ReadFile(exePath)
-	require.NoError(t, err)
+	exeBytes := testutil.TinyGoBinaryBytes(t)
 
 	// Craft a 64-byte ELF64 stub prefix whose e_phoff points PAST stubEnd (into the variant payload),
 	// where a synthetic Rust PT_NOTE program header + note record lives.
@@ -171,7 +169,7 @@ func TestInspectBuildInfoBoundsStubReaderToStubEnd(t *testing.T) {
 			},
 		},
 	}
-	_, err = format.WriteIndexAndTrailer(&buf, idx, int64(buf.Len()))
+	_, err := format.WriteIndexAndTrailer(&buf, idx, int64(buf.Len()))
 	require.NoError(t, err)
 
 	data := buf.Bytes()

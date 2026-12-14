@@ -226,8 +226,20 @@ jobs:
         with:
           version: ${{ steps.toolchain.outputs.task }}
 
+      - name: Install independently pinned signature verifier
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ steps.toolchain.outputs.cosign }}
+
       - name: Compile and exercise isolated runtime metadata recipes
         run: task test-runtimeinfo-examples
+
+      - name: Verify real published signature rejection policy
+        env:
+          MICROFAT_SIGNATURE_TESTS: required
+        run: |
+          go test ./tests/e2e -run '^TestPublishedReleaseSignatureContract$' -count=1
+          go test ./internal/installrelease -run 'TestCosignPublishedSignature|TestDefaultPinnedVerifier' -count=1
 
       - name: Validate workflow and configuration contracts
         run: |
@@ -777,6 +789,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Cache GoReleaser cross-arch Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/microfat-build-gocache
+          key: microfat-build-gocache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+
       - name: Install pinned cdxgen converter
         run: |
           bash scripts/install-cdxgen.sh "$RUNNER_TEMP/microfat-tools"
@@ -797,14 +815,9 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-      - name: Verify real published signature rejection policy
-        env:
-          MICROFAT_SIGNATURE_TESTS: required
-        run: |
-          go test ./tests/e2e -run '^TestPublishedReleaseSignatureContract$' -count=1
-          go test ./internal/installrelease -run 'TestCosignPublishedSignature|TestDefaultPinnedVerifier' -count=1
-
       - name: Compile Standard Binaries
+        env:
+          GOCACHE: ${{ runner.temp }}/microfat-build-gocache
         run: |
           tooling_path=$(bash scripts/tooling-path.sh)
           export PATH="$tooling_path"
@@ -817,6 +830,8 @@ jobs:
 
       - name: Release Artifact Quality & Concurrent Snapshot Verification
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        env:
+          GOCACHE: ${{ runner.temp }}/microfat-build-gocache
         with:
           distribution: goreleaser
           version: ${{ steps.toolchain.outputs.goreleaser }}
@@ -836,6 +851,8 @@ jobs:
 
       - name: Release Artifact Quality & Serialized Snapshot Verification
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        env:
+          GOCACHE: ${{ runner.temp }}/microfat-build-gocache
         with:
           distribution: goreleaser
           version: ${{ steps.toolchain.outputs.goreleaser }}

@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/nodewright/microfat"
@@ -79,20 +81,27 @@ func TestVariantCompressionCLILevelPrecedence(t *testing.T) {
 			flags: []string{flagVariantCompression, precedenceLZ4},
 		},
 	}
+	var (
+		refMu     sync.Mutex
+		refByHash = make(map[[sha256.Size]byte]map[string][]byte)
+	)
 	for _, route := range []string{precedenceDirect, precedenceManifest, precedencePGO} {
 		t.Run(route, func(t *testing.T) {
+			t.Parallel()
 			for _, tc := range cases {
 				if route == precedenceDirect && tc.manifestOnly {
 					continue
 				}
 				t.Run(tc.name, func(t *testing.T) {
-					output := filepath.Join(t.TempDir(), "app.fat")
+					t.Parallel()
+					subDir := t.TempDir()
+					output := filepath.Join(subDir, "app.fat")
 					args := []string{flagOutput, output, flagSkipELF}
 					if route == precedenceDirect {
 						args = append(args, flagStub, stub, "-v", "v1="+payload)
 					} else {
-						manifest := filepath.Join(dir, "manifest.yaml")
-						content := fmt.Sprintf(`package: .
+						manifest := filepath.Join(subDir, "manifest.yaml")
+						content := fmt.Sprintf(`package: %q
 stub: %q
 target_arch: amd64
 compression:
@@ -101,7 +110,7 @@ compression:
 variants:
   - level: v1
     pgo: "off"
-`, stub, tc.rootAlgorithm, tc.rootLevel)
+`, dir, stub, tc.rootAlgorithm, tc.rootLevel)
 						require.NoError(t, os.WriteFile(manifest, []byte(content), 0o644))
 						args = append(args, flagManifest, manifest)
 					}
@@ -113,14 +122,16 @@ variants:
 					cmd.SetErr(&bytes.Buffer{})
 					cmd.SetArgs(append(args, tc.flags...))
 					require.NoError(t, cmd.Execute())
-					assertVariantCompressionLZ4Level(t, output, tc.wantLevel)
+					assertVariantCompressionLZ4Level(t, output, tc.wantLevel, &refMu, refByHash)
 				})
 			}
 		})
 	}
 }
 
-func assertVariantCompressionLZ4Level(t *testing.T, path, wantLevel string) {
+func assertVariantCompressionLZ4Level(
+	t *testing.T, path, wantLevel string, refMu *sync.Mutex, refByHash map[[sha256.Size]byte]map[string][]byte,
+) {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -134,13 +145,20 @@ func assertVariantCompressionLZ4Level(t *testing.T, path, wantLevel string) {
 	require.Equal(t, codec.AlgorithmLZ4, entry.Compression)
 	frame := data[entry.Offset : entry.Offset+entry.CompressedSize]
 	payload := decodeMixedCodecFrame(t, entry.Compression, frame, nil, 0)
-	frames := make(map[string][]byte)
-	for _, level := range []string{precedenceBest, precedenceFastest} {
-		var control bytes.Buffer
-		require.NoError(t, codec.NewLZ4Codec().Compress(&control, payload, level))
-		frames[level] = control.Bytes()
+	digest := sha256.Sum256(payload)
+	refMu.Lock()
+	frames, ok := refByHash[digest]
+	if !ok {
+		frames = make(map[string][]byte)
+		for _, level := range []string{precedenceBest, precedenceFastest} {
+			var control bytes.Buffer
+			require.NoError(t, codec.NewLZ4Codec().Compress(&control, payload, level))
+			frames[level] = control.Bytes()
+		}
+		require.False(t, bytes.Equal(frames[precedenceBest], frames[precedenceFastest]),
+			"fixture must distinguish LZ4 best and fastest compression")
+		refByHash[digest] = frames
 	}
-	require.False(t, bytes.Equal(frames[precedenceBest], frames[precedenceFastest]),
-		"fixture must distinguish LZ4 best and fastest compression")
+	refMu.Unlock()
 	assert.True(t, bytes.Equal(frames[wantLevel], frame), "packed LZ4 frame must use %s compression", wantLevel)
 }

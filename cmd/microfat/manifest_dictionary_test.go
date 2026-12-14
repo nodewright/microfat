@@ -13,6 +13,7 @@ import (
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/pack"
+	"github.com/nodewright/microfat/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -30,8 +31,7 @@ func TestManifestDictionaryPrecedence(t *testing.T) {
 		t.Run(command, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			stubPath, err := os.Executable()
-			require.NoError(t, err)
+			stubPath, _ := testutil.WriteTinyGoBinary(t, dir, "stub")
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module dictfixture\ngo "+microfat.GoVersion()+"\n"), 0o600))
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
 import "fmt"
@@ -116,8 +116,7 @@ func TestDictionaryProfitabilityCLIFlagsAndDirectPack(t *testing.T) {
 		t.Parallel()
 		const noiseLen = 16 * 1024
 		dir := t.TempDir()
-		stubPath, err := os.Executable()
-		require.NoError(t, err)
+		stubPath, _ := testutil.WriteTinyGoBinary(t, dir, "stub")
 
 		rng := rand.New(rand.NewPCG(409, 2))
 		makeVariant := func(name string) string {

@@ -18,6 +18,7 @@ import (
 	"github.com/nodewright/microfat/internal/microarch"
 	"github.com/nodewright/microfat/internal/pack"
 	"github.com/nodewright/microfat/internal/sbom"
+	"github.com/nodewright/microfat/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -99,10 +100,7 @@ func syntheticRustStubBinary(t *testing.T, profile string) []byte {
 func packSupplyChainFixture(t *testing.T, work string, formatVer int) (fatPath, stubPath, exePath string, exeBytes []byte) {
 	t.Helper()
 	var err error
-	exePath, err = os.Executable()
-	require.NoError(t, err)
-	exeBytes, err = os.ReadFile(exePath)
-	require.NoError(t, err)
+	exePath, exeBytes = testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
 
 	stubPath = filepath.Join(work, "rust-stub-min")
 	require.NoError(t, os.WriteFile(stubPath, syntheticRustStubBinary(t, "minimal"), 0o755))
