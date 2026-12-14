@@ -1,5 +1,14 @@
 # Production roadmap
 
+Updated 2026-12-14: Realigned `v0.6.0`–`v0.8.0` roadmap against landed Wave 1–4 progress
+([#747](https://github.com/nodewright/microfat/pull/747)–[#750](https://github.com/nodewright/microfat/pull/750),
+[#762](https://github.com/nodewright/microfat/pull/762)–[#765](https://github.com/nodewright/microfat/pull/765))
+and late-2026 compression research: tightened [#742](https://github.com/nodewright/microfat/issues/742)
+(`zrip-decode` `0.8.25+` / `fearless_simd` first vs. offline MinLZ shared-table & OpenZL/PivCo-Huffman benchmarks)
+and [#731](https://github.com/nodewright/microfat/issues/731) (offline Format v3 per-block codec evaluation),
+synced Project #1's `v0.7.0` Rust ELF packaging track, promoted a gated Format v4 Frontier Research track
+(`v4lab` Tracks 4A–4C, additive/non-blocking to `v1.0.0`), and documented explicit architectural non-goals
+(QAT/IAA, embedded Wasm, neural/LLM codecs).
 Updated 2026-12-09: Post-`v0.5.1` incoming issues ([#727](https://github.com/nodewright/microfat/issues/727)–[#734](https://github.com/nodewright/microfat/issues/734),
 plus split [#735](https://github.com/nodewright/microfat/issues/735)) were verified and scheduled across
 `v0.6.0`, `v0.7.0`, and `Future / Demand-Driven` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
@@ -99,14 +108,17 @@ flowchart LR
     Security hardening, v0.5.0 fixes,
     formal sync, CI/tap, #701/#702`"]
     v051 --> v060["`v0.6.0 (Format v3 Perf)
-    Direct mmap v3 decode, AVX2 SHA-256,
-    v3 ceil workers, packV3, CLI perf & ADR-0014 gate`"]
-    v060 --> v070["`v0.7.0 (Enterprise)
+    Landed: mmap/AVX2/ceil/packV3/prewarm/#741
+    Next: #744/#745, #731/#740/#742 & ADR-0014`"]
+    v060 --> v070["`v0.7.0 (Enterprise & Rust ELF)
     fs-verity, cache gc, CleanChildEnv,
-    GOFIPS140, fuzzing, STIG, OpenSSF/SLSA L3`"]
+    Rust ELFs, GOFIPS140, STIG, OpenSSF/SLSA L3`"]
     v070 --> v100["`v1.0.0 (GA Stability)
-    Wire/CLI/API freeze &
+    Wire v2/v3, CLI/API freeze &
     supported release lifecycle`"]
+    v060 --> v4lab["`v4lab (Gated -> Optional v0.8.0 / v1.x)
+    4A: Shared-table SIMD blocks
+    4B: Adjacent-base deltas · 4C: ELF split`"]
 ```
 
 | Milestone | Status | Outcome | What must not delay it |
@@ -119,9 +131,9 @@ flowchart LR
 | [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 | [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
-| [v0.6.0](https://github.com/users/nodewright/projects/1) | Planned | Format v3 decode/pack performance wave (`MappedWritableFile`, AVX2 `FastSha256`, ceil v3 workers), `--v3-chunk-size`, `sbom --app-version`, CLI I/O elimination, `zrip-decode` evaluation, and paired native `amd64`/`arm64` re-qualification for `ADR-0014` Format v3 default promotion | Enterprise STIG/FIPS lanes, macOS portability, and parked delta/graph research |
-| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Fleet policy/tuner UIs and dedicated-hardware certification |
-| [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance | Uncommitted `Future / Demand-Driven` proposals |
+| [v0.6.0](https://github.com/users/nodewright/projects/1) | In Progress | Landed Wave 1 (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers), Wave 2 (`packV3` RAM, block contrib + `--prune-redundant`), & Wave 4 (`sbom --app-version`, `prewarm`, CI handoff); complete `#744`/`#745`, `#731` (chunk size + offline v3 codec eval), `#740`, `#742` (`zrip-decode` `0.8.25+` / `fearless_simd` vs. offline MinLZ/OpenZL), and `ADR-0014` paired re-qualification | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
+| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, first-class Rust ELF packaging (`GNU_PROPERTY`, Cargo driver, `cargo-auditable`, `microfat-runtimeinfo`), opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
+| [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance (unblocked by additive Format v4 if still in `v4lab`) | Uncommitted `Future / Demand-Driven` proposals and non-blocking Format v4 research |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
 migration must not hold a known runtime fix. Work can proceed independently where dependencies
@@ -345,46 +357,36 @@ Tracked under `Horizon: v0.6.0` on [GitHub Project #1](https://github.com/users/
 In `v0.5.0`, [ADR-0014](adr/ADR-0014-format-v3-block-deduplicated-container-with-v2-coexistence.md)
 kept Format v3 opt-in solely due to `pack_wall_ns` overhead (`+165%` median on `amd64`) and
 `none`/`lz4` cold startup regressions on `amd64` (plus the cold `zstd` delta vs `v0.4.1`). `v0.6.0`
-directly targets those measured bottlenecks and eliminates redundant full-binary I/O across CLI
-workflows before re-running paired native qualification:
+targets those measured bottlenecks and eliminates redundant full-binary I/O across CLI workflows
+before re-running paired native qualification:
 
-- **Format v3 runtime decode & non-SHA-NI hashing (`perf(stub,v3)`, [#727](https://github.com/nodewright/microfat/issues/727), [#732](https://github.com/nodewright/microfat/issues/732)):**
-  Decode verified disjoint Format v3 extents directly into `MappedWritableFile` (`MAP_SHARED`, dropped
-  before `F_SEAL_WRITE`) and stream `orig_sha256` hot in cache, removing per-extent `pwrite` syscall
-  overhead and cold post-decode re-reads. Add an `OSXSAVE`/`XCR0`-gated x86-64 AVX2/SSSE3 tier and
-  crate-scoped `opt-level = 3` hot path for `FastSha256` on non-SHA-NI CPUs ([#727](https://github.com/nodewright/microfat/issues/727)),
-  and use overflow-safe ceiling rounding (clamped by `online_cpu_count()`) plus memory-bounded
-  `MICROFAT_V3_WORKERS` for Format v3 worker admission under fractional cgroup CPU quotas ([#732](https://github.com/nodewright/microfat/issues/732)).
-- **Format v3 packing throughput & peak RAM (`perf(pack,v3)` & [#575](https://github.com/nodewright/microfat/issues/575)):** Reuse probe/chunk
-  buffers, deduplicate before filtering, release raw blocks after compression, avoid retaining
-  losing dictionary-trial pools simultaneously, and pipeline baseline `GOCACHE` warmup with
-  streaming Format v3 filtering/chunking/compression while preserving bit-identical output under
-  `SOURCE_DATE_EPOCH`.
-- **Format v3 deduplication visibility, aliasing & chunk tuning ([#574](https://github.com/nodewright/microfat/issues/574), [#731](https://github.com/nodewright/microfat/issues/731)):**
-  Report per-variant unique block and marginal compressed-byte contributions in `pack`/`inspect`, add
-  opt-in `--prune-redundant` static recipe aliasing when higher tiers add zero unique blocks, expose
-  `--v3-chunk-size` on `pack`/manifests, and evaluate section-aware non-`.text` CDC chunking gated on
-  post-`MappedWritableFile` decode benchmarks.
-- **Codec cold-decode evaluation (`zrip-decode` vs `minio/minlz`):** Benchmark `zrip-decode`
-  SIMD/BMI2/FSE fast paths (improving both Format v2 and Format v3 with zero container/proof churn)
-  against offline `minio/minlz` Format v3 blocks while keeping `#![no_std]` static-musl footprint
-  and TCB boundaries intact.
-- **CLI I/O, hashing & SBOM hygiene (`perf(update)`, `perf(prewarm)`, `perf(pack,inspect)`, [#735](https://github.com/nodewright/microfat/issues/735)):**
-  Reduce `microfat update` full-generation SHA-256 passes from `6–8x` to `1–2x`, eliminate double
-  full-file hashing and pin a single validated `dirFD` in non-executing `microfat prewarm`, try
-  `FICLONE` / private-artifact reuse in `BuildAndPack`, eliminate full-variant heap buffering in
-  `InspectBuildInfo` and `releasecheck.ValidateArchive`, and add `--app-version` to `microfat sbom`
-  ([#735](https://github.com/nodewright/microfat/issues/735), split from [#730](https://github.com/nodewright/microfat/issues/730))
-  to override `(devel)`/`""` root and variant versions in `-buildvcs=false` releases.
-- **ADR-0014 default-promotion gate:** Re-run canonical paired `amd64`/`arm64` benchmarks and
-  `128/256/512 MiB` memory envelopes to decide via an updated ADR whether `--format-version 3`
-  graduates to default (globally or per profile). Retaining Format v2 as default remains a valid
-  evidence-backed outcome if regressions persist.
+- **Landed on `main` (Waves 1–2 & Wave 4 partial):**
+  - **Runtime v3 decode & hashing (`Wave 1` — [#727](https://github.com/nodewright/microfat/issues/727), [#738](https://github.com/nodewright/microfat/issues/738), [#732](https://github.com/nodewright/microfat/issues/732)):**
+    Decoded verified disjoint Format v3 extents directly into `MappedWritableFile` (`MAP_SHARED`, dropped before `F_SEAL_WRITE` per `LAW-VERUS-05`) and streamed `orig_sha256` hot in cache ([#749](https://github.com/nodewright/microfat/pull/749)); added `OSXSAVE`/`XCR0`-gated x86-64 AVX2/SSSE3 tiers and crate-scoped `opt-level = 3` for `FastSha256` ([#748](https://github.com/nodewright/microfat/pull/748)); and switched Format v3 worker admission to overflow-safe ceiling CPU quota rounding + memory-bounded `MICROFAT_V3_WORKERS` ([#750](https://github.com/nodewright/microfat/pull/750)).
+  - **Packer memory & deduplication visibility (`Wave 2` — [#739](https://github.com/nodewright/microfat/issues/739), [#741](https://github.com/nodewright/microfat/issues/741)):**
+    Reduced `packV3` peak RAM via reusable scratch buffers, pre-filter deduplication, eager raw-block release, and single-winner pool retention ([#762](https://github.com/nodewright/microfat/pull/762)); added per-variant block/marginal byte accounting in `pack`/`inspect` and opt-in `--prune-redundant` / `--prune-min-unique-blocks` static recipe aliasing ([#763](https://github.com/nodewright/microfat/pull/763)).
+  - **Prewarm I/O, SBOM versioning & CI handoff (`Wave 4` — [#735](https://github.com/nodewright/microfat/issues/735), [#743](https://github.com/nodewright/microfat/issues/743)):**
+    Eliminated redundant second full-file SHA-256 hashing on non-executing `MaterializeVariantAtFD`, pinned a single validated `dirFD` across multi-variant `prewarm`/`verify`/`plan`, deduplicated identical digests, and threaded pre-parsed `*format.Index` in `prewarm` ([#764](https://github.com/nodewright/microfat/pull/764)); added `--app-version` to `microfat sbom` ([#747](https://github.com/nodewright/microfat/pull/747)); and hardened cross-attempt CI artifact handoffs via job outputs ([#765](https://github.com/nodewright/microfat/pull/765)).
+- **Remaining Wave 2 (`#731`, `#740`):**
+  - **[#731](https://github.com/nodewright/microfat/issues/731) — `--v3-chunk-size`, non-`.text` CDC & offline per-block codec evaluation:**
+    Expose `--v3-chunk-size` on `pack`/manifests, evaluate finer non-`.text` (`.rodata`/`.gopclntab`) CDC chunking on top of `MappedWritableFile`, and evaluate an OpenZL-inspired offline per-section/per-block codec selector (`none`/`lz4`/`zstd`) using Format v3's existing per-block `V3BlockMeta.Codec` field (`SPEC-0010`, 0 B stub bloat, 0 wire/proof changes).
+  - **[#740](https://github.com/nodewright/microfat/issues/740) (from [#575](https://github.com/nodewright/microfat/issues/575)) — Streaming `GOCACHE` + `packV3` pipeline:**
+    Bound concurrent `cmd/link` workers against host/cgroup memory ceilings and stream each completed variant ELF directly into Format v3 filter/chunk/compress workers while preserving bit-identical output under `SOURCE_DATE_EPOCH`.
+- **Remaining Wave 3 (`#742` — Three-Track Codec Evaluation):**
+  1. **Immediate zero-wire-change `v0.6.0` candidate:** Upgrade `zrip-decode` (`0.8.18 -> 0.8.25+` in `rust/Cargo.toml`) and benchmark its optional `fearless_simd` feature (`no_std + alloc`, `#![forbid(unsafe_code)]`, stub binary delta, cold `memfd` speed on `amd64`/`arm64`) for wins across both Format v2 and Format v3 with zero container/formal-proof churn.
+  2. **Format v4 Track 4A gate benchmarks:** Benchmark offline `minio/minlz` SIMD blocks (both per-block and simulated pool-level shared Huffman tables, plus a `#![no_std]` feasibility audit since `minlz-rs` currently uses `std::`) alongside OpenZL v0.3.0 / PivCo-Huffman reference baselines on the pinned Go ELF corpus.
+  3. **Record disposition in `docs/research/`:** Quantify whether `zrip-decode + fearless_simd` closes the cold-decode gap or triggers a formal-gate Track 4A prototype in `v4lab`.
+- **Remaining Wave 4 (`#744`, `#745`):**
+  - **[#744](https://github.com/nodewright/microfat/issues/744) (`perf(update)`):** Short-circuit running generation checks and eliminate `6x–8x` redundant full-binary SHA-256 verification passes (`3 -> 1` on `update --check`, `8 -> 2` on `update`).
+  - **[#745](https://github.com/nodewright/microfat/issues/745) (`perf(pack,inspect)`):** Try Linux `FICLONE` reflink and private `BuildAndPack` artifact reuse without redundant `/tmp` copying, switch `InspectBuildInfo` to zero-RAM `io.NewSectionReader` / bounded streaming, make `VariantFacts.Data` opt-in in `releasecheck.ValidateArchive`, and finish pre-parsed `*format.Index` / `DetectStubEngineFromReader` deduplication in `cmd/microfat/{main,sbom,extract}.go`.
+- **Exit gate (`#746` — `ADR-0014` default-promotion gate):** Re-run canonical paired native `amd64`/`arm64` benchmarks and `128/256/512 MiB` memory envelopes to decide via an updated ADR whether `--format-version 3` graduates to default (globally or per profile). Retaining Format v2 as default remains a valid evidence-backed outcome if regressions persist.
 
 ## v0.7.0: enterprise hardening & operator polish
 
-Tracked under `Horizon: v0.7.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
-Builds on `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix](security-standards-compliance.md)):
+Tracked under `Horizon: v0.7.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1), expanding `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix](security-standards-compliance.md)) to enterprise operations and first-class Rust ELF packaging:
+
+- **First-class Rust ELF packaging (Project #1 `v0.7.0` track):**
+  Support `toolchain: cargo` declarative manifests with `GNU_PROPERTY` tier verification and ARM64 target mapping; extract Rust variant dependencies and provenance (`cargo-auditable` `.dep-v0` & FDO `.note.package`) in `microfat inspect` and `microfat sbom`; and define the non-Go autotune boundary plus a lightweight Rust `microfat-runtimeinfo` crate.
 
 - **Linux `fs-verity` O(1) warm-cache verification (rescoped from [#498](https://github.com/nodewright/microfat/issues/498)):**
   Evaluate `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY` in the Rust launcher and `prewarm` for
@@ -452,6 +454,25 @@ transforms. Count model/metadata/base sizes, packaging cost, peak memory and ful
 compression ratio alone is insufficient. Production promotion requires an explicit format/decoder
 design, corruption/fuzz validation, the complete supported format/profile/codec/mode matrix and a
 compatibility/rollback plan.
+
+### Format v4 Frontier Research Track (`v4lab`, gated & non-blocking to `v1.0.0`)
+
+Because Format v3 (`MappedWritableFile` + `F_SEAL_WRITE`) already delivers direct `mmap` extraction in `v0.6.0`, Format v4 research does not block `v0.6.0`, `v0.7.0`, or `v1.0.0` (where Format v2 and Format v3 wire contracts freeze cleanly via versioned container magic). Any future promotion (optional `v0.8.0` or additive `v1.x`) is governed by three bounded tracks superseding the parked pre-`v0.5.0` whole-binary hypotheses ([#45](https://github.com/nodewright/microfat/issues/45)–[#47](https://github.com/nodewright/microfat/issues/47), [#161](https://github.com/nodewright/microfat/issues/161)–[#163](https://github.com/nodewright/microfat/issues/163)):
+
+- **Track 4A — Shared-table SIMD block codec (gated on [#742](https://github.com/nodewright/microfat/issues/742)):**
+  Evaluate MinLZ / PivCo-Huffman-style branchless SIMD block layouts paired with pool-level predefined Huffman tables (amortizing per-block table overhead on `<= 128 KiB` chunks). Existing `CPUID`/`AT_HWCAP` probing dispatches AVX-512 VBMI2, AVX2, and NEON leaves inside `microfat-stub-runtime` while retaining a `#![forbid(unsafe_code)]` fallback in `microfat-stub-core`; mandatory post-decode full SHA-256 neutralizes match-offset clamping when backed by Verus/Kani bounds proofs.
+- **Track 4B — Bounded adjacent-base shifted-block deltas (supersedes [#46](https://github.com/nodewright/microfat/issues/46), [#163](https://github.com/nodewright/microfat/issues/163)):**
+  Recover FastCDC shifted-block deduplication losses across microarchitecture tiers via one-base adjacent-block extension (`64–128 KiB` base + adjacent pooled block), capping per-worker decode scratch at `128–256 KiB` (preserving finite-cgroup OOM proofs) and enforcing strict per-block byte-profitability gating to prevent low-threshold false-positive delta regressions.
+- **Track 4C — ELF section-family decomposition, scoped dictionaries & offline planner (supersedes [#47](https://github.com/nodewright/microfat/issues/47), [#161](https://github.com/nodewright/microfat/issues/161)):**
+  Split heterogeneous ELF binaries into homogeneous `.text`, `.rodata`/string, and `.gopclntab`/offset block families reassembled via the extent manifest, pairing section-scoped shared dictionaries, clean-room reference pooling (avoiding historical Courgette patent issues), and lightweight string/offset transforms with 100% offline graph selection in `microfat pack` (0 B ML runtime overhead in the stub).
+- **Format v4 promotion gate:** Require `>= 15%` additional multi-tier size reduction or `>= 1.8×` cold `zstd`-class speedup on native `amd64`/`arm64`, `<= ~260 KiB` minimal static stub footprint, finite cgroup Peak RSS bounds, and full 5-prover verification (Lean 4, Verus, Kani, Gobra, Z3).
+
+### Explicit Architectural Non-Goals
+
+- **Intel QAT / IAA hardware offload:** Rejected — `69.3 µs` QAT IOMMU/MMIO setup overhead hurts `6–17 ms` startup, IAA requires privileged/container-exposed `idxd` work queues, and both bind to Deflate rather than portable `#![no_std]` syscalls.
+- **Embedded WebAssembly decoders (F3-style):** Rejected — embedding a Wasm runtime adds `~150 KiB` to `microfat-stub-minimal` (breaking the `~220 KiB` stub budget), imposes a `15%–35%` decode penalty, and expands the formal-verification TCB.
+- **Neural / LLM lossless compression (`tunazip`, `FineZip`, `OmniZip`):** Rejected — `KB/s` to `~1 MB/s` decode throughput, GPU/NPU dependency, model-weight bloat, and floating-point non-determinism are incompatible with millisecond Linux ELF dispatch.
+- **`misa77`-class C++/assembly WORM codecs (watchlist only):** Not committed unless cleanly ported to `#![no_std]` Rust — `1.39 MB/s` optimal encode throughput penalizes iterative builds, and C++/assembly kernels violate the pure-Rust verification boundary.
 
 ## Future / uncommitted
 
