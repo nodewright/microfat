@@ -444,12 +444,13 @@ func DetectStubEngineFromReader(r io.ReaderAt) string {
 		}
 	}
 	if bi, err := ReadBuildInfoBounded(r); err == nil && bi != nil {
-		return detectGoBuildInfoEngine(bi)
+		return DetectGoBuildInfoEngine(bi)
 	}
 	return StubEngineUnknown
 }
 
-func detectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
+// DetectGoBuildInfoEngine infers the Go launcher stub engine identifier from parsed Go buildinfo.
+func DetectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
 	if bi == nil || !strings.HasSuffix(bi.Path, legacyGoStubPkgSuffix) {
 		return StubEngineUnknown
 	}
@@ -463,6 +464,10 @@ func detectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
 		}
 	}
 	return StubEngineGoFull
+}
+
+func detectGoBuildInfoEngine(bi *buildinfo.BuildInfo) string {
+	return DetectGoBuildInfoEngine(bi)
 }
 
 func alignUp4(n uint32) (int, bool) {

@@ -1525,3 +1525,128 @@ variants:
 	})
 	require.ErrorContains(t, err, "output destination path")
 }
+
+func TestBuildAndPack_OwnedIntermediatesDirMode0700(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module ownedtest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	m := &builder.Manifest{
+		AppName:    "owned-handoff",
+		Package:    pkgDir,
+		Output:     filepath.Join(tmpDir, "bin", "ownedfat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}
+
+	res, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+		Concurrency:       1,
+		KeepIntermediates: true,
+	})
+	require.NoError(t, err)
+
+	info, err := os.Lstat(res.IntermediatesDir)
+	require.NoError(t, err)
+	const expectedOwnedDirPerm = os.FileMode(0o700)
+	require.Equal(t, expectedOwnedDirPerm, info.Mode()&os.ModePerm)
+	require.Len(t, res.Index.Variants, 1)
+}
+
+func TestBuildAndPack_SymlinkAncestorOutputCanonicalized(t *testing.T) {
+	t.Parallel()
+
+	tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module symancestortest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	realParent := filepath.Join(tmpDir, "real-out-parent")
+	require.NoError(t, os.MkdirAll(realParent, 0o755))
+	symParent := filepath.Join(tmpDir, "sym-out-parent")
+	require.NoError(t, os.Symlink(realParent, symParent))
+
+	m := &builder.Manifest{
+		AppName:    "symlink-ancestor-handoff",
+		Package:    pkgDir,
+		Output:     filepath.Join(symParent, "bin", "ownedfat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}
+
+	res, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+		Concurrency:       1,
+		KeepIntermediates: true,
+	})
+	require.NoError(t, err)
+
+	canonicalIntermediates, err := filepath.EvalSymlinks(res.IntermediatesDir)
+	require.NoError(t, err)
+	require.Equal(t, canonicalIntermediates, res.IntermediatesDir)
+}
+
+func TestBuildAndPack_OwnedTempDirCreationErrors(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module tmpdirerrtest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	// 1. os.MkdirAll fails when Output parent path collides with an existing regular file.
+	blockingFile := filepath.Join(tmpDir, "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("file"), 0o644))
+	_, err := builder.BuildAndPack(t.Context(), &builder.Manifest{
+		AppName:    "mkdirall-fail",
+		Package:    pkgDir,
+		Output:     filepath.Join(blockingFile, "sub", "fat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}, builder.BuildOptions{})
+	require.ErrorContains(t, err, "creating output directory")
+
+	// 2. os.MkdirTemp fails when parent output directory is read-only (0o555) for non-root UID.
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(tmpDir, "ro-parent")
+		const readOnlyDirMode = os.FileMode(0o555)
+		require.NoError(t, os.MkdirAll(roDir, 0o755))
+		require.NoError(t, os.Chmod(roDir, readOnlyDirMode))
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+		_, err = builder.BuildAndPack(t.Context(), &builder.Manifest{
+			AppName:    "mkdirtemp-fail",
+			Package:    pkgDir,
+			Output:     filepath.Join(roDir, "fat"),
+			Stub:       stubFile,
+			TargetOS:   testOSLinux,
+			TargetArch: testArchAMD64,
+			Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+			Dir:        tmpDir,
+		}, builder.BuildOptions{})
+		require.ErrorContains(t, err, "creating temporary build directory")
+	}
+}
