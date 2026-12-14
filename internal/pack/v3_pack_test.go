@@ -2113,3 +2113,25 @@ func TestPackV3ContributionsAndPruneRedundant(t *testing.T) {
 		assert.Empty(t, noPredRep.Aliased)
 	})
 }
+
+func TestPackV3AvgChunkSizeConstantsAndClamping(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, 16384, V3MinAvgChunkSize)
+	assert.Equal(t, 2097152, V3MaxAvgChunkSize)
+	assert.Equal(t, 131072, V3DefaultAvgChunkSize)
+
+	minDefault, maxDefault, maskSDefault, maskLDefault := v3FastCDCMasks(0)
+	minExplicit, maxExplicit, maskSExplicit, maskLExplicit := v3FastCDCMasks(V3DefaultAvgChunkSize)
+	assert.Equal(t, minExplicit, minDefault)
+	assert.Equal(t, maxExplicit, maxDefault)
+	assert.Equal(t, maskSExplicit, maskSDefault)
+	assert.Equal(t, maskLExplicit, maskLDefault)
+
+	minClamp, maxClamp, maskSClamp, maskLClamp := v3FastCDCMasks(int(format.V3MaxBlockRawSize))
+	minMax, maxMax, maskSMax, maskLMax := v3FastCDCMasks(V3MaxAvgChunkSize)
+	assert.Equal(t, minMax, minClamp)
+	assert.Equal(t, maxMax, maxClamp)
+	assert.Equal(t, maskSMax, maskSClamp)
+	assert.Equal(t, maskLMax, maskLClamp)
+}
