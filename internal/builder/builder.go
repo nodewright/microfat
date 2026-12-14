@@ -47,6 +47,7 @@ type BuildOptions struct {
 	DictProfitable        bool
 	DictSize              int
 	FormatVersion         int
+	V3ChunkSize           int
 	PruneRedundant        bool
 	PruneMinUniqueBlocks  int
 	V3PruneReportCallback func(report *pack.V3PruneReport)
@@ -100,6 +101,9 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 	if err := validatePruneBuildOptions(m, opts); err != nil {
 		return err
 	}
+	if err := validateV3ChunkSizeBuildOptions(m, opts); err != nil {
+		return err
+	}
 	effProfile, effAlgo, effLevel := resolveEffectiveCompression(m, opts)
 	if effProfile != "" || effAlgo != "" || effLevel != "" {
 		if err := codec.ValidateCompression(effProfile, effAlgo, effLevel); err != nil {
@@ -143,6 +147,27 @@ func validatePruneBuildOptions(m *Manifest, opts BuildOptions) error {
 	effFormat := effectiveFormatVersion(opts.FormatVersion, m.FormatVersion)
 	if pruneRedundant && effFormat != format.FormatVersion3 {
 		return errors.New("--prune-redundant is only supported with Format v3 (--format-version 3)")
+	}
+	return nil
+}
+
+func validateV3ChunkSizeBuildOptions(m *Manifest, opts BuildOptions) error {
+	if opts.V3ChunkSize != 0 &&
+		(opts.V3ChunkSize < pack.V3MinAvgChunkSize || opts.V3ChunkSize > pack.V3MaxAvgChunkSize) {
+		return fmt.Errorf("invalid --v3-chunk-size %d: must be between %d and %d bytes",
+			opts.V3ChunkSize, pack.V3MinAvgChunkSize, pack.V3MaxAvgChunkSize)
+	}
+	if m.V3ChunkSize != 0 &&
+		(m.V3ChunkSize < pack.V3MinAvgChunkSize || m.V3ChunkSize > pack.V3MaxAvgChunkSize) {
+		return fmt.Errorf("%w: v3_chunk_size %d must be between %d and %d bytes",
+			ErrInvalidManifest, m.V3ChunkSize, pack.V3MinAvgChunkSize, pack.V3MaxAvgChunkSize)
+	}
+	effFormat := effectiveFormatVersion(opts.FormatVersion, m.FormatVersion)
+	if opts.V3ChunkSize != 0 && effFormat != format.FormatVersion3 {
+		return errors.New("--v3-chunk-size is only supported with Format v3 (--format-version 3)")
+	}
+	if opts.V3ChunkSize == 0 && m.V3ChunkSize != 0 && effFormat != format.FormatVersion3 {
+		return errors.New("v3_chunk_size is only supported with Format v3 (--format-version 3)")
 	}
 	return nil
 }
@@ -586,6 +611,11 @@ func assemblePackOptions(
 	}
 	if opts.FormatVersion != 0 {
 		packOpts.FormatVersion = opts.FormatVersion
+	}
+	if opts.V3ChunkSize != 0 {
+		packOpts.V3AvgChunkSize = opts.V3ChunkSize
+	} else if m.V3ChunkSize != 0 {
+		packOpts.V3AvgChunkSize = m.V3ChunkSize
 	}
 	packOpts.V3PruneRedundant = opts.PruneRedundant || m.PruneRedundant
 	if opts.PruneMinUniqueBlocks > 0 {
