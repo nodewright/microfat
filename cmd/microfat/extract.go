@@ -38,7 +38,7 @@ Use -o - to stream verified bytes directly to stdout for tools such as go versio
 				return errors.New("flag --level cannot be empty")
 			}
 
-			f, fileSize, idx, err := openFatBinaryReadOnly(args[0])
+			f, _, idx, err := openFatBinaryReadOnly(args[0])
 			if err != nil {
 				return err
 			}
@@ -50,7 +50,7 @@ Use -o - to stream verified bytes directly to stdout for tools such as go versio
 			}
 
 			if outputPath == "-" {
-				_, _, payload, exErr := pack.ExtractVariantBytes(f, fileSize, selectedLevel)
+				_, payload, exErr := pack.ExtractVariantBytesWithIndex(f, idx, selectedLevel)
 				if exErr != nil {
 					return fmt.Errorf("extracting variant %s: %w", selectedLevel, exErr)
 				}
@@ -70,7 +70,7 @@ Use -o - to stream verified bytes directly to stdout for tools such as go versio
 			var entry format.VariantEntry
 			if err := writeFileAtomicWithMode(destPath, extractExecMode, func(tmpFile *os.File) error {
 				var exErr error
-				_, entry, exErr = pack.ExtractVariant(f, fileSize, selectedLevel, tmpFile)
+				entry, exErr = pack.ExtractVariantWithIndex(f, idx, selectedLevel, tmpFile)
 				return exErr
 			}); err != nil {
 				return fmt.Errorf("extracting variant %s: %w", selectedLevel, err)
