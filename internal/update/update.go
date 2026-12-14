@@ -162,32 +162,32 @@ func selectionStatus(comparison int, explicit bool) string {
 }
 
 func (s *Service) inspect(physical string, opts Options, result *Result) (install.Snapshot, error) {
-	var snapshot install.Snapshot
-	managed, err := install.ValidateDiscovery(physical, physical)
+	managed, observed, snapshot, err := install.InspectUpdateObservation(physical, physical, !opts.Check)
 	if err != nil {
-		result.Guidance = "Inspect the managed installation and use the verified installer for explicit repair."
-		return snapshot, err
+		if errors.Is(err, install.ErrDiscovery) {
+			result.Guidance = "Inspect the managed installation and use the verified installer for explicit repair."
+		} else if managed {
+			management := install.OwnerKind
+			result.Management = &management
+		}
+		return install.Snapshot{}, err
 	}
 	if !managed {
 		management, err := externalManagement(physical)
 		if err != nil {
-			return snapshot, err
+			return install.Snapshot{}, err
 		}
 		result.Management = &management
 		result.Guidance = externalGuidance(management)
 		if !opts.Check {
-			return snapshot, errors.New(result.Guidance)
+			return install.Snapshot{}, errors.New(result.Guidance)
 		}
-		return snapshot, nil
+		return install.Snapshot{}, nil
 	}
 	management := install.OwnerKind
 	result.Management = &management
-	observed, err := install.ReadInstallation(physical)
-	if err != nil {
-		return snapshot, err
-	}
 	if observed.Running.Version != *result.RunningVersion || observed.Running.Arch != s.arch || observed.Current.Arch != s.arch {
-		return snapshot, errors.New("running build identity disagrees with installation metadata")
+		return install.Snapshot{}, errors.New("running build identity disagrees with installation metadata")
 	}
 	result.CurrentVersion = &observed.Current.Version
 	sameGeneration := observed.Running.ID == observed.Current.ID
@@ -199,27 +199,16 @@ func (s *Service) inspect(physical string, opts Options, result *Result) (instal
 		result.Guidance = "Run the update as the installation owner; system installations require root and --system."
 	}
 	if opts.Check {
-		return snapshot, nil
+		return install.Snapshot{}, nil
 	}
 	if opts.System && s.uid != 0 {
-		return snapshot, errors.New("--system requires root")
+		return install.Snapshot{}, errors.New("--system requires root")
 	}
 	if s.uid == 0 && !opts.System {
-		return snapshot, errors.New("root updates require explicit --system; no sudo is invoked")
+		return install.Snapshot{}, errors.New("root updates require explicit --system; no sudo is invoked")
 	}
-	if !result.CanSelfUpdate {
-		return snapshot, fmt.Errorf("%w: %s", install.ErrChanged, result.Guidance)
-	}
-	snapshot, err = install.InspectUpdate(physical)
-	if err != nil {
-		return snapshot, err
-	}
-	current, err := snapshot.Current()
-	if err != nil {
-		return snapshot, err
-	}
-	if current == nil || current.ID != observed.Current.ID || snapshot.Owner() == nil || *snapshot.Owner() != observed.Owner {
-		return snapshot, install.ErrChanged
+	if !result.CanSelfUpdate || snapshot.Owner() == nil {
+		return install.Snapshot{}, fmt.Errorf("%w: %s", install.ErrChanged, result.Guidance)
 	}
 	return snapshot, nil
 }
