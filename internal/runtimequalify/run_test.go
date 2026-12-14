@@ -666,7 +666,11 @@ func matchParallelFixtureCase(t *testing.T, bundles map[string]Lineage, expected
 			mode = v
 		}
 	}
-	wantScenario := deriveScenarioFromRequest(t, bundles, expected[4].Configuration.Name(), req)
+	cfgName := Configurations()[0].Name()
+	if len(expected) > 0 && expected[len(expected)-1].Configuration.Name() != "" {
+		cfgName = expected[len(expected)-1].Configuration.Name()
+	}
+	wantScenario := deriveScenarioFromRequest(t, bundles, cfgName, req)
 	for _, item := range expected {
 		if item.Mode != mode || item.Workers != req.Runtime.Workers || item.Policy != req.Runtime.Policy || item.Runs != req.Runs {
 			continue
@@ -786,4 +790,60 @@ func TestParallelWorkerPoolRetainsFailedFixtureAndStopsQueue(t *testing.T) {
 	summaryBytes, readErr := os.ReadFile(filepath.Join(c.options.Output, "summary.json"))
 	require.NoError(t, readErr)
 	require.NotEmpty(t, summaryBytes)
+
+	// Empty expected list, unwritable progress, periodic summary save failure, and canceled heavy worker.
+	emptyCtrl, _ := fakeController(t, runtime.GOARCH)
+	emptyCtrl.options.Workers = 4
+	emptyCtrl.summary.Expected = nil
+	require.NoError(t, emptyCtrl.runCases(io.Discard))
+	require.Equal(t, Pass, emptyCtrl.summary.Status)
+
+	progressCtrl, progressFake := fakeController(t, runtime.GOARCH)
+	progressCtrl.options.Workers = 4
+	require.NoError(t, progressCtrl.acquire())
+	require.NoError(t, progressCtrl.buildHelpers())
+	progressCtrl.summary.Expected = Cases()[:4]
+	progressFake.findCase = func(req mountfixture.Request) Case {
+		return matchParallelFixtureCase(t, progressCtrl.bundles, progressCtrl.summary.Expected, req)
+	}
+	require.Error(t, progressCtrl.runCases(brokenProgress{}))
+
+	if os.Getuid() != 0 {
+		saveFailCtrl, saveFailFake := fakeController(t, runtime.GOARCH)
+		saveFailCtrl.options.Workers = 4
+		require.NoError(t, saveFailCtrl.acquire())
+		require.NoError(t, saveFailCtrl.buildHelpers())
+		saveFailCtrl.summary.Expected = make([]Case, summarySaveInterval+2)
+		for i := range saveFailCtrl.summary.Expected {
+			saveFailCtrl.summary.Expected[i] = Cases()[0]
+		}
+		saveFailFake.findCase = func(req mountfixture.Request) Case { return Cases()[0] }
+		summaryPath := filepath.Join(saveFailCtrl.options.Output, "summary.json")
+		require.NoError(t, os.Remove(summaryPath))
+		require.NoError(t, os.Mkdir(summaryPath, privateMode))
+		require.Error(t, saveFailCtrl.runCases(io.Discard))
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	heavySem := make(chan struct{}, 1)
+	heavySem <- struct{}{}
+	_, heavyErr := emptyCtrl.runWorkerCase(canceledCtx, Case{ID: "heavy-canceled", Workers: 16}, heavySem)
+	require.ErrorIs(t, heavyErr, context.Canceled)
+
+	if os.Getuid() != 0 {
+		cleanupCtrl, cleanupFake := fakeController(t, runtime.GOARCH)
+		require.NoError(t, cleanupCtrl.acquire())
+		require.NoError(t, cleanupCtrl.buildHelpers())
+		cleanupCtrl.summary.Expected = Cases()[:1]
+		cleanupFake.findCase = func(req mountfixture.Request) Case { return Cases()[0] }
+		cleanupCtrl.runner.Execute = func(ctx context.Context, spec process.Spec) (releaseaudit.Result, error) {
+			res, execErr := cleanupFake.execute(ctx, spec)
+			fixturesDir := filepath.Join(cleanupCtrl.options.Output, "fixtures")
+			_ = os.Chmod(fixturesDir, 0o500)
+			t.Cleanup(func() { _ = os.Chmod(fixturesDir, privateMode) })
+			return res, execErr
+		}
+		require.Error(t, cleanupCtrl.runCasesParallel(io.Discard, 2))
+	}
 }

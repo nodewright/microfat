@@ -93,10 +93,11 @@ func TestMergeJUnit(t *testing.T) {
 	</testsuite>
 </testsuites>`
 	const xml1 = `<?xml version="1.0" encoding="UTF-8"?>
-<testsuites tests="1" failures="1" errors="0" time="0.750000">
+<testsuites tests="2" failures="1" errors="0" time="0.750000">
 	<testsuite tests="1" failures="1" time="0.700000" name="pkg/a" timestamp="2026-12-14T00:00:01Z">
 		<testcase classname="pkg/a" name="TestOne" time="0.700000"><failure message="boom">trace</failure></testcase>
 	</testsuite>
+	<testsuite tests="1" failures="0" time="0.050000"></testsuite>
 </testsuites>`
 
 	require.NoError(t, os.WriteFile(shard0, []byte(xml0), 0o600))
@@ -122,14 +123,15 @@ func TestMergeJUnit(t *testing.T) {
 		} `xml:"testsuite"`
 	}
 	require.NoError(t, xml.Unmarshal(merged, &decoded))
-	require.Equal(t, 3, decoded.Tests)
+	require.Equal(t, 4, decoded.Tests)
 	require.Equal(t, 1, decoded.Failures)
 	require.Equal(t, 0, decoded.Errors)
 	require.Equal(t, "2.000000", decoded.Time)
-	require.Len(t, decoded.Suites, 2)
-	require.Equal(t, "pkg/a", decoded.Suites[0].Name)
-	require.Equal(t, "boom", decoded.Suites[0].Testcase.Failure.Message)
-	require.Equal(t, "pkg/b", decoded.Suites[1].Name)
+	require.Len(t, decoded.Suites, 3)
+	require.Equal(t, "", decoded.Suites[0].Name)
+	require.Equal(t, "pkg/a", decoded.Suites[1].Name)
+	require.Equal(t, "boom", decoded.Suites[1].Testcase.Failure.Message)
+	require.Equal(t, "pkg/b", decoded.Suites[2].Name)
 
 	_, err = MergeJUnit(nil)
 	require.Error(t, err)
@@ -185,11 +187,21 @@ func TestCollectShardArtifacts(t *testing.T) {
 	_, _, err = CollectShardArtifacts(badRoot, 1)
 	require.ErrorContains(t, err, "non-empty regular file")
 
-	// Invalid directory name
-	badNameRoot := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(badNameRoot, "unit-coverage-shard-x-1-1"), 0o750))
-	_, _, err = CollectShardArtifacts(badNameRoot, 1)
-	require.ErrorContains(t, err, "invalid shard artifact directory")
+	// Invalid directory names and missing files/roots
+	for _, badDirName := range []string{"unit-coverage-shard-x-1-1", "unit-coverage-shard-0", "unit-coverage-shard-0-1-"} {
+		badNameRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(badNameRoot, badDirName), 0o750))
+		_, _, err = CollectShardArtifacts(badNameRoot, 1)
+		require.ErrorContains(t, err, "invalid shard artifact directory")
+	}
+
+	missingFileRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(missingFileRoot, "unit-coverage-shard-0-1-1"), 0o750))
+	_, _, err = CollectShardArtifacts(missingFileRoot, 1)
+	require.Error(t, err)
+
+	_, _, err = CollectShardArtifacts(filepath.Join(root, "does-not-exist"), 1)
+	require.Error(t, err)
 
 	// Shard artifact entry is a file rather than a directory
 	fileShardRoot := t.TempDir()

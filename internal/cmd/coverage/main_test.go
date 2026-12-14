@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -15,6 +16,8 @@ import (
 const (
 	subcmdShard       = "shard"
 	subcmdMergeShards = "merge-shards"
+	shardIndexZero    = "--index=0"
+	expectOneShard    = "--expect-shards=1"
 )
 
 func TestShardAndMergeShardsSubcommands(t *testing.T) {
@@ -23,7 +26,7 @@ func TestShardAndMergeShardsSubcommands(t *testing.T) {
 	pkgsIn := "github.com/nodewright/microfat/cmd/microfat\n" +
 		"github.com/nodewright/microfat/internal/pack\n" +
 		"github.com/nodewright/microfat/internal/version\n"
-	require.NoError(t, runWithInput([]string{subcmdShard, "--index=0", "--total=2"}, "", strings.NewReader(pkgsIn), &out))
+	require.NoError(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=2"}, "", strings.NewReader(pkgsIn), &out))
 	require.Equal(t, "github.com/nodewright/microfat/cmd/microfat\n", out.String())
 
 	out.Reset()
@@ -31,9 +34,10 @@ func TestShardAndMergeShardsSubcommands(t *testing.T) {
 	require.Equal(t, "internal/version\n", out.String())
 
 	require.Error(t, run([]string{subcmdShard, "--bad"}, "", &out))
-	require.Error(t, run([]string{subcmdShard, "--index=0", "--total=0"}, "", &out))
-	require.Error(t, runWithInput([]string{subcmdShard, "--index=0", "--total=1"}, "", strings.NewReader(""), &out))
-	require.Error(t, run([]string{subcmdShard, "--index=0", "--total=1", "pkg/a"}, "", failingWriter{}))
+	require.Error(t, run([]string{subcmdShard, shardIndexZero, "--total=0"}, "", &out))
+	require.Error(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=1"}, "", strings.NewReader(""), &out))
+	require.Error(t, runWithInput([]string{subcmdShard, shardIndexZero, "--total=1"}, "", iotest.ErrReader(errors.New("read failed")), &out))
+	require.Error(t, run([]string{subcmdShard, shardIndexZero, "--total=1", "pkg/a"}, "", failingWriter{}))
 
 	root := t.TempDir()
 	shardRoot := filepath.Join(root, "artifacts")
@@ -108,7 +112,7 @@ func TestShardAndMergeShardsSubcommands(t *testing.T) {
 	lowJUnit := filepath.Join(root, "low-out", "junit-default.xml")
 	out.Reset()
 	require.ErrorContains(t, run([]string{
-		subcmdMergeShards, "--dir=" + lowRoot, "--expect-shards=1",
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
 		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
 	}, "95", &out), "below 95%")
 	require.FileExists(t, lowCov)
@@ -118,20 +122,26 @@ func TestShardAndMergeShardsSubcommands(t *testing.T) {
 	// Invalid profile, invalid JUnit XML, and unwritable output path fail closed.
 	require.NoError(t, os.WriteFile(filepath.Join(ls0, "default.out"), []byte("bad profile\n"), 0o600))
 	require.Error(t, run([]string{
-		subcmdMergeShards, "--dir=" + lowRoot, "--expect-shards=1",
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
 		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
 	}, "", &out))
 	require.NoError(t, os.WriteFile(filepath.Join(ls0, "default.out"), []byte("mode: atomic\np/a.go:1.1,2.1 1 1\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(ls0, "junit.xml"), []byte("<broken"), 0o600))
 	require.Error(t, run([]string{
-		subcmdMergeShards, "--dir=" + lowRoot, "--expect-shards=1",
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
 		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + lowJUnit,
 	}, "", &out))
 	require.NoError(t, os.WriteFile(filepath.Join(ls0, "junit.xml"),
 		[]byte(strings.ReplaceAll(junitTemplate, "%s", "pkg/ok")), 0o600))
 	require.Error(t, run([]string{
-		subcmdMergeShards, "--dir=" + lowRoot, "--expect-shards=1",
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
 		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + filepath.Join(root, "low-out"),
+	}, "", &out))
+	blockingFile := filepath.Join(root, "blocking-file")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
+	require.Error(t, run([]string{
+		subcmdMergeShards, "--dir=" + lowRoot, expectOneShard,
+		"--out=" + lowCov, "--default-out=" + lowDefault, "--junit-out=" + filepath.Join(blockingFile, "nested", "junit.xml"),
 	}, "", &out))
 }
 
