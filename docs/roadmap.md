@@ -8,7 +8,15 @@ and late-2026 compression research: tightened [#742](https://github.com/nodewrig
 and [#731](https://github.com/nodewright/microfat/issues/731) (offline Format v3 per-block codec evaluation),
 synced Project #1's `v0.7.0` Rust ELF packaging track, promoted a gated Format v4 Frontier Research track
 (`v4lab` Tracks 4A–4C, additive/non-blocking to `v1.0.0`), and documented explicit architectural non-goals
-(QAT/IAA, embedded Wasm, neural/LLM codecs).
+(QAT/IAA, embedded Wasm, neural/LLM codecs). Added a `v0.6.0` **CI pipeline throughput & sharding**
+engineering velocity track targeting PR CI wall clock `~30.5m -> ~10–12m` with zero gate weakening, plus a
+`v0.7.0` **Adoption & ecosystem onboarding** track: promoted
+[#734](https://github.com/nodewright/microfat/issues/734) (`--variant-dir --verify`), first-party
+`nodewright/microfat-action` + multi-arch `ghcr.io/nodewright/microfat` OCI builder image +
+distroless/Kubernetes deployment guides + real-world case studies, a 60-second `microfat eval` ROI command
+(pragmatic slice of [#95](https://github.com/nodewright/microfat/issues/95)), optional generic
+`toolchain: exec` manifest hook alongside `toolchain: cargo`, and deterministic APT/RPM/Nix/AUR packages built
+from signed immutable release assets.
 Updated 2026-12-09: Post-`v0.5.1` incoming issues ([#727](https://github.com/nodewright/microfat/issues/727)–[#734](https://github.com/nodewright/microfat/issues/734),
 plus split [#735](https://github.com/nodewright/microfat/issues/735)) were verified and scheduled across
 `v0.6.0`, `v0.7.0`, and `Future / Demand-Driven` on [GitHub Project #1](https://github.com/users/nodewright/projects/1).
@@ -107,12 +115,12 @@ flowchart LR
     formal gates, Diátaxis portal`"] --> v051["`v0.5.1 (Shipped)
     Security hardening, v0.5.0 fixes,
     formal sync, CI/tap, #701/#702`"]
-    v051 --> v060["`v0.6.0 (Format v3 Perf)
+    v051 --> v060["`v0.6.0 (Format v3 Perf & CI)
     Landed: mmap/AVX2/ceil/packV3/prewarm/#741
-    Next: #744/#745, #731/#740/#742 & ADR-0014`"]
-    v060 --> v070["`v0.7.0 (Enterprise & Rust ELF)
-    fs-verity, cache gc, CleanChildEnv,
-    Rust ELFs, GOFIPS140, STIG, OpenSSF/SLSA L3`"]
+    Next: #744/#745, #731/#740/#742, CI sharding & ADR-0014`"]
+    v060 --> v070["`v0.7.0 (Enterprise, Rust ELF & Adoption)
+    fs-verity, cache gc, CleanChildEnv, Rust/exec ELFs,
+    #734/eval/Action/OCI/pkgs, FIPS, STIG, OpenSSF/SLSA L3`"]
     v070 --> v100["`v1.0.0 (GA Stability)
     Wire v2/v3, CLI/API freeze &
     supported release lifecycle`"]
@@ -131,8 +139,8 @@ flowchart LR
 | [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 | [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
-| [v0.6.0](https://github.com/users/nodewright/projects/1) | In Progress | Landed Wave 1 (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers), Wave 2 (`packV3` RAM, block contrib + `--prune-redundant`), & Wave 4 (`sbom --app-version`, `prewarm`, CI handoff); complete `#744`/`#745`, `#731` (chunk size + offline v3 codec eval), `#740`, `#742` (`zrip-decode` `0.8.25+` / `fearless_simd` vs. offline MinLZ/OpenZL), and `ADR-0014` paired re-qualification | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
-| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, first-class Rust ELF packaging (`GNU_PROPERTY`, Cargo driver, `cargo-auditable`, `microfat-runtimeinfo`), opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
+| [v0.6.0](https://github.com/users/nodewright/projects/1) | In Progress | Landed Wave 1 (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers), Wave 2 (`packV3` RAM, block contrib + `--prune-redundant`), & Wave 4 (`sbom --app-version`, `prewarm`, CI handoff); complete `#744`/`#745`, `#731` (chunk size + offline v3 codec eval), `#740`, `#742` (`zrip-decode` `0.8.25+` / `fearless_simd` vs. offline MinLZ/OpenZL), CI pipeline sharding (`~30.5m -> ~10–12m`), and `ADR-0014` paired re-qualification | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
+| [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, first-class Rust ELF packaging (`GNU_PROPERTY`, Cargo driver, `cargo-auditable`, `microfat-runtimeinfo`, plus optional `toolchain: exec` hook), adoption onboarding (`#734` `--variant-dir --verify`, `microfat-action`, `ghcr.io/nodewright/microfat` OCI image, K8s/distroless guides, `microfat eval` ROI slice of `#95`, signed APT/RPM/Nix/AUR packages), opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
 | [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance (unblocked by additive Format v4 if still in `v4lab`) | Uncommitted `Future / Demand-Driven` proposals and non-blocking Format v4 research |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
@@ -379,14 +387,25 @@ before re-running paired native qualification:
 - **Remaining Wave 4 (`#744`, `#745`):**
   - **[#744](https://github.com/nodewright/microfat/issues/744) (`perf(update)`):** Short-circuit running generation checks and eliminate `6x–8x` redundant full-binary SHA-256 verification passes (`3 -> 1` on `update --check`, `8 -> 2` on `update`).
   - **[#745](https://github.com/nodewright/microfat/issues/745) (`perf(pack,inspect)`):** Try Linux `FICLONE` reflink and private `BuildAndPack` artifact reuse without redundant `/tmp` copying, switch `InspectBuildInfo` to zero-RAM `io.NewSectionReader` / bounded streaming, make `VariantFacts.Data` opt-in in `releasecheck.ValidateArchive`, and finish pre-parsed `*format.Index` / `DetectStubEngineFromReader` deduplication in `cmd/microfat/{main,sbom,extract}.go`.
+- **CI pipeline throughput & sharding (engineering velocity track, zero gate weakening):**
+  Measured PR CI critical path baseline on Run `49177516305` is `30m 33s` wall clock; target `~10–12m` with zero checks, formal proofs, coverage thresholds, or native runtime qualification cases weakened or dropped (updating `internal/cigate` workflow contract tests in lockstep):
+  1. **Slim Stage-1 `lint` (`5m 13s` -> `~1m`):** Move the 8 serial Gobra proof steps (`2m 54s`) into `formal` (with parallel fan-out), run `test-runtimeinfo-examples` (`49s`) and `internal/cigate` contract checks concurrently with `lint` rather than blocking Stage 2 serially, and move `vulncheck` (`28s`) off the serial Stage-1 -> Stage-2 critical path while keeping all checks mandatory in `CI Complete`.
+  2. **Shard `coverage-unit` (`10m 13s` -> `~4m`):** Split unit coverage across 3 parallel matrix shards uploading `-coverprofile` artifacts into a fast `coverage-gate` merge/threshold job (`~30s`), strictly preserving the exact `>= 95%` default/minimal statement coverage invariant.
+  3. **Shard native `qualify-runtime` (`14m 01s` `amd64` / `12m 15s` `arm64` -> `~4–6m` per leg):** Shard native runtime qualification by profile/format or test slice across parallel native runners.
+  4. **Eliminate redundant stub builds & overlap Stage-3 compile lanes:** Reuse a shared prebuilt Rust stub artifact (or `sccache`) across Stage-2/Stage-3 jobs instead of independently recompiling `microfat-stub*` crates on 10+ runners, and overlap fast compile-only lanes once Stage-1 `lint` passes.
 - **Exit gate (`#746` — `ADR-0014` default-promotion gate):** Re-run canonical paired native `amd64`/`arm64` benchmarks and `128/256/512 MiB` memory envelopes to decide via an updated ADR whether `--format-version 3` graduates to default (globally or per profile). Retaining Format v2 as default remains a valid evidence-backed outcome if regressions persist.
 
 ## v0.7.0: enterprise hardening & operator polish
 
-Tracked under `Horizon: v0.7.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1), expanding `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix](security-standards-compliance.md)) to enterprise operations and first-class Rust ELF packaging:
+Tracked under `Horizon: v0.7.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1), expanding `v0.5.0`'s compliance baseline ([Security Standards Compliance Matrix](security-standards-compliance.md)) to enterprise operations, first-class Rust/non-Go ELF packaging, and low-friction ecosystem adoption:
 
 - **First-class Rust ELF packaging (Project #1 `v0.7.0` track):**
-  Support `toolchain: cargo` declarative manifests with `GNU_PROPERTY` tier verification and ARM64 target mapping; extract Rust variant dependencies and provenance (`cargo-auditable` `.dep-v0` & FDO `.note.package`) in `microfat inspect` and `microfat sbom`; and define the non-Go autotune boundary plus a lightweight Rust `microfat-runtimeinfo` crate.
+  Support `toolchain: cargo` declarative manifests with `GNU_PROPERTY` tier verification and ARM64 target mapping; extract Rust variant dependencies and provenance (`cargo-auditable` `.dep-v0` & FDO `.note.package`) in `microfat inspect` and `microfat sbom`; define the non-Go autotune boundary plus a lightweight Rust `microfat-runtimeinfo` crate; and provide an optional generic `toolchain: exec` / command manifest hook (preserving ELF `GNU_PROPERTY` tier checks and provenance boundaries) so Zig, C/C++, and .NET NativeAOT toolchains can adopt `microfat` without bespoke per-compiler drivers.
+- **Adoption & ecosystem onboarding (`v0.7.0` onboarding track):**
+  - **Zero-boilerplate variant discovery & atomic verification ([#734](https://github.com/nodewright/microfat/issues/734), promoted from `Future / Demand-Driven`):** Add `microfat pack --variant-dir <dir> --verify` using Go `debug/buildinfo` and ELF `GNU_PROPERTY` notes to auto-discover microarchitecture tiers and run atomic post-pack verification (re-scoped cleanly away from single-pass OSS GoReleaser `artifacts.json` hook coupling).
+  - **First-party CI Action, multi-arch OCI builder image & deployment guides:** Publish an official pinned `nodewright/microfat-action` (`setup-microfat` + `pack`), a Cosign/SLSA-signed multi-arch OCI builder image (`ghcr.io/nodewright/microfat`, `linux/amd64` + `linux/arm64`), turnkey `FROM scratch` / distroless / Kubernetes (`readOnlyRootFilesystem: true`, `emptyDir` cache) recipes, and real-world case-study benchmarks on the Hugo docs portal.
+  - **60-second self-serve ROI evaluator (`microfat eval`, pragmatic slice of [#95](https://github.com/nodewright/microfat/issues/95)):** Compare `v1` baseline vs. `v3`/`v4` under Format v2 and Format v3 (with `--prune-redundant`), reporting bundle size, cold/warm startup, and optional user benchmark command throughput without requiring full fleet capacity modeling.
+  - **Linux distribution packaging (`deb`, `rpm`, Nix, AUR):** Publish deterministic APT (`.deb`), RPM (`.rpm`), Nix flake, and AUR packages derived strictly from the signed immutable release archives and checksums (preserving the authenticated Homebrew tap trust model; no unsigned download paths or stripped executables).
 
 - **Linux `fs-verity` O(1) warm-cache verification (rescoped from [#498](https://github.com/nodewright/microfat/issues/498)):**
   Evaluate `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY` in the Rust launcher and `prewarm` for
@@ -482,9 +501,8 @@ Because Format v3 (`MappedWritableFile` + `F_SEAL_WRITE`) already delivers direc
 | Scope | Issues |
 | --- | --- |
 | Fleet policy files, reduced-capability macOS launcher, and generalized non-level CPU capabilities | [#16](https://github.com/nodewright/microfat/issues/16), [#17](https://github.com/nodewright/microfat/issues/17), [#159](https://github.com/nodewright/microfat/issues/159) |
-| Workload analysis first; packaging search and capacity/cost models consume its evidence | [#95](https://github.com/nodewright/microfat/issues/95), [#48](https://github.com/nodewright/microfat/issues/48), [#94](https://github.com/nodewright/microfat/issues/94) |
+| Full workload analysis, packaging search, and capacity/cost modeling (60-second self-serve `microfat eval` slice promoted to `v0.7.0`) | [#95](https://github.com/nodewright/microfat/issues/95), [#48](https://github.com/nodewright/microfat/issues/48), [#94](https://github.com/nodewright/microfat/issues/94) |
 | Optional dedicated-hardware qualification with explicit host availability/ownership | [#182](https://github.com/nodewright/microfat/issues/182) |
-| Packaging variant-directory discovery and atomic `--verify` (re-scoped away from single-pass OSS GoReleaser `artifacts.json` hooks due to pipeline ordering) | [#734](https://github.com/nodewright/microfat/issues/734) |
 
 These proposals have no promised release/date. A concrete user need, focused design, owner and
 reproducible evidence are required before promotion. Dedicated hardware is optional; hosted results
