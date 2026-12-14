@@ -42,6 +42,9 @@ const (
 	permissionRead        = "read"
 	permissionWrite       = "write"
 	permissionContents    = "contents"
+	relWorkflowFile       = "release.yml"
+	buildJobName          = "build"
+	runAttemptExpr        = "github.run_attempt"
 	nonPushCodeCondition  = "github.event_name != 'push' && needs.lint.outputs.run-code-checks == 'true'"
 	prTitleTimeoutMinutes = 5
 	ciTestCondition       = "!cancelled() && needs.lint.result == 'success' && " +
@@ -101,6 +104,8 @@ type workflowJob struct {
 	If          string            `yaml:"if"`
 	Uses        string            `yaml:"uses"`
 	Timeout     int               `yaml:"timeout-minutes"`
+	Outputs     map[string]string `yaml:"outputs"`
+	With        map[string]any    `yaml:"with"`
 	Environment struct {
 		Name string `yaml:"name"`
 		URL  string `yaml:"url"`
@@ -374,7 +379,6 @@ func TestCrossArchRustTestJobsInstallBothMuslTargets(t *testing.T) {
 	const (
 		setupRustAction = "./.github/actions/setup-rust"
 		ciWorkflowFile  = "ci.yml"
-		relWorkflowFile = "release.yml"
 		releaseGateJob  = "gate"
 		targetAMD64Musl = "x86_64-unknown-linux-musl"
 		targetARM64Musl = "aarch64-unknown-linux-musl"
@@ -475,7 +479,6 @@ func TestDocsPagesWorkflowContract(t *testing.T) {
 	const (
 		pagesGateCondition = "github.event_name != 'pull_request'"
 		deployPagesPin     = "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346"
-		buildJobName       = "build"
 	)
 
 	w := readWorkflow(t, "docs-pages.yml")
@@ -580,4 +583,81 @@ func TestBenchmarksAndReleaseHardeningContracts(t *testing.T) {
 	}
 	assert.True(t, hasQEMUSetup, "release.yml rust job must acquire authenticated QEMU")
 	assert.True(t, hasQEMURequired, "release.yml rust job must enforce MICROFAT_RUST_AARCH64_QEMU_REQUIRED=1")
+}
+
+func TestSingleProducerArtifactHandoffsSurviveFailedJobReruns(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		workflow     string
+		producerJob  string
+		consumerJob  string
+		outputKey    string
+		artifactExpr string
+		downloadExpr string
+	}{
+		{
+			workflow:     docGateWorkflowCI,
+			producerJob:  buildJobName,
+			consumerJob:  "homebrew",
+			outputKey:    "snapshot-artifact",
+			artifactExpr: "snapshot-validation-${{ github.run_id }}-${{ github.run_attempt }}",
+			downloadExpr: "${{ needs.build.outputs.snapshot-artifact }}",
+		},
+		{
+			workflow:     "benchmarks.yml",
+			producerJob:  "verify-release",
+			consumerJob:  "publish-evidence",
+			outputKey:    "evidence-artifact",
+			artifactExpr: "verified-hosted-evidence-${{ github.run_id }}-${{ github.run_attempt }}",
+			downloadExpr: "${{ needs.verify-release.outputs.evidence-artifact }}",
+		},
+	} {
+		t.Run(tc.workflow+"/"+tc.producerJob+"->"+tc.consumerJob, func(t *testing.T) {
+			t.Parallel()
+			w := readWorkflow(t, tc.workflow)
+			producer, ok := w.Jobs[tc.producerJob]
+			require.True(t, ok, "missing producer job %s", tc.producerJob)
+			assert.Equal(t, tc.artifactExpr, producer.Outputs[tc.outputKey])
+
+			uploaded := false
+			for _, step := range producer.Steps {
+				if strings.HasPrefix(step.Uses, "actions/upload-artifact@") && step.With["name"] == tc.artifactExpr {
+					uploaded = true
+					break
+				}
+			}
+			assert.True(t, uploaded, "producer job %s must upload %s", tc.producerJob, tc.artifactExpr)
+
+			consumer, ok := w.Jobs[tc.consumerJob]
+			require.True(t, ok, "missing consumer job %s", tc.consumerJob)
+			downloaded := false
+			for _, step := range consumer.Steps {
+				if strings.HasPrefix(step.Uses, "actions/download-artifact@") {
+					downloaded = true
+					assert.Equal(t, tc.downloadExpr, step.With["name"])
+					assert.NotContains(t, fmt.Sprint(step.With["name"]), runAttemptExpr)
+				}
+			}
+			assert.True(t, downloaded, "consumer job %s must download producer output", tc.consumerJob)
+		})
+	}
+
+	for _, wfName := range []string{docGateWorkflowCI, relWorkflowFile, "runtime-qualification.yml", "benchmarks.yml"} {
+		t.Run(wfName+"/no_attempt_scoped_single_downloads", func(t *testing.T) {
+			t.Parallel()
+			w := readWorkflow(t, wfName)
+			for jobName, job := range w.Jobs {
+				for _, step := range job.Steps {
+					if !strings.HasPrefix(step.Uses, "actions/download-artifact@") {
+						continue
+					}
+					if nameVal, hasName := step.With["name"]; hasName {
+						assert.NotContains(t, fmt.Sprint(nameVal), runAttemptExpr,
+							"%s/%s single-producer download must read producer output", wfName, jobName)
+					}
+				}
+			}
+		})
+	}
 }

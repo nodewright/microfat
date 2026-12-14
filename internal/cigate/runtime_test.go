@@ -1,6 +1,7 @@
 package cigate
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -82,13 +83,34 @@ func TestSignedDraftTransfersAcrossThePermissionBoundary(t *testing.T) {
 	}
 	require.True(t, acquired)
 	require.True(t, uploaded)
-	assert.Equal(t, map[string]string{"contents": permissionRead}, release.Jobs["runtime-qualification"].Permissions)
+	assert.Equal(t, artifact, producer.Outputs["signed-candidate-artifact"])
+	qualCaller := release.Jobs["runtime-qualification"]
+	assert.Equal(t, map[string]string{"contents": permissionRead}, qualCaller.Permissions)
+	assert.Equal(t, "${{ needs.goreleaser.outputs.signed-candidate-artifact }}", qualCaller.With["candidate-artifact"])
+
+	qualCallNode, ok := readWorkflow(t, "runtime-qualification.yml").On["workflow_call"]
+	require.True(t, ok, "runtime-qualification.yml must trigger on workflow_call")
+	var qualCall struct {
+		Inputs map[string]struct {
+			Type     string `yaml:"type"`
+			Required bool   `yaml:"required"`
+		} `yaml:"inputs"`
+	}
+	require.NoError(t, qualCallNode.Decode(&qualCall))
+	candInput, hasCandInput := qualCall.Inputs["candidate-artifact"]
+	require.True(t, hasCandInput, "runtime-qualification.yml must declare candidate-artifact input")
+	assert.Equal(t, "string", candInput.Type)
+	assert.True(t, candInput.Required)
+
 	for _, tc := range []struct {
-		workflow, job, path string
-		allowUpdaterToken   bool
+		workflow, job, path, artifactName string
+		allowUpdaterToken                 bool
 	}{
-		{"runtime-qualification.yml", "qualify", ".work/runtime-dist", false},
-		{"release.yml", "installer-qualification", ".work/draft", true},
+		{"runtime-qualification.yml", "qualify", ".work/runtime-dist", "${{ inputs.candidate-artifact }}", false},
+		{
+			"release.yml", "installer-qualification", ".work/draft",
+			"${{ needs.goreleaser.outputs.signed-candidate-artifact }}", true,
+		},
 	} {
 		t.Run(tc.job, func(t *testing.T) {
 			w := readWorkflow(t, tc.workflow)
@@ -109,7 +131,8 @@ func TestSignedDraftTransfersAcrossThePermissionBoundary(t *testing.T) {
 				}
 				if strings.HasPrefix(step.Uses, "actions/download-artifact@") {
 					downloaded = true
-					assert.Equal(t, artifact, step.With["name"])
+					assert.Equal(t, tc.artifactName, step.With["name"])
+					assert.NotContains(t, fmt.Sprint(step.With["name"]), runAttemptExpr)
 					assert.Equal(t, tc.path, step.With["path"])
 				}
 				if strings.Contains(step.Run, "cosign verify-blob") || strings.Contains(step.Run, "RUNTIME_INPUT=candidate") {

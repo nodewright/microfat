@@ -461,6 +461,8 @@ jobs:
     if: inputs.tier == 'release' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    outputs:
+      evidence-artifact: verified-hosted-evidence-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -511,7 +513,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: verified-hosted-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.verify-release.outputs.evidence-artifact }}
           path: evidence
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
