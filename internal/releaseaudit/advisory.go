@@ -89,7 +89,10 @@ func prepareAdvisoryArch(
 	arch string,
 	manifest *AdvisoryManifest,
 ) error {
-	archive, err := releasecheck.ValidateArtifact(filepath.Join(options.Dist, contract.ExpectedArchives[arch]))
+	archive, err := releasecheck.ValidateArtifactWithOptions(
+		filepath.Join(options.Dist, contract.ExpectedArchives[arch]),
+		releasecheck.ValidateOptions{RetainVariantData: true},
+	)
 	if err != nil {
 		return err
 	}

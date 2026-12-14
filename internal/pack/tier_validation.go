@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"strings"
 	"unicode/utf8"
@@ -36,7 +37,9 @@ var validARM64BuildTiers = map[string]struct{}{
 
 func validateInputMicroarchTiers(opts *Options, levels []string) error {
 	for _, lvl := range levels {
-		if err := validateVariantMicroarchTier(lvl, opts.Variants[lvl], opts.TargetArch); err != nil {
+		if err := validateVariantMicroarchTierWithOpener(
+			lvl, opts.Variants[lvl], opts.TargetArch, opts.openVariantBoundedReaderAt,
+		); err != nil {
 			return err
 		}
 	}
@@ -44,13 +47,20 @@ func validateInputMicroarchTiers(opts *Options, levels []string) error {
 }
 
 func validateVariantMicroarchTier(declaredLevel, path, targetArch string) error {
-	f, size, err := openBoundedReaderAt(path, format.MaxPayloadSize)
+	return validateVariantMicroarchTierWithOpener(declaredLevel, path, targetArch, openBoundedReaderAt)
+}
+
+func validateVariantMicroarchTierWithOpener(
+	declaredLevel, path, targetArch string,
+	opener func(string, int64) (*os.File, int64, error),
+) error {
+	f, size, err := opener(path, format.MaxPayloadSize)
 	if err != nil {
 		return fmt.Errorf("%w: reading variant %s: %w", ErrInvalidELF, declaredLevel, err)
 	}
 	defer func() { _ = f.Close() }()
 
-	unsignedSize := uint64(size) // #nosec G115 -- openBoundedReaderAt guarantees 0 < size <= MaxPayloadSize.
+	unsignedSize := uint64(size) // #nosec G115 -- opener guarantees 0 < size <= MaxPayloadSize.
 	elfFile, err := readExecutableELFReaderAt(f, unsignedSize)
 	if err != nil {
 		return fmt.Errorf("%w: reading variant %s ELF: %w", ErrInvalidELF, declaredLevel, err)

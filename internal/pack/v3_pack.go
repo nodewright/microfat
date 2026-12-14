@@ -1098,7 +1098,7 @@ func packV3(opts *Options, levels []string, createdUnix int64, abiReport *Artifa
 	variants := make([]format.V3VariantMeta, 0, len(levels))
 	for _, lvl := range levels {
 		norm := format.NormalizeVariant(lvl)
-		raw, err := readBoundedInput(filepath.Clean(opts.Variants[lvl]), format.V3MaxPayloadSize)
+		raw, err := opts.readVariantBoundedInput(filepath.Clean(opts.Variants[lvl]), format.V3MaxPayloadSize)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, opts.Variants[lvl], err)
 		}

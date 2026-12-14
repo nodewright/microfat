@@ -82,8 +82,10 @@ type Options struct {
 	ABIReportCallback      func(report *ArtifactABIReport)           // Optional callback receiving the aggregate ABI report
 	WarnFunc               WarnFunc                                  // Optional diagnostic warning callback for non-fatal assembly telemetry
 	VariantValidator       func(level, snapshottedPath string) error // Optional validator on snapshotted variants
+	OwnedVariantDir        string                                    // Optional private 0700 EUID-owned dir for in-place variant handoff
 	VariantWorkerLimit     int                                       // Optional positive limit for outer variant workers
 	VariantWorkers         func(int)                                 // Optional callback reporting the selected outer worker count
+	ownedRoot              *ownedVariantRoot                         // Pinned root handle kept open across Pack when OwnedVariantDir is used
 }
 
 func (o *Options) warnf(format string, args ...any) {
@@ -127,11 +129,19 @@ const (
 )
 
 func sampleVariantPayloads(variantPaths map[string]string, levels []string) ([][]byte, error) {
+	return sampleVariantPayloadsWithOpener(variantPaths, levels, openInput)
+}
+
+func sampleVariantPayloadsWithOpener(
+	variantPaths map[string]string,
+	levels []string,
+	opener func(string) (*os.File, error),
+) ([][]byte, error) {
 	const maxSampleBytes = 4 * 1024 * 1024
 	var samples [][]byte
 	remaining := maxSampleBytes
 	for _, lvl := range levels {
-		chunks, err := sampleInput(variantPaths[lvl], remaining)
+		chunks, err := sampleInputWithOpener(variantPaths[lvl], remaining, opener)
 		if err != nil {
 			return nil, fmt.Errorf("sampling variant %s: %w", lvl, err)
 		}
@@ -144,7 +154,11 @@ func sampleVariantPayloads(variantPaths map[string]string, levels []string) ([][
 }
 
 func sampleInput(path string, budget int) ([][]byte, error) {
-	f, err := openInput(path)
+	return sampleInputWithOpener(path, budget, openInput)
+}
+
+func sampleInputWithOpener(path string, budget int, opener func(string) (*os.File, error)) ([][]byte, error) {
+	f, err := opener(path)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +213,7 @@ func prepareSharedDictionary(opts *Options, levels []string) ([]byte, string, er
 		return nil, "", errors.New("training shared dictionary: requires at least two variants")
 	}
 
-	samples, err := sampleVariantPayloads(opts.Variants, levels)
+	samples, err := sampleVariantPayloadsWithOpener(opts.Variants, levels, opts.openVariantInput)
 	if err != nil {
 		if opts.EnableDict {
 			return nil, "", fmt.Errorf("sampling variants for dictionary training: %w", err)
@@ -244,11 +258,11 @@ func prepareSharedDictionary(opts *Options, levels []string) ([]byte, string, er
 
 func hasDictionaryCapableVariant(opts *Options, levels []string) (bool, error) {
 	for _, lvl := range levels {
-		stat, err := os.Stat(opts.Variants[lvl])
+		size, err := opts.statVariantSize(opts.Variants[lvl])
 		if err != nil {
 			return false, fmt.Errorf("stat variant %s for dictionary selection: %w", lvl, err)
 		}
-		c, _, err := resolveVariantCompression(opts, lvl, stat.Size())
+		c, _, err := resolveVariantCompression(opts, lvl, size)
 		if err != nil {
 			return false, err
 		}
@@ -572,7 +586,7 @@ func writeVariantPayload(
 	dict []byte,
 ) (format.VariantEntry, int64, error) {
 	variantPath := filepath.Clean(path)
-	variantBytes, err := readBoundedInput(variantPath, format.MaxPayloadSize)
+	variantBytes, err := opts.readVariantBoundedInput(variantPath, format.MaxPayloadSize)
 	if err != nil {
 		return format.VariantEntry{}, 0, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, variantPath, err)
 	}
@@ -897,7 +911,7 @@ func validatePayloadABIs(opts *Options, levels []string) error {
 	variantReports := make([]*VariantABIReport, 0, len(levels))
 	sharedAcc := NewArtifactMetadataAccounting(MaxArtifactMetadataBytes)
 	for _, lvl := range levels {
-		rep, err := inspectVariantABIFile(lvl, opts.Variants[lvl], sharedAcc)
+		rep, err := inspectVariantABIFileWithOpener(lvl, opts.Variants[lvl], sharedAcc, opts.openVariantBoundedReaderAt)
 		if err != nil {
 			return err
 		}
@@ -936,13 +950,21 @@ func writeStubBinaryFromPath(tmpFile *os.File, stubPath string) (int64, error) {
 }
 
 func inspectVariantABIFile(lvl, path string, shared *ArtifactMetadataAccounting) (*VariantABIReport, error) {
-	f, size, err := openBoundedReaderAt(path, format.MaxPayloadSize)
+	return inspectVariantABIFileWithOpener(lvl, path, shared, openBoundedReaderAt)
+}
+
+func inspectVariantABIFileWithOpener(
+	lvl, path string,
+	shared *ArtifactMetadataAccounting,
+	opener func(string, int64) (*os.File, int64, error),
+) (*VariantABIReport, error) {
+	f, size, err := opener(path, format.MaxPayloadSize)
 	if err != nil {
 		return nil, fmt.Errorf("reading snapshotted variant %s: %w", lvl, err)
 	}
 	defer func() { _ = f.Close() }()
 
-	unsignedSize := uint64(size) // #nosec G115 -- openBoundedReaderAt guarantees 0 < size <= MaxPayloadSize.
+	unsignedSize := uint64(size) // #nosec G115 -- opener guarantees 0 < size <= MaxPayloadSize.
 	rep, err := InspectELFABIReaderAtWithAccounting(f, unsignedSize, shared)
 	if err != nil {
 		return nil, fmt.Errorf("inspecting declared ABI for variant %s: %w", lvl, err)
@@ -955,6 +977,14 @@ func inspectVariantABIFile(lvl, path string, shared *ArtifactMetadataAccounting)
 
 // ValidateELFBinary checks if the file at path is a valid 64-bit ELF binary matching targetOS and targetArch.
 func ValidateELFBinary(path string, targetOS, targetArch string) error {
+	return validateELFBinaryWithOpener(path, targetOS, targetArch, openBoundedReaderAt)
+}
+
+func validateELFBinaryWithOpener(
+	path string,
+	targetOS, targetArch string,
+	opener func(string, int64) (*os.File, int64, error),
+) error {
 	osName, err := NormalizeTargetOS(targetOS)
 	if err != nil {
 		return err
@@ -963,13 +993,13 @@ func ValidateELFBinary(path string, targetOS, targetArch string) error {
 	if err != nil {
 		return err
 	}
-	f, size, err := openBoundedReaderAt(path, format.MaxPayloadSize)
+	f, size, err := opener(path, format.MaxPayloadSize)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
 
-	unsignedSize := uint64(size) // #nosec G115 -- openBoundedReaderAt guarantees 0 < size <= MaxPayloadSize.
+	unsignedSize := uint64(size) // #nosec G115 -- opener guarantees 0 < size <= MaxPayloadSize.
 	elfFile, err := readExecutableELFReaderAt(f, unsignedSize)
 	if err != nil {
 		return fmt.Errorf("%w (%s): %w", ErrInvalidELF, path, err)

@@ -10,10 +10,13 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"testing"
 
+	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/testutil"
@@ -437,4 +440,412 @@ func (f *failAfterReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	}
 	n := copy(p, f.base[off:off+int64(len(p))])
 	return n, nil
+}
+
+func TestInspectBuildInfoWithIndexAndExtractWithIndexGuards(t *testing.T) {
+	t.Parallel()
+
+	work := t.TempDir()
+	exePath, exeBytes := testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
+	stubPath := filepath.Join(work, "rust-stub")
+	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+	for _, formatVer := range []int{format.FormatVersion2, format.FormatVersion3} {
+		outPath := filepath.Join(work, "fat-v"+string(rune('0'+formatVer)))
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = outPath
+		opts.AppName = "with-index-test"
+		opts.TargetOS = testOSLinux
+		opts.TargetArch = testArchAMD64
+		opts.FormatVersion = formatVer
+		opts.Compression = codec.AlgorithmLZ4
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": exePath}
+		_, err := Pack(opts)
+		require.NoError(t, err)
+
+		f, err := os.Open(outPath)
+		require.NoError(t, err)
+		stat, err := f.Stat()
+		require.NoError(t, err)
+
+		idx, err := format.ReadTrailerAndIndex(f, stat.Size())
+		require.NoError(t, err)
+
+		var out bytes.Buffer
+		entry, err := ExtractVariantWithIndex(f, idx, "v1", &out)
+		require.NoError(t, err)
+		assert.Equal(t, "v1", entry.Level)
+		assert.Equal(t, exeBytes, out.Bytes())
+
+		entryBytes, gotBytes, err := ExtractVariantBytesWithIndex(f, idx, "v1")
+		require.NoError(t, err)
+		assert.Equal(t, entry, entryBytes)
+		assert.Equal(t, exeBytes, gotBytes)
+
+		biWithIdx, err := InspectBuildInfoWithIndex(f, stat.Size(), idx)
+		require.NoError(t, err)
+		_, biDirect, err := InspectBuildInfo(f, stat.Size())
+		require.NoError(t, err)
+		assert.Equal(t, biDirect, biWithIdx)
+		_ = f.Close()
+	}
+
+	// Nil and invalid guards fail closed.
+	_, _, err := InspectBuildInfo(nil, 0)
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = InspectBuildInfoWithIndex(nil, 0, &format.Index{})
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader([]byte("x")), 1, nil)
+	require.ErrorContains(t, err, "nil binary index")
+	_, err = inspectBuildInfoFromIndex(nil, 0, &format.Index{})
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = inspectBuildInfoFromIndex(bytes.NewReader([]byte("x")), 1, nil)
+	require.ErrorContains(t, err, "nil binary index")
+
+	_, err = ExtractVariantWithIndex(nil, &format.Index{}, "v1", io.Discard)
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = ExtractVariantWithIndex(bytes.NewReader([]byte("x")), nil, "v1", io.Discard)
+	require.ErrorContains(t, err, "nil binary index")
+	_, err = ExtractVariantWithIndex(bytes.NewReader([]byte("x")), &format.Index{}, "v1", nil)
+	require.ErrorContains(t, err, "nil output writer")
+	_, err = ExtractVariantWithIndex(bytes.NewReader([]byte("x")), &format.Index{}, "v1", io.Discard)
+	require.ErrorContains(t, err, "not found")
+	_, _, err = ExtractVariantBytesWithIndex(bytes.NewReader([]byte("x")), nil, "v1")
+	require.ErrorContains(t, err, "nil binary index")
+}
+
+func TestInspectBuildInfoUncompressedZeroRAMAndLargeSpool(t *testing.T) {
+	work := t.TempDir()
+	spoolTmp := filepath.Join(work, "spool-tmp")
+	require.NoError(t, os.MkdirAll(spoolTmp, 0o700))
+	t.Setenv("TMPDIR", spoolTmp)
+
+	_, tinyBytes := testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
+	const largePaddingBytes = 5 * 1024 * 1024
+	largePayload := make([]byte, len(tinyBytes)+largePaddingBytes)
+	copy(largePayload, tinyBytes)
+	largePath := filepath.Join(work, "large-go-elf")
+	require.NoError(t, os.WriteFile(largePath, largePayload, 0o755))
+
+	stubPath := filepath.Join(work, "rust-stub")
+	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+	// 1. Uncompressed Format v2 inspects via SectionReader with bounded heap allocation.
+	uncompFat := filepath.Join(work, "fat-uncomp-v2")
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = uncompFat
+	opts.AppName = "zero-ram-inspect"
+	opts.TargetOS = testOSLinux
+	opts.TargetArch = testArchAMD64
+	opts.FormatVersion = format.FormatVersion2
+	opts.Compression = codec.AlgorithmNone
+	opts.SkipELFValidation = true
+	opts.Variants = map[string]string{"v1": largePath}
+	uncompIdx, err := Pack(opts)
+	require.NoError(t, err)
+
+	uf, err := os.Open(uncompFat)
+	require.NoError(t, err)
+	defer func() { _ = uf.Close() }()
+	uStat, err := uf.Stat()
+	require.NoError(t, err)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	biUncomp, err := InspectBuildInfoWithIndex(uf, uStat.Size(), uncompIdx)
+	require.NoError(t, err)
+	runtime.ReadMemStats(&after)
+	require.Len(t, biUncomp.Variants, 1)
+	assert.True(t, biUncomp.Variants[0].HasBuildInfo)
+	assert.Equal(t, int64(len(largePayload)), biUncomp.Variants[0].UncompressedSize)
+	const maxAllowedUncompAllocBytes = 2 * 1024 * 1024
+	allocDelta := after.TotalAlloc - before.TotalAlloc
+	t.Logf("InspectBuildInfoWithIndex on %d B uncompressed v2 allocated %d B total", len(largePayload), allocDelta)
+	assert.Less(t, allocDelta, uint64(maxAllowedUncompAllocBytes),
+		"uncompressed Format v2 inspection must not copy multi-MiB variant payload onto heap")
+
+	// Uncompressed Format v2 negative boundary checks.
+	badSizeIdx := *uncompIdx
+	badSizeIdx.Variants = append([]format.VariantEntry(nil), uncompIdx.Variants...)
+	badSizeIdx.Variants[0].CompressedSize++
+	_, err = InspectBuildInfoWithIndex(uf, uStat.Size(), &badSizeIdx)
+	require.ErrorIs(t, err, ErrSizeMismatch)
+
+	badBoundsIdx := *uncompIdx
+	badBoundsIdx.Variants = append([]format.VariantEntry(nil), uncompIdx.Variants...)
+	badBoundsIdx.Variants[0].Offset = uStat.Size()
+	_, err = InspectBuildInfoWithIndex(uf, uStat.Size(), &badBoundsIdx)
+	require.ErrorIs(t, err, ErrSizeMismatch)
+
+	badSumIdx := *uncompIdx
+	badSumIdx.Variants = append([]format.VariantEntry(nil), uncompIdx.Variants...)
+	badSumIdx.Variants[0].SHA256 = "bad"
+	_, err = InspectBuildInfoWithIndex(uf, uStat.Size(), &badSumIdx)
+	require.ErrorIs(t, err, format.ErrInvalidChecksum)
+
+	badRawSizeIdx := *uncompIdx
+	badRawSizeIdx.Variants = append([]format.VariantEntry(nil), uncompIdx.Variants...)
+	badRawSizeIdx.Variants[0].UncompressedSize = 0
+	_, err = InspectBuildInfoWithIndex(uf, uStat.Size(), &badRawSizeIdx)
+	require.ErrorIs(t, err, format.ErrPayloadTooLarge)
+
+	// 2. Large (>4 MiB) compressed Format v2 and Format v3 spool to private temp files and clean up.
+	for _, formatVer := range []int{format.FormatVersion2, format.FormatVersion3} {
+		compFat := filepath.Join(work, "fat-comp-v"+string(rune('0'+formatVer)))
+		cOpts := opts
+		cOpts.OutputPath = compFat
+		cOpts.FormatVersion = formatVer
+		cOpts.Compression = codec.AlgorithmZstd
+		cOpts.CompressionLevel = "fastest"
+		_, packErr := Pack(cOpts)
+		require.NoError(t, packErr)
+
+		cf, openErr := os.Open(compFat)
+		require.NoError(t, openErr)
+		cStat, statErr := cf.Stat()
+		require.NoError(t, statErr)
+
+		_, biComp, inspErr := InspectBuildInfo(cf, cStat.Size())
+		require.NoError(t, inspErr)
+		require.Len(t, biComp.Variants, 1)
+		assert.True(t, biComp.Variants[0].HasBuildInfo)
+		assert.Equal(t, int64(len(largePayload)), biComp.Variants[0].UncompressedSize)
+		_ = cf.Close()
+
+		leftovers, readErr := os.ReadDir(spoolTmp)
+		require.NoError(t, readErr)
+		assert.Empty(t, leftovers, "InspectBuildInfo must truncate and remove all buildinfo spool files")
+	}
+
+	// 3. Uncompressed v2 io.CopyBuffer error, short read on second pass, CreateTemp failure, and >4 MiB corrupt compressed payload.
+	uncompBytes, err := os.ReadFile(uncompFat)
+	require.NoError(t, err)
+
+	// failAfterReaderAt succeeds across stub + body hash, then fails when inspecting uncompressed variant.
+	failR := &failAfterNCallsReaderAt{
+		base:       uncompBytes,
+		failAtOff:  uncompIdx.Variants[0].Offset,
+		allowFirst: 1,
+	}
+	_, err = InspectBuildInfoWithIndex(failR, int64(len(uncompBytes)), uncompIdx)
+	require.ErrorContains(t, err, "decompressing variant")
+
+	// Short read on second pass (EOF before UncompressedSize).
+	shortR := &shortAfterNCallsReaderAt{
+		base:       uncompBytes,
+		shortAtOff: uncompIdx.Variants[0].Offset,
+		allowFirst: 1,
+	}
+	_, err = InspectBuildInfoWithIndex(shortR, int64(len(uncompBytes)), uncompIdx)
+	require.ErrorIs(t, err, ErrSizeMismatch)
+
+	// Corrupted >4 MiB zstd compressed payload triggers extractVariantWithDict error in spool path.
+	compV2Path := filepath.Join(work, "fat-comp-v2")
+	compV2Bytes, err := os.ReadFile(compV2Path)
+	require.NoError(t, err)
+	compV2Idx, err := format.ReadTrailerAndIndex(bytes.NewReader(compV2Bytes), int64(len(compV2Bytes)))
+	require.NoError(t, err)
+	corruptCompV2 := append([]byte(nil), compV2Bytes...)
+	const corruptOffsetInPayload = 16
+	corruptCompV2[compV2Idx.Variants[0].Offset+corruptOffsetInPayload] ^= 0xff
+	_, _, err = InspectBuildInfo(bytes.NewReader(corruptCompV2), int64(len(corruptCompV2)))
+	require.Error(t, err)
+
+	// os.CreateTemp failure when TMPDIR does not exist.
+	t.Setenv("TMPDIR", filepath.Join(work, "missing-spool-dir"))
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(compV2Bytes), int64(len(compV2Bytes)), compV2Idx)
+	require.ErrorContains(t, err, "creating buildinfo spool file")
+}
+
+type failAfterNCallsReaderAt struct {
+	base       []byte
+	failAtOff  int64
+	allowFirst int
+	seenAtOff  int
+}
+
+func (f *failAfterNCallsReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off == f.failAtOff {
+		f.seenAtOff++
+		if f.seenAtOff > f.allowFirst {
+			return 0, errors.New("injected variant copy error")
+		}
+	}
+	if off >= int64(len(f.base)) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.base[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+type shortAfterNCallsReaderAt struct {
+	base       []byte
+	shortAtOff int64
+	allowFirst int
+	seenAtOff  int
+}
+
+func (s *shortAfterNCallsReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off == s.shortAtOff {
+		s.seenAtOff++
+		if s.seenAtOff > s.allowFirst {
+			return 0, io.EOF
+		}
+	}
+	if off >= int64(len(s.base)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.base[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestExtractStubBuildInfoParityWithDetectStubEngine(t *testing.T) {
+	t.Parallel()
+
+	work := t.TempDir()
+	modDir := filepath.Join(work, "stubmod")
+	stubPkgDir := filepath.Join(modDir, "cmd", "microfat-stub")
+	require.NoError(t, os.MkdirAll(stubPkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(modDir, "go.mod"),
+		[]byte("module github.com/nodewright/microfat\ngo "+microfat.GoVersion()+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(stubPkgDir, "main.go"),
+		[]byte("package main\nfunc main() {}\n"), 0o644))
+
+	buildGoStub := func(name string, tags string) []byte {
+		out := filepath.Join(work, name)
+		args := []string{"build"}
+		if tags != "" {
+			args = append(args, "-tags="+tags)
+		}
+		args = append(args, "-o", out, "./cmd/microfat-stub")
+		cmd := exec.Command("go", args...)
+		cmd.Dir = modDir
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "build stub %s: %s", name, string(output))
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		return data
+	}
+
+	goMinELF := buildGoStub("go-stub-minimal", "minimal")
+	goFullELF := buildGoStub("go-stub-full", "")
+
+	// Append a MICROFAT PT_NOTE with unknown stub_impl onto goMinELF to verify
+	// extractStubBuildInfo falls through to Go buildinfo just like format.DetectStubEngineFromReader.
+	const (
+		elfHdrPhOff = 32
+		elfHdrPhNum = 56
+		elfPhdrSize = 56
+	)
+	origPhOff := binary.LittleEndian.Uint64(goMinELF[elfHdrPhOff : elfHdrPhOff+8])
+	origPhNum := binary.LittleEndian.Uint16(goMinELF[elfHdrPhNum : elfHdrPhNum+2])
+	var unknownNote bytes.Buffer
+	appendNoteRecord(&unknownNote, format.MicrofatNoteOwner, format.MicrofatStubNoteType, []byte("stub_impl=experimental\n"))
+	withUnknownNote := append([]byte(nil), goMinELF...)
+	noteOff := uint64(len(withUnknownNote))
+	withUnknownNote = append(withUnknownNote, unknownNote.Bytes()...)
+	newPhOff := uint64(len(withUnknownNote))
+	withUnknownNote = append(withUnknownNote,
+		goMinELF[origPhOff:origPhOff+uint64(origPhNum)*elfPhdrSize]...)
+	var notePhdr [elfPhdrSize]byte
+	binary.LittleEndian.PutUint32(notePhdr[0:4], uint32(elf.PT_NOTE))
+	binary.LittleEndian.PutUint32(notePhdr[4:8], uint32(elf.PF_R))
+	binary.LittleEndian.PutUint64(notePhdr[8:16], noteOff)
+	binary.LittleEndian.PutUint64(notePhdr[32:40], uint64(unknownNote.Len()))
+	binary.LittleEndian.PutUint64(notePhdr[40:48], uint64(unknownNote.Len()))
+	const noteAlign = 4
+	binary.LittleEndian.PutUint64(notePhdr[48:56], noteAlign)
+	withUnknownNote = append(withUnknownNote, notePhdr[:]...)
+	binary.LittleEndian.PutUint64(withUnknownNote[elfHdrPhOff:elfHdrPhOff+8], newPhOff)
+	binary.LittleEndian.PutUint16(withUnknownNote[elfHdrPhNum:elfHdrPhNum+2], origPhNum+1)
+
+	for _, tc := range []struct {
+		name        string
+		stubBytes   []byte
+		wantEngine  string
+		wantProfile string
+	}{
+		{name: "go_minimal", stubBytes: goMinELF, wantEngine: format.StubEngineGoMinimal, wantProfile: "minimal"},
+		{name: "go_full", stubBytes: goFullELF, wantEngine: format.StubEngineGoFull, wantProfile: "full"},
+		{
+			name:        "unknown_note_falls_through_to_go_minimal",
+			stubBytes:   withUnknownNote,
+			wantEngine:  format.StubEngineGoMinimal,
+			wantProfile: "minimal",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := bytes.NewReader(tc.stubBytes)
+			assert.Equal(t, tc.wantEngine, format.DetectStubEngineFromReader(r))
+			info := extractStubBuildInfo(r, "deadbeef")
+			assert.Equal(t, tc.wantEngine, info.Engine)
+			assert.Equal(t, "go", info.Impl)
+			assert.Equal(t, tc.wantProfile, info.Profile)
+		})
+	}
+}
+
+func BenchmarkInspectBuildInfoUncompressedV2(b *testing.B) {
+	work := b.TempDir()
+	_, tinyBytes := testutil.WriteTinyGoBinary(&testing.T{}, work, "tiny-go-elf")
+	const largePaddingBytes = 6 * 1024 * 1024
+	largePayload := make([]byte, len(tinyBytes)+largePaddingBytes)
+	copy(largePayload, tinyBytes)
+	largePath := filepath.Join(work, "large-go-elf")
+	if err := os.WriteFile(largePath, largePayload, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	stubPath := filepath.Join(work, "rust-stub")
+	if err := os.WriteFile(stubPath, buildSyntheticRustStubELF(&testing.T{}, "minimal"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+
+	outPath := filepath.Join(work, "fat-uncomp-v2")
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = outPath
+	opts.AppName = "bench-inspect"
+	opts.TargetOS = testOSLinux
+	opts.TargetArch = testArchAMD64
+	opts.FormatVersion = format.FormatVersion2
+	opts.Compression = codec.AlgorithmNone
+	opts.SkipELFValidation = true
+	opts.Variants = map[string]string{"v1": largePath}
+	idx, err := Pack(opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	f, err := os.Open(outPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	stat, err := f.Stat()
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		info, err := InspectBuildInfoWithIndex(f, stat.Size(), idx)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(info.Variants) != 1 || !info.Variants[0].HasBuildInfo {
+			b.Fatalf("unexpected buildinfo result: %+v", info)
+		}
+	}
 }

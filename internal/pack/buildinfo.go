@@ -6,15 +6,22 @@ import (
 	"crypto/sha256"
 	"debug/buildinfo"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 
+	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
 )
 
-const absentModuleCoordinate = "<absent>"
+const (
+	absentModuleCoordinate        = "<absent>"
+	buildInfoInlineThresholdBytes = 4 * 1024 * 1024
+	buildInfoHashBufBytes         = 64 * 1024
+)
 
 // ModuleDep represents a linked Go module dependency and any replacement recorded in buildinfo.
 type ModuleDep struct {
@@ -85,22 +92,43 @@ type BinaryBuildInfo struct {
 	HasDrift        bool               `json:"has_drift"`
 }
 
-// InspectBuildInfo verifies and decompresses every embedded variant in r, extracts outer stub
+// InspectBuildInfo verifies and inspects every embedded variant in r, extracts outer stub
 // provenance (Rust ELF PT_NOTE or legacy Go BuildInfo) and per-variant Go debug/buildinfo,
 // and detects module dependency drift across embedded Go variants.
 func InspectBuildInfo(r io.ReaderAt, totalSize int64) (*format.Index, *BinaryBuildInfo, error) {
+	if r == nil {
+		return nil, nil, errors.New("nil binary reader")
+	}
 	idx, err := format.ReadTrailerAndIndex(r, totalSize)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading binary manifest: %w", err)
 	}
-	info, err := inspectBuildInfoFromIndex(r, totalSize, idx)
+	info, err := InspectBuildInfoWithIndex(r, totalSize, idx)
 	if err != nil {
 		return nil, nil, err
 	}
 	return idx, info, nil
 }
 
+// InspectBuildInfoWithIndex verifies and inspects outer stub provenance and every embedded
+// variant in r using an already-parsed index.
+func InspectBuildInfoWithIndex(r io.ReaderAt, totalSize int64, idx *format.Index) (*BinaryBuildInfo, error) {
+	if r == nil {
+		return nil, errors.New("nil binary reader")
+	}
+	if idx == nil {
+		return nil, errors.New("nil binary index")
+	}
+	return inspectBuildInfoFromIndex(r, totalSize, idx)
+}
+
 func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index) (*BinaryBuildInfo, error) {
+	if r == nil {
+		return nil, errors.New("nil binary reader")
+	}
+	if idx == nil {
+		return nil, errors.New("nil binary index")
+	}
 	stubEnd, err := stubEndOffset(idx, totalSize)
 	if err != nil {
 		return nil, err
@@ -119,12 +147,13 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 	stubInfo := extractStubBuildInfo(io.NewSectionReader(r, 0, stubEnd), stubSHA256)
 	variants := make([]VariantBuildInfo, 0, len(idx.Variants))
 	var payloadBuf bytes.Buffer
+	hashBuf := make([]byte, buildInfoHashBufBytes)
 	for _, entry := range idx.Variants {
-		payloadBuf.Reset()
-		if err := extractVariantWithDict(r, idx, entry, dictBytes, &payloadBuf); err != nil {
-			return nil, err
+		vb, inspectErr := inspectSingleVariantBuildInfo(r, totalSize, idx, entry, dictBytes, &payloadBuf, hashBuf)
+		if inspectErr != nil {
+			return nil, inspectErr
 		}
-		variants = append(variants, inspectVariantPayloadBuildInfo(entry, payloadBuf.Bytes()))
+		variants = append(variants, vb)
 	}
 
 	drift := computeDependencyDrift(variants)
@@ -135,6 +164,92 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 		DependencyDrift: drift,
 		HasDrift:        len(drift) > 0,
 	}, nil
+}
+
+func inspectSingleVariantBuildInfo(
+	r io.ReaderAt,
+	totalSize int64,
+	idx *format.Index,
+	entry format.VariantEntry,
+	dictBytes []byte,
+	payloadBuf *bytes.Buffer,
+	hashBuf []byte,
+) (VariantBuildInfo, error) {
+	if idx.Version == format.FormatVersion2 && strings.EqualFold(entry.Compression, codec.AlgorithmNone) {
+		return inspectUncompressedV2BuildInfo(r, totalSize, entry, hashBuf)
+	}
+	if entry.UncompressedSize > buildInfoInlineThresholdBytes {
+		return inspectSpooledVariantBuildInfo(r, idx, entry, dictBytes)
+	}
+	payloadBuf.Reset()
+	if err := extractVariantWithDict(r, idx, entry, dictBytes, payloadBuf); err != nil {
+		return VariantBuildInfo{}, err
+	}
+	return inspectVariantPayloadBuildInfoReader(entry, bytes.NewReader(payloadBuf.Bytes())), nil
+}
+
+func inspectUncompressedV2BuildInfo(
+	r io.ReaderAt,
+	totalSize int64,
+	entry format.VariantEntry,
+	hashBuf []byte,
+) (VariantBuildInfo, error) {
+	if !format.ValidateChecksum(entry.SHA256) {
+		return VariantBuildInfo{}, fmt.Errorf("%w: invalid checksum for variant %s", format.ErrInvalidChecksum, entry.Level)
+	}
+	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: invalid uncompressed size %d for variant %s",
+			format.ErrPayloadTooLarge, entry.UncompressedSize, entry.Level)
+	}
+	if entry.CompressedSize != entry.UncompressedSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: uncompressed variant %s compressed size %d != uncompressed size %d",
+			ErrSizeMismatch, entry.Level, entry.CompressedSize, entry.UncompressedSize)
+	}
+	if entry.Offset < 0 || entry.UncompressedSize > totalSize || entry.Offset > totalSize-entry.UncompressedSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %s bounds [%d,+%d) exceed total size %d",
+			ErrSizeMismatch, entry.Level, entry.Offset, entry.UncompressedSize, totalSize)
+	}
+
+	sr := io.NewSectionReader(r, entry.Offset, entry.UncompressedSize)
+	hasher := sha256.New()
+	n, err := io.CopyBuffer(hasher, sr, hashBuf)
+	if err != nil {
+		return VariantBuildInfo{}, fmt.Errorf("decompressing variant %s: %w", entry.Level, err)
+	}
+	if n != entry.UncompressedSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %s expected %d bytes, got %d",
+			ErrSizeMismatch, entry.Level, entry.UncompressedSize, n)
+	}
+	actual := hex.EncodeToString(hasher.Sum(nil))
+	expected := strings.ToLower(entry.SHA256)
+	if actual != expected {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %s expected %s, got %s",
+			ErrChecksumMismatch, entry.Level, expected, actual)
+	}
+	return inspectVariantPayloadBuildInfoReader(entry, sr), nil
+}
+
+func inspectSpooledVariantBuildInfo(
+	r io.ReaderAt,
+	idx *format.Index,
+	entry format.VariantEntry,
+	dictBytes []byte,
+) (VariantBuildInfo, error) {
+	tmpFile, err := os.CreateTemp("", "microfat-buildinfo-*")
+	if err != nil {
+		return VariantBuildInfo{}, fmt.Errorf("creating buildinfo spool file for variant %s: %w", entry.Level, err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Truncate(0)
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err := extractVariantWithDict(r, idx, entry, dictBytes, tmpFile); err != nil {
+		return VariantBuildInfo{}, err
+	}
+	return inspectVariantPayloadBuildInfoReader(entry, tmpFile), nil
 }
 
 func stubEndOffset(idx *format.Index, totalSize int64) (int64, error) {
@@ -167,36 +282,38 @@ func hashBinaryAndStub(r io.ReaderAt, stubEnd, totalSize int64) (string, string,
 
 func extractStubBuildInfo(r io.ReaderAt, stubSHA256 string) StubBuildInfo {
 	if prov, err := format.ReadStubProvenanceFromReader(r); err == nil && prov != nil {
-		info := StubBuildInfo{
-			Engine:       prov.Engine(),
-			SHA256:       stubSHA256,
-			Impl:         prov.StubImpl,
-			Profile:      prov.Profile,
-			TargetTriple: prov.TargetTriple,
-			BaselineTier: prov.BaselineTier,
-			CrateVersion: prov.CrateVersion,
-		}
-		if prov.RustcVersion != "" {
-			info.Toolchain = "rustc" + prov.RustcVersion
-		}
-		if prov.Commit != "" && prov.Commit != "unknown" {
-			info.Commit = prov.Commit
-		}
-		if len(prov.Dependencies) > 0 {
-			crates := make([]CrateDep, 0, len(prov.Dependencies))
-			for name, ver := range prov.Dependencies {
-				crates = append(crates, CrateDep{Name: name, Version: ver})
+		if engine := prov.Engine(); engine != format.StubEngineUnknown {
+			info := StubBuildInfo{
+				Engine:       engine,
+				SHA256:       stubSHA256,
+				Impl:         prov.StubImpl,
+				Profile:      prov.Profile,
+				TargetTriple: prov.TargetTriple,
+				BaselineTier: prov.BaselineTier,
+				CrateVersion: prov.CrateVersion,
 			}
-			slices.SortFunc(crates, func(a, b CrateDep) int {
-				return cmp.Compare(a.Name, b.Name)
-			})
-			info.RustDeps = crates
+			if prov.RustcVersion != "" {
+				info.Toolchain = "rustc" + prov.RustcVersion
+			}
+			if prov.Commit != "" && prov.Commit != "unknown" {
+				info.Commit = prov.Commit
+			}
+			if len(prov.Dependencies) > 0 {
+				crates := make([]CrateDep, 0, len(prov.Dependencies))
+				for name, ver := range prov.Dependencies {
+					crates = append(crates, CrateDep{Name: name, Version: ver})
+				}
+				slices.SortFunc(crates, func(a, b CrateDep) int {
+					return cmp.Compare(a.Name, b.Name)
+				})
+				info.RustDeps = crates
+			}
+			return info
 		}
-		return info
 	}
 
 	if bi, err := format.ReadBuildInfoBounded(r); err == nil && bi != nil {
-		engine := format.DetectStubEngineFromReader(r)
+		engine := format.DetectGoBuildInfoEngine(bi)
 		settings := settingsFromBuildInfo(bi)
 		return StubBuildInfo{
 			Engine:      engine,
@@ -230,14 +347,14 @@ func goStubProfile(engine string) string {
 	}
 }
 
-func inspectVariantPayloadBuildInfo(entry format.VariantEntry, payload []byte) VariantBuildInfo {
+func inspectVariantPayloadBuildInfoReader(entry format.VariantEntry, r io.ReaderAt) VariantBuildInfo {
 	v := VariantBuildInfo{
 		Level:            entry.Level,
 		SHA256:           strings.ToLower(entry.SHA256),
 		UncompressedSize: entry.UncompressedSize,
 	}
 
-	bi, err := format.ReadBuildInfoBounded(bytes.NewReader(payload))
+	bi, err := format.ReadBuildInfoBounded(r)
 	if err != nil {
 		v.BuildInfoError = err.Error()
 		return v
