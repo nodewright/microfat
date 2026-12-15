@@ -123,11 +123,14 @@ updates additionally require `--system`; roots are derived from validated metada
 updater destination override. Native execution is bound to the kernel's running inode; dispatched
 execution retains the outer-image/payload checks above.
 
-The updater captures its snapshot before release discovery/acquisition. Its existing-installation-only
-transaction never recreates removed roots or initializes ownership. Under the stable lock it rechecks
-root/owner identity, active generation metadata and hashes, and public links, including immediately
-before activation. A changed installation requires a fresh invocation. An identical healthy target
-is a no-op; explicit repair stays with the installer. Complete old generations remain available.
+The updater captures its snapshot in a single pre-lock observation pass before release discovery/acquisition.
+Its existing-installation-only transaction never recreates removed roots or initializes ownership. Under the
+stable lock it performs one authoritative verification of root/owner identity, active generation metadata and
+product hashes, pinned file identities, and public links on lock entry; immediately before activation it
+rechecks root/owner identity, active generation metadata, pinned inode/link-count/ownership/size/mode/mtime
+metadata, and public links without re-hashing unchanged generation bytes. A changed installation requires a
+fresh invocation. An identical healthy target is a no-op; explicit repair stays with the installer.
+Complete old generations remain available.
 
 External distributions can place a nonempty regular, non-symlink `microfat-distribution.json` beside
 the physical CLI. The schema is exactly `{"schema":1,"owner":"homebrew"}`; unknown fields, unsupported

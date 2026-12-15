@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 func NewID() string {
@@ -316,6 +317,21 @@ func activeGeneration(root *os.Root) (Generation, error) {
 	return generation, nil
 }
 
+var verifyFileObserver atomic.Pointer[func(string)]
+
+// ObserveVerifyFile registers an optional callback invoked whenever verifyFileForUID
+// hashes an installed generation product file, returning a restore function.
+func ObserveVerifyFile(fn func(string)) func() {
+	var next *func(string)
+	if fn != nil {
+		next = &fn
+	}
+	prev := verifyFileObserver.Swap(next)
+	return func() {
+		verifyFileObserver.Store(prev)
+	}
+}
+
 func verifyFile(root *os.Root, name string, expected File) error {
 	return verifyFileForUID(root, name, expected, os.Geteuid())
 }
@@ -335,6 +351,9 @@ func verifyFileForUID(root *os.Root, name string, expected File, uid int) error 
 	}
 	if info.Size() != expected.Size || info.Mode().Perm() != directoryMode {
 		return ErrCorrupt
+	}
+	if observer := verifyFileObserver.Load(); observer != nil {
+		(*observer)(name)
 	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(file, expected.Size+1))
