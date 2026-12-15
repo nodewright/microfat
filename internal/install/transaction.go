@@ -286,7 +286,7 @@ func apply(ctx context.Context, snapshot Snapshot, generation Generation, source
 	if err := op.cleanupStaging(); err != nil {
 		return result, err
 	}
-	current, err := op.reusableGeneration(generation, opts)
+	current, err := op.reusableGeneration(generation, opts, snapshot.updateOnly)
 	if err != nil {
 		return result, err
 	}
@@ -313,7 +313,7 @@ func apply(ctx context.Context, snapshot Snapshot, generation Generation, source
 		return result, err
 	}
 	if snapshot.updateOnly {
-		if err := op.checkUpdateSnapshot(snapshot); err != nil {
+		if err := op.checkUpdateSnapshotMetadata(snapshot); err != nil {
 			return result, err
 		}
 	}
@@ -322,8 +322,10 @@ func apply(ctx context.Context, snapshot Snapshot, generation Generation, source
 		return result, err
 	}
 	defer func() { _ = op.store.Remove(temporary) }()
-	// Final validation may hash large products. Honor cancellation up to the
-	// atomic activation boundary; afterward report the committed selection.
+	// Pre-activation update checks verify metadata, inodes, and links without
+	// re-hashing unchanged products; non-update paths have already staged and
+	// verified payloads. Honor cancellation up to the atomic activation boundary;
+	// afterward report the committed selection.
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -352,7 +354,7 @@ func (op *operation) completeEntrypoints(snapshot Snapshot) error {
 	return checkExistingLinks(snapshot.paths, snapshot.owner.UID)
 }
 
-func (op *operation) reusableGeneration(requested Generation, opts ApplyOptions) (*Generation, error) {
+func (op *operation) reusableGeneration(requested Generation, opts ApplyOptions, skipVerify bool) (*Generation, error) {
 	current, err := activeGeneration(op.store)
 	if errors.Is(err, os.ErrNotExist) || (opts.Repair && errors.Is(err, ErrCorrupt)) {
 		return nil, nil
@@ -360,11 +362,13 @@ func (op *operation) reusableGeneration(requested Generation, opts ApplyOptions)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyGeneration(op.store, current); err != nil {
-		if opts.Repair {
-			return nil, nil
+	if !skipVerify {
+		if err := verifyGeneration(op.store, current); err != nil {
+			if opts.Repair {
+				return nil, nil
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	if sameRelease(current, requested) {
 		return &current, nil

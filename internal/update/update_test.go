@@ -466,3 +466,59 @@ func TestOptionsValidateStagingCosignAndPinUpFront(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, client.calls, "invalid options must fail before calling remote release client")
 }
+
+func TestUpdateCheckAndApplyHashPassCounts(t *testing.T) {
+	var hashed []string
+	restore := install.ObserveVerifyFile(func(name string) {
+		hashed = append(hashed, name)
+	})
+	defer restore()
+
+	t.Run("check", func(t *testing.T) {
+		service, _, _, _, physical := updateFixture(t)
+		installedID := filepath.Base(filepath.Dir(physical))
+		hashed = nil
+
+		result, err := service.Run(t.Context(), Options{Check: true})
+		require.NoError(t, err)
+		assert.True(t, result.CanSelfUpdate)
+		assert.True(t, result.UpdateAvailable)
+		assert.Len(t, hashed, len(install.Products()), "update --check must perform exactly 1 full-generation SHA-256 pass")
+		for _, name := range hashed {
+			assert.Contains(t, name, installedID)
+		}
+	})
+
+	t.Run("non-owner-check", func(t *testing.T) {
+		service, _, _, _, physical := updateFixture(t)
+		service.uid = os.Geteuid() + 1
+		installedID := filepath.Base(filepath.Dir(physical))
+		hashed = nil
+
+		result, err := service.Run(t.Context(), Options{Check: true})
+		require.NoError(t, err)
+		assert.False(t, result.CanSelfUpdate)
+		assert.True(t, result.UpdateAvailable)
+		assert.Contains(t, result.Guidance, "installation owner")
+		assert.Len(t, hashed, len(install.Products()), "non-owner update --check must perform exactly 1 SHA-256 pass")
+		for _, name := range hashed {
+			assert.Contains(t, name, installedID)
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		service, opts, _, _, physical := updateFixture(t)
+		installedID := filepath.Base(filepath.Dir(physical))
+		hashed = nil
+
+		result, err := service.Run(t.Context(), opts)
+		require.NoError(t, err)
+		assert.True(t, result.Activated)
+		assert.Equal(t, "updated", result.Status)
+		assert.Len(t, hashed, 2*len(install.Products()),
+			"update must perform exactly 2 full-generation SHA-256 passes (1 pre-lock + 1 under-lock)")
+		for _, name := range hashed {
+			assert.Contains(t, name, installedID)
+		}
+	})
+}

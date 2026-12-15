@@ -7,13 +7,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-const fixtureBeforeActivation = "before-activation"
+const (
+	fixtureBeforeActivation = "before-activation"
+	fixtureCurrentChanged   = "current-changed"
+)
 
 func installedCLI(t *testing.T, paths Paths) string {
 	t.Helper()
@@ -61,8 +66,10 @@ func TestUpdateObservationAndActivation(t *testing.T) {
 
 func TestUpdateRequiresUnchangedExistingInstallation(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"store-removed", "bin-removed", "link-removed", "link-modified", "current-changed", "metadata-changed",
-		"owner-changed", "product-corrupt", "identical-replacement", fixtureBeforeActivation, "activated"} {
+	for _, scenario := range []string{
+		"store-removed", "bin-removed", "link-removed", "link-modified", fixtureCurrentChanged, "metadata-changed",
+		"owner-changed", "product-corrupt", "identical-replacement", fixtureBeforeActivation, "activated",
+	} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			paths := pathsFor(t)
@@ -82,7 +89,7 @@ func TestUpdateRequiresUnchangedExistingInstallation(t *testing.T) {
 			case "link-modified":
 				require.NoError(t, os.Remove(filepath.Join(paths.Bin, "microfat-stub")))
 				require.NoError(t, os.WriteFile(filepath.Join(paths.Bin, "microfat-stub"), []byte("unrelated"), 0o755))
-			case "current-changed":
+			case fixtureCurrentChanged:
 				applyFixture(t, paths, "0.3.2")
 			case "metadata-changed":
 				g := first.Generation
@@ -273,12 +280,18 @@ func TestUpdateValidationErrors(t *testing.T) {
 	op, err := openOperation(t.Context(), snapshot)
 	require.NoError(t, err)
 	require.ErrorIs(t, op.checkUpdateSnapshot(Snapshot{}), ErrOwnership)
+	require.ErrorIs(t, op.checkUpdateSnapshotMetadata(Snapshot{}), ErrOwnership)
+	missingFiles := snapshot
+	missingFiles.updateFiles = nil
+	require.ErrorIs(t, op.checkUpdateSnapshotMetadata(missingFiles), ErrChanged)
 	owner := snapshot.Owner()
 	owner.ID = NewID()
 	rewriteJSON(t, filepath.Join(paths.Store, ownerFile), owner)
 	require.ErrorIs(t, op.checkUpdateSnapshot(snapshot), ErrChanged)
+	require.ErrorIs(t, op.checkUpdateSnapshotMetadata(snapshot), ErrChanged)
 	op.close()
 	require.Error(t, op.checkUpdateSnapshot(snapshot))
+	require.Error(t, op.checkUpdateSnapshotMetadata(snapshot))
 	require.NoError(t, os.Remove(filepath.Join(filepath.Dir(physical), "microfat-stub")))
 	_, err = updateFileIdentities(snapshot)
 	require.ErrorIs(t, err, os.ErrNotExist)
@@ -415,4 +428,261 @@ func TestCancellationAtActivationBoundary(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestUpdateBeforeActivationMetadataChecks(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{
+		"identical-replacement", "mode-changed", "extra-hard-link", "mtime-changed", "size-changed", "symlink-replacement",
+		fixtureCurrentChanged, "generation-metadata-changed", "product-removed",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			paths := pathsFor(t)
+			first := applyFixture(t, paths, "0.3.0")
+			physical := installedCLI(t, paths)
+			snapshot, err := InspectUpdate(physical)
+			require.NoError(t, err)
+			next, source := fixture(t, "0.3.1")
+			target := filepath.Join(filepath.Dir(physical), "microfat-stub")
+			result, err := apply(t.Context(), snapshot, next, source, ApplyOptions{}, func(phase string) error {
+				if phase != fixtureBeforeActivation {
+					return nil
+				}
+				switch scenario {
+				case "identical-replacement":
+					data, readErr := os.ReadFile(target)
+					require.NoError(t, readErr)
+					require.NoError(t, os.WriteFile(target+"-new", data, directoryMode))
+					require.NoError(t, os.Rename(target+"-new", target))
+				case "mode-changed":
+					require.NoError(t, os.Chmod(target, 0o750))
+				case "extra-hard-link":
+					require.NoError(t, os.Link(target, filepath.Join(paths.Store, "extra-hardlink")))
+				case "mtime-changed":
+					shifted := time.Now().Add(-2 * time.Hour)
+					require.NoError(t, os.Chtimes(target, shifted, shifted))
+				case "size-changed":
+					require.NoError(t, os.WriteFile(target, []byte("short"), directoryMode))
+				case "symlink-replacement":
+					require.NoError(t, os.Rename(target, target+"-backup"))
+					require.NoError(t, os.Symlink(target+"-backup", target))
+				case fixtureCurrentChanged:
+					nextLink := filepath.Join(paths.Store, "next-current")
+					require.NoError(t, os.Symlink(filepath.Join(generationDir, next.ID), nextLink))
+					require.NoError(t, os.Rename(nextLink, filepath.Join(paths.Store, currentLink)))
+				case "generation-metadata-changed":
+					g := first.Generation
+					g.Version = "0.3.2"
+					rewriteJSON(t, filepath.Join(filepath.Dir(physical), generationFile), g)
+				case "product-removed":
+					require.NoError(t, os.Remove(target))
+				}
+				return nil
+			})
+			require.ErrorIs(t, err, ErrChanged)
+			assert.False(t, result.Activated)
+			activeTarget, linkErr := os.Readlink(filepath.Join(paths.Store, currentLink))
+			require.NoError(t, linkErr)
+			expectedTarget := filepath.Join(generationDir, first.Generation.ID)
+			if scenario == fixtureCurrentChanged {
+				expectedTarget = filepath.Join(generationDir, next.ID)
+			}
+			assert.Equal(t, expectedTarget, activeTarget)
+		})
+	}
+}
+
+func TestUpdateHashPassCounts(t *testing.T) {
+	paths := pathsFor(t)
+	first := applyFixture(t, paths, "0.3.0")
+	physical := installedCLI(t, paths)
+
+	var hashed []string
+	restore := ObserveVerifyFile(func(name string) {
+		hashed = append(hashed, name)
+	})
+	defer restore()
+
+	// 0. Unmanaged and moving-entrypoint observation checks.
+	managed, _, _, err := InspectUpdateObservation("/manual/bin/microfat", "/manual/bin/microfat", false)
+	require.NoError(t, err)
+	assert.False(t, managed)
+	assert.Empty(t, hashed)
+
+	managed, _, _, err = InspectUpdateObservation(filepath.Join(paths.Bin, "microfat"), physical, false)
+	require.ErrorIs(t, err, ErrDiscovery)
+	assert.True(t, managed)
+	assert.Empty(t, hashed)
+
+	// 1. Check/read-only observation (current == running): exactly 1 pass (3 product hashes).
+	managed, observed, checkSnap, err := InspectUpdateObservation(physical, physical, false)
+	require.NoError(t, err)
+	assert.True(t, managed)
+	assert.Equal(t, first.Generation.ID, observed.Running.ID)
+	assert.Equal(t, first.Generation.ID, observed.Current.ID)
+	assert.Nil(t, checkSnap.Owner())
+	assert.Len(t, hashed, len(Products()), "update --check observation must hash each product exactly once")
+
+	// 2. ReadInstallation (current == running): exactly 1 pass (3 product hashes).
+	hashed = nil
+	readObserved, err := ReadInstallation(physical)
+	require.NoError(t, err)
+	assert.Equal(t, first.Generation.ID, readObserved.Current.ID)
+	assert.Len(t, hashed, len(Products()), "ReadInstallation must short-circuit when current == running")
+
+	// 3. Full update (InspectUpdateObservation(captureSnapshot=true) + Apply): exactly 2 passes (6 product hashes).
+	hashed = nil
+	managed, _, updateSnap, err := InspectUpdateObservation(physical, physical, true)
+	require.NoError(t, err)
+	assert.True(t, managed)
+	assert.True(t, updateSnap.updateOnly)
+	assert.Len(t, hashed, len(Products()), "pre-lock update inspection must perform 1 pass")
+
+	next, source := fixture(t, "0.3.1")
+	result, err := Apply(t.Context(), updateSnap, next, source, ApplyOptions{})
+	require.NoError(t, err)
+	assert.True(t, result.Activated)
+	assert.Len(t, hashed, 2*len(Products()), "update must perform exactly 2 passes (1 pre-lock + 1 under-lock)")
+	for _, name := range hashed {
+		assert.Contains(t, name, first.Generation.ID)
+	}
+
+	// 4. ReadInstallation when current != running: 2 passes (1 running + 1 current).
+	hashed = nil
+	staleObserved, err := ReadInstallation(physical)
+	require.NoError(t, err)
+	assert.Equal(t, first.Generation.ID, staleObserved.Running.ID)
+	assert.Equal(t, next.ID, staleObserved.Current.ID)
+	assert.Len(t, hashed, 2*len(Products()))
+
+	// 5. InspectUpdateObservation with captureSnapshot=true when current != running:
+	// strict gate skips Snapshot capture without ErrOwnership/ErrChanged.
+	hashed = nil
+	managed, staleObs, gatedSnap, err := InspectUpdateObservation(physical, physical, true)
+	require.NoError(t, err)
+	assert.True(t, managed)
+	assert.NotEqual(t, staleObs.Running.ID, staleObs.Current.ID)
+	assert.Nil(t, gatedSnap.Owner())
+	assert.False(t, gatedSnap.updateOnly)
+	assert.Len(t, hashed, 2*len(Products()))
+
+	// InspectUpdate still rejects stale running generation.
+	_, err = InspectUpdate(physical)
+	require.ErrorIs(t, err, ErrChanged)
+
+	// 6. Reused generation update path: 1 pre-lock + 1 under-lock (reusableGeneration skips duplicate verifyGeneration).
+	hashed = nil
+	currentPhysical := installedCLI(t, paths)
+	reuseSnap, err := InspectUpdate(currentPhysical)
+	require.NoError(t, err)
+	reused, err := Apply(t.Context(), reuseSnap, next, source, ApplyOptions{})
+	require.NoError(t, err)
+	assert.True(t, reused.Reused)
+	assert.False(t, reused.Activated)
+	assert.Len(t, hashed, 2*len(Products()))
+
+	// 7. Non-updateOnly Apply retains reusableGeneration verifyGeneration (1 pass under lock).
+	hashed = nil
+	plainSnap, err := Inspect(paths)
+	require.NoError(t, err)
+	reusedPlain, err := Apply(t.Context(), plainSnap, next, source, ApplyOptions{})
+	require.NoError(t, err)
+	assert.True(t, reusedPlain.Reused)
+	assert.Len(t, hashed, len(Products()))
+	for _, name := range hashed {
+		assert.True(t, strings.Contains(name, next.ID))
+	}
+}
+
+func TestUpdateMidCheckAndUIDEdges(t *testing.T) {
+	t.Run("sameRelease-mismatch", func(t *testing.T) {
+		paths := pathsFor(t)
+		first := applyFixture(t, paths, "0.3.0")
+		physical := installedCLI(t, paths)
+		calls := 0
+		restore := ObserveVerifyFile(func(string) {
+			calls++
+			if calls == len(Products()) {
+				g := first.Generation
+				g.Version = "0.3.9"
+				rewriteJSON(t, filepath.Join(filepath.Dir(physical), generationFile), g)
+			}
+		})
+		defer restore()
+
+		_, err := ReadInstallation(physical)
+		require.ErrorIs(t, err, ErrChanged)
+	})
+
+	t.Run("selectedTarget-swap-mid-check", func(t *testing.T) {
+		paths := pathsFor(t)
+		first := applyFixture(t, paths, "0.3.0")
+		physical := installedCLI(t, paths)
+		second := applyFixture(t, paths, "0.3.1")
+		swapped := false
+		restore := ObserveVerifyFile(func(name string) {
+			if !swapped && strings.Contains(name, second.Generation.ID) {
+				swapped = true
+				tmp := filepath.Join(paths.Store, "swap-current")
+				require.NoError(t, os.Symlink(filepath.Join(generationDir, first.Generation.ID), tmp))
+				require.NoError(t, os.Rename(tmp, filepath.Join(paths.Store, currentLink)))
+			}
+		})
+		defer restore()
+
+		_, err := ReadInstallation(physical)
+		require.ErrorIs(t, err, ErrChanged)
+		assert.True(t, swapped)
+	})
+
+	t.Run("captureUpdateSnapshot-identities-error", func(t *testing.T) {
+		paths := pathsFor(t)
+		applyFixture(t, paths, "0.3.0")
+		physical := installedCLI(t, paths)
+		removed := false
+		restore := ObserveVerifyFile(func(name string) {
+			if !removed && strings.HasSuffix(name, "microfat-stub-minimal") {
+				removed = true
+				require.NoError(t, os.Remove(filepath.Join(filepath.Dir(physical), "microfat-stub-minimal")))
+			}
+		})
+		defer restore()
+
+		_, _, _, err := InspectUpdateObservation(physical, physical, true)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		assert.True(t, removed)
+	})
+
+	t.Run("captureUpdateSnapshot-closed-root", func(t *testing.T) {
+		paths := pathsFor(t)
+		first := applyFixture(t, paths, "0.3.0")
+		root, err := os.OpenRoot(paths.Store)
+		require.NoError(t, err)
+		require.NoError(t, root.Close())
+
+		_, err = captureUpdateSnapshot(root, nil, Owner{Bin: paths.Bin, Store: paths.Store}, "", first.Generation)
+		require.Error(t, err)
+	})
+
+	t.Run("inspectUpdateForUID-branches", func(t *testing.T) {
+		paths := pathsFor(t)
+		applyFixture(t, paths, "0.3.0")
+		physical := installedCLI(t, paths)
+
+		managed, _, nonOwnerSnap, err := inspectUpdateObservationForUID(physical, physical, true, os.Geteuid()+1)
+		require.NoError(t, err)
+		assert.True(t, managed)
+		assert.Nil(t, nonOwnerSnap.Owner())
+		assert.False(t, nonOwnerSnap.updateOnly)
+
+		_, err = inspectUpdateForUID(physical, os.Geteuid()+1)
+		require.ErrorIs(t, err, ErrOwnership)
+
+		second := applyFixture(t, paths, "0.3.1")
+		corruptPath := filepath.Join(paths.Store, generationDir, second.Generation.ID, "microfat")
+		require.NoError(t, os.WriteFile(corruptPath, []byte("bad"), directoryMode))
+		_, err = InspectUpdate(physical)
+		require.ErrorIs(t, err, ErrCorrupt)
+	})
 }
