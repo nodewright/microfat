@@ -8,9 +8,9 @@ microfat_bootstrap() (
 
     readonly helper_version='0.5.1'
     # renovate: datasource=github-release-attachments depName=sigstore/cosign
-    readonly cosign_amd64='v3.1.6@318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6'
+    readonly cosign_amd64='v3.1.7@51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe'
     # renovate: datasource=github-release-attachments depName=sigstore/cosign
-    readonly cosign_arm64='v3.1.6@bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334'
+    readonly cosign_arm64='v3.1.7@c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977'
     readonly repository='https://github.com/nodewright/microfat'
     readonly issuer='https://token.actions.githubusercontent.com'
     readonly metadata_limit=1048576
