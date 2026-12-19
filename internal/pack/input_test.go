@@ -674,9 +674,11 @@ func TestOpenOwnedVariantRootTOCTOU(t *testing.T) {
 		opts.OwnedVariantDir = dir
 		opts.Variants = map[string]string{"v1": v1}
 
+		oldDir := filepath.Join(work, "replaced-dir-old")
 		_, root, validateErr := validateOwnedVariantsWithUIDCheck(&opts, func(os.FileInfo) error {
-			if rmErr := os.RemoveAll(dir); rmErr != nil {
-				return rmErr
+			// Rename rather than RemoveAll so the original inode remains allocated until t.TempDir cleanup.
+			if rnErr := os.Rename(dir, oldDir); rnErr != nil {
+				return rnErr
 			}
 			if mkErr := os.Mkdir(dir, ownedVariantDirMode); mkErr != nil {
 				return mkErr
@@ -686,5 +688,60 @@ func TestOpenOwnedVariantRootTOCTOU(t *testing.T) {
 		require.Nil(t, root)
 		require.ErrorIs(t, validateErr, ErrVariantNotFound)
 		require.ErrorContains(t, validateErr, "changed while opening")
+	})
+
+	t.Run("mode_changed_before_open_root", func(t *testing.T) {
+		t.Parallel()
+
+		dir := filepath.Join(work, "chmod-dir")
+		require.NoError(t, os.Mkdir(dir, ownedVariantDirMode))
+		require.NoError(t, os.Chmod(dir, ownedVariantDirMode))
+		v1 := filepath.Join(dir, "bin_v1")
+		require.NoError(t, os.WriteFile(v1, []byte("elf"), 0o700))
+
+		opts := DefaultOptions()
+		opts.OwnedVariantDir = dir
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1}
+
+		_, root, validateErr := validateOwnedVariantsWithUIDCheck(&opts, func(os.FileInfo) error {
+			return os.Chmod(dir, 0o755)
+		})
+		if root != nil {
+			_ = root.Close()
+		}
+		require.Nil(t, root)
+		require.ErrorIs(t, validateErr, ErrVariantNotFound)
+		require.ErrorContains(t, validateErr, "must be 0700")
+	})
+
+	t.Run("uid_changed_before_open_root", func(t *testing.T) {
+		t.Parallel()
+
+		dir := filepath.Join(work, "chown-dir")
+		require.NoError(t, os.Mkdir(dir, ownedVariantDirMode))
+		require.NoError(t, os.Chmod(dir, ownedVariantDirMode))
+		v1 := filepath.Join(dir, "bin_v1")
+		require.NoError(t, os.WriteFile(v1, []byte("elf"), 0o700))
+
+		opts := DefaultOptions()
+		opts.OwnedVariantDir = dir
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1}
+
+		var calls int
+		_, root, validateErr := validateOwnedVariantsWithUIDCheck(&opts, func(os.FileInfo) error {
+			calls++
+			if calls > 1 {
+				return errors.New("uid changed before open")
+			}
+			return nil
+		})
+		if root != nil {
+			_ = root.Close()
+		}
+		require.Nil(t, root)
+		require.ErrorIs(t, validateErr, ErrVariantNotFound)
+		require.ErrorContains(t, validateErr, "uid changed before open")
 	})
 }

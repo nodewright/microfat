@@ -247,6 +247,15 @@ func openOwnedVariantRoot(cleanDir string, uidCheck func(os.FileInfo) error) (*o
 		_ = root.Close()
 		return nil, fmt.Errorf("%w: owned variant dir %s changed while opening", ErrVariantNotFound, cleanDir)
 	}
+	if rootInfo.Mode()&os.ModePerm != ownedVariantDirMode {
+		_ = root.Close()
+		return nil, fmt.Errorf("%w: owned variant dir %s mode %04o must be %04o",
+			ErrVariantNotFound, cleanDir, rootInfo.Mode()&os.ModePerm, ownedVariantDirMode)
+	}
+	if err := uidCheck(rootInfo); err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("%w: owned variant dir %s: %w", ErrVariantNotFound, cleanDir, err)
+	}
 
 	return &ownedVariantRoot{
 		dir:  cleanDir,
