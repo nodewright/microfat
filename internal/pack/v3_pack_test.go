@@ -2786,6 +2786,72 @@ func TestV3StreamPackerOwnedDirAndErrorBranches(t *testing.T) {
 		var nilStream *V3StreamPacker
 		require.NoError(t, nilStream.Close())
 
+		// Deterministic budget Acquire cancellation inside readAndIngestVariant:
+		// cancel inside VariantValidator after AddVariant's entry ctx check has passed.
+		tightBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+		holdRel, acqErr := tightBudget.Acquire(t.Context(), testParallelMem128MiB)
+		require.NoError(t, acqErr)
+		budgetCancelCtx, cancelBudget := context.WithCancel(t.Context())
+		budgetCancelOpts := opts
+		budgetCancelOpts.VariantValidator = func(_, _ string) error {
+			cancelBudget()
+			return nil
+		}
+		spBudgetCancel, err := NewV3StreamPackerWithBudget(budgetCancelOpts, tightBudget)
+		require.NoError(t, err)
+		defer func() { _ = spBudgetCancel.Close() }()
+		require.ErrorIs(t, spBudgetCancel.AddVariant(budgetCancelCtx, "v1", v1Path), context.Canceled)
+		holdRel()
+
+		// Peer error recorded during AddVariant before acquiring p.mu to merge.
+		var spPeerErr *V3StreamPacker
+		peerErrOpts := opts
+		peerErrOpts.VariantValidator = func(_, _ string) error {
+			spPeerErr.recordError(errors.New("peer variant failed"))
+			return nil
+		}
+		spPeerErr, err = NewV3StreamPacker(peerErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spPeerErr.Close() }()
+		require.ErrorContains(t, spPeerErr.AddVariant(t.Context(), "v1", v1Path), "peer variant failed")
+
+		// readBoundedFromFile error path inside readAndIngestVariant.
+		closedF, err := os.Open(filepath.Clean(v1Path))
+		require.NoError(t, err)
+		require.NoError(t, closedF.Close())
+		_, err = spFB.readAndIngestVariant(t.Context(), "v1", v1Path, closedF, int64(len("test")))
+		require.ErrorIs(t, err, ErrVariantNotFound)
+
+		// Finish propagates assembleEagerPool error when eager results cache misses.
+		finPoolErrOpts := opts
+		finPoolErrOpts.Variants = map[string]string{"v1": v1Path}
+		spFinPoolErr, err := NewV3StreamPacker(finPoolErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spFinPoolErr.Close() }()
+		require.NoError(t, spFinPoolErr.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spFinPoolErr.eager.Wait())
+		spFinPoolErr.eager.mu.Lock()
+		spFinPoolErr.eager.results = map[v3EagerCompressKey][]byte{}
+		spFinPoolErr.eager.mu.Unlock()
+		spFinPoolErr.state.blocks[0].raw = []byte("test")
+		spFinPoolErr.state.blocks[0].rawSize = uint32(len("test"))
+		spFinPoolErr.state.blocks[0].codecByte = format.V3CodecZstd
+		spFinPoolErr.state.blocks[0].codecImpl = zc
+		spFinPoolErr.state.blocks[0].compLevel = "bad-level"
+		_, err = spFinPoolErr.Finish(t.Context())
+		require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+		// mergeIngestedVariant rejects exceeding format.V3MaxBlocks.
+		fullState := &v3BuildState{
+			blocks:       make([]*v3PendingBlock, format.V3MaxBlocks),
+			blockIdxByID: make(map[v3BlockKey]uint32),
+		}
+		_, err = fullState.mergeIngestedVariant(&v3IngestedVariant{
+			meta:        format.V3VariantMeta{Level: "v1"},
+			localBlocks: []*v3PendingBlock{{sha256: [32]byte{1}, codecByte: format.V3CodecZstd}},
+		})
+		require.ErrorIs(t, err, format.ErrInvalidV3Index)
+
 		// OwnedVariantDir + SkipELFValidation=false catches microarch tier mismatch,
 		// non-OwnedVariantDir VariantValidator & tier errors, and budget cancellation in AddVariant.
 		if _, lookErr := exec.LookPath("go"); lookErr == nil {
