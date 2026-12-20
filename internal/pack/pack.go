@@ -24,6 +24,11 @@ import (
 // Standard permissions and buffer sizes.
 const (
 	defaultFileMode = 0o755
+
+	// Format v3 FastCDC average chunk size bounds and default.
+	V3MinAvgChunkSize     = v3MinChunkFloor                               // 16 KiB
+	V3MaxAvgChunkSize     = int(format.V3MaxBlockRawSize) / v3CDCSizeMult // 2 MiB
+	V3DefaultAvgChunkSize = v3DefaultChunkSize                            // 128 KiB
 )
 
 // Common error definitions.

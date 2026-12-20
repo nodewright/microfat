@@ -41,6 +41,7 @@ const (
 	sourceDateEpochEnv           = pack.SourceDateEpochEnv
 	creationDateUnavailable      = "unavailable"
 	flagNameFormatVersion        = "format-version"
+	flagNameV3ChunkSize          = "v3-chunk-size"
 	flagNamePruneRedundant       = "prune-redundant"
 	flagNamePruneMinUniqueBlocks = "prune-min-unique-blocks"
 	// UTC RFC3339 dates have four-digit years, from 0000 through 9999.
@@ -655,6 +656,13 @@ func explicitFormatVersion(cmd *cobra.Command, version int) int {
 	return 0
 }
 
+func explicitV3ChunkSize(cmd *cobra.Command, size int) int {
+	if cmd.Flags().Changed(flagNameV3ChunkSize) {
+		return size
+	}
+	return 0
+}
+
 func explicitPruneMinUniqueBlocks(cmd *cobra.Command, threshold int) int {
 	if cmd.Flags().Changed(flagNamePruneMinUniqueBlocks) {
 		return threshold
@@ -784,6 +792,9 @@ func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
 	if flags.FormatVersion != 0 {
 		opts.FormatVersion = flags.FormatVersion
 	}
+	if flags.V3ChunkSize != 0 {
+		opts.V3AvgChunkSize = flags.V3ChunkSize
+	}
 	if flags.PruneRedundant {
 		opts.V3PruneRedundant = true
 	}
@@ -810,6 +821,11 @@ func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) erro
 	}
 	if cmd.Flags().Changed(flagNamePruneMinUniqueBlocks) && flags.PruneMinUniqueBlocks <= 0 {
 		return fmt.Errorf("flag --%s must be >= 1 (got %d)", flagNamePruneMinUniqueBlocks, flags.PruneMinUniqueBlocks)
+	}
+	if cmd.Flags().Changed(flagNameV3ChunkSize) &&
+		(flags.V3ChunkSize < pack.V3MinAvgChunkSize || flags.V3ChunkSize > pack.V3MaxAvgChunkSize) {
+		return fmt.Errorf("flag --%s must be between %d and %d bytes (got %d)",
+			flagNameV3ChunkSize, pack.V3MinAvgChunkSize, pack.V3MaxAvgChunkSize, flags.V3ChunkSize)
 	}
 	return nil
 }
@@ -970,7 +986,11 @@ func runDirectPack(
 	opts.V3PruneReportCallback = func(report *pack.V3PruneReport) {
 		pruneReport = report
 	}
+	flags.V3ChunkSize = explicitV3ChunkSize(cmd, flags.V3ChunkSize)
 	applyDirectPackFlags(&opts, flags)
+	if opts.V3AvgChunkSize != 0 && opts.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("--%s is only supported with Format v3 (--%s 3)", flagNameV3ChunkSize, flagNameFormatVersion)
+	}
 	opts.WarnFunc = func(format string, args ...any) {
 		var msg string
 		if len(args) == 0 {
@@ -1000,6 +1020,7 @@ func runDirectPack(
 func manifestBuildOptions(cmd *cobra.Command, flags builder.BuildOptions) builder.BuildOptions {
 	flags.DictSize = explicitDictionarySize(cmd, flags.DictSize)
 	flags.FormatVersion = explicitFormatVersion(cmd, flags.FormatVersion)
+	flags.V3ChunkSize = explicitV3ChunkSize(cmd, flags.V3ChunkSize)
 	flags.PruneMinUniqueBlocks = explicitPruneMinUniqueBlocks(cmd, flags.PruneMinUniqueBlocks)
 	flags.Stdout = cmd.OutOrStdout()
 	flags.Stderr = cmd.ErrOrStderr()
@@ -1025,6 +1046,8 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Target shared Zstandard dictionary size in bytes (default: 112 KB)")
 	cmd.Flags().IntVar(&flags.FormatVersion, flagNameFormatVersion, format.FormatVersionCurrent,
 		"Binary format specification version (2 = compact binary table, 3 = block-deduplicated container; Format v1 was removed in v0.4.0)")
+	cmd.Flags().IntVar(&flags.V3ChunkSize, flagNameV3ChunkSize, pack.V3DefaultAvgChunkSize,
+		"Format v3 FastCDC average chunk size in bytes (16384..2097152, default: 131072)")
 	cmd.Flags().BoolVar(&flags.PruneRedundant, flagNamePruneRedundant, false,
 		"Statically alias higher Format v3 variants with insufficient unique blocks to compatible predecessors")
 	cmd.Flags().IntVar(&flags.PruneMinUniqueBlocks, flagNamePruneMinUniqueBlocks, 0,
