@@ -3447,3 +3447,114 @@ func TestPackV3ParallelIngest_DeterminismAndErrorCleanup(t *testing.T) {
 	require.ErrorIs(t, err, ErrVariantNotFound)
 	require.NotErrorIs(t, err, context.Canceled)
 }
+
+func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
+	t.Parallel()
+
+	// 1. encodeV3Block rejects invalid LZ4 compression level.
+	var scratch bytes.Buffer
+	var zstdScratch []byte
+	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
+	_, err := encodeV3Block(&v3PendingBlock{
+		codecByte: format.V3CodecLZ4,
+		codecImpl: codec.NewLZ4Codec(),
+		compLevel: "bad-lz4-level",
+		rawSize:   4,
+		raw:       []byte("abcd"),
+	}, 0, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true)
+	require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+	// 2. ingestV3VariantFromFile error branches: missing path, cancelled Acquire, truncated file after open.
+	dir := t.TempDir()
+	stubPath := filepath.Join(dir, "stub")
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+	v1Path := filepath.Join(dir, "v1")
+	require.NoError(t, os.WriteFile(v1Path, []byte("V1_DATA"), defaultFileMode))
+
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = filepath.Join(dir, "out.fat")
+	opts.FormatVersion = format.FormatVersion3
+	opts.SkipELFValidation = true
+	opts.Variants = map[string]string{"v1": v1Path, "v2": filepath.Join(dir, "missing")}
+	opts.VariantWorkerLimit = 1
+	_, err = ingestV3VariantsParallel(&opts, []string{"v2", "v1"}, NewMemoryBudgetWithCeiling(0, false))
+	require.ErrorIs(t, err, ErrVariantNotFound)
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var probeScratch, chunkScratch []byte
+	cancelBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+	_, err = ingestV3VariantFromFile(cancelCtx, "v1", v1Path, &opts, cancelBudget, &probeScratch, &chunkScratch)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Trigger readBoundedFromFile size mismatch inside ingestV3VariantFromFile by shrinking file while blocked on Acquire.
+	truncPath := filepath.Join(dir, "trunc")
+	require.NoError(t, os.WriteFile(truncPath, bytes.Repeat([]byte("X"), 64), defaultFileMode))
+	tight := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+	holdRel, acqErr := tight.Acquire(t.Context(), testParallelMem128MiB)
+	require.NoError(t, acqErr)
+	truncErrCh := make(chan error, 1)
+	go func() {
+		var ps, cs []byte
+		_, tErr := ingestV3VariantFromFile(t.Context(), "v1", truncPath, &opts, tight, &ps, &cs)
+		truncErrCh <- tErr
+	}()
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, os.Truncate(truncPath, 0))
+	holdRel()
+	require.ErrorIs(t, <-truncErrCh, ErrVariantNotFound)
+
+	// 3. packV3 direct error branches: trainV3SharedDictionary error and selectV3ProfitableBlocksWithOptions error.
+	dictFailOpts := opts
+	dictFailOpts.Variants = map[string]string{"v1": v1Path}
+	dictFailOpts.EnableDict = true
+	_, err = packV3(&dictFailOpts, []string{"v1"}, 0, nil)
+	require.ErrorContains(t, err, "training shared dictionary")
+
+	spoolFailOpts := opts
+	spoolFailOpts.Variants = map[string]string{"v1": v1Path}
+	spoolFailOpts.MaxSpoolBytes = 1
+	_, err = packV3(&spoolFailOpts, []string{"v1"}, 0, nil)
+	require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+	// 4. v3EagerCompressor detects pre-exceeded spoolTracker at top of runWorker loop.
+	preExceeded := newSpoolBudgetTracker(10)
+	preExceeded.used.Store(20)
+	ecPre := newV3EagerCompressor(NewMemoryBudgetWithCeiling(0, false), 1, v3DeterministicBlockWindowTarget(0), true, preExceeded)
+	defer ecPre.Close()
+	ecPre.Submit([]*v3PendingBlock{{
+		codecByte: format.V3CodecNone,
+		codecImpl: codec.NewNoneCodec(),
+		rawSize:   4,
+		raw:       []byte("abcd"),
+	}})
+	require.ErrorIs(t, ecPre.Wait(), ErrSpoolBudgetExceeded)
+
+	// 5. V3StreamPacker assembleEagerPool fallback spool budget exceeded.
+	spFallbackSpool, err := NewV3StreamPacker(spoolFailOpts)
+	require.NoError(t, err)
+	defer func() { _ = spFallbackSpool.Close() }()
+	spFallbackSpool.state.blocks = []*v3PendingBlock{{
+		codecByte: format.V3CodecNone,
+		codecImpl: codec.NewNoneCodec(),
+		rawSize:   8,
+		raw:       []byte("12345678"),
+	}}
+	_, err = spFallbackSpool.assembleEagerPool()
+	require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+	// 6. Finish(ctx) cancelled in ABIReportCallback under barrierMode reaches post-compression ctx.Err() check.
+	finBarrierCtx, cancelBarrierFin := context.WithCancel(t.Context())
+	barrierOpts := opts
+	barrierOpts.Variants = map[string]string{"v1": v1Path}
+	barrierOpts.DictProfitable = true
+	barrierOpts.ABIReportCallback = func(_ *ArtifactABIReport) { cancelBarrierFin() }
+	spBarrierFin, err := NewV3StreamPacker(barrierOpts)
+	require.NoError(t, err)
+	defer func() { _ = spBarrierFin.Close() }()
+	require.NoError(t, spBarrierFin.AddVariant(t.Context(), "v1", v1Path))
+	_, err = spBarrierFin.Finish(finBarrierCtx)
+	require.ErrorIs(t, err, context.Canceled)
+}

@@ -644,16 +644,12 @@ func v3StratifiedDictSamples(blocks []*v3PendingBlock, targetDictSize int, inclu
 	distributable := sampleBudget - reserve*len(sampleBlocks)
 	remaining := sampleBudget
 	for _, b := range sampleBlocks {
-		if remaining <= 0 {
-			break
-		}
 		share := int((int64(len(b.raw)) * int64(distributable)) / int64(totalRaw))
 		want := min(reserve+share, len(b.raw), remaining)
-		if want <= 0 {
-			continue
+		if want > 0 {
+			remaining -= want
+			samples = appendV3DictChunks(samples, b.raw[:want])
 		}
-		remaining -= want
-		samples = appendV3DictChunks(samples, b.raw[:want])
 	}
 	return samples
 }
@@ -1340,7 +1336,6 @@ func ingestV3VariantsParallel(
 	budget *MemoryBudget,
 ) ([]*v3IngestedVariant, error) {
 	ingested := make([]*v3IngestedVariant, len(levels))
-	errs := make([]error, len(levels))
 	workers := resolveV3IngestWorkers(levels, opts, budget)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1370,8 +1365,7 @@ func ingestV3VariantsParallel(
 				iv, err := ingestV3VariantFromFile(ctx, norm, cleanPath, opts, budget, &probeScratch, &chunkScratch)
 				if err != nil {
 					errMu.Lock()
-					errs[idx] = err
-					if firstErr == nil && !errors.Is(err, context.Canceled) {
+					if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
 						firstErr = err
 					}
 					errMu.Unlock()
@@ -1386,11 +1380,6 @@ func ingestV3VariantsParallel(
 
 	if firstErr != nil {
 		return nil, firstErr
-	}
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
 	}
 	return ingested, nil
 }
@@ -2253,9 +2242,6 @@ func (c *v3EagerCompressor) runWorker() {
 }
 
 func (c *v3EagerCompressor) abort() {
-	if c == nil {
-		return
-	}
 	c.mu.Lock()
 	c.closed = true
 	c.queue = nil

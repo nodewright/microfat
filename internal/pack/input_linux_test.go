@@ -115,11 +115,26 @@ func TestTryReflinkInput_EINTRRetriesAndSyscallConn(t *testing.T) {
 	require.False(t, cloned)
 	require.Greater(t, attempts, 1)
 
-	// 4. Closed descriptor fails cleanly through SyscallConn/Control.
-	closedDst, err := os.Create(filepath.Join(dir, "closed"))
+	// 4. Nil or closed descriptors fail cleanly through SyscallConn/Control.
+	cloned, err = tryReflinkInput(nil, src)
+	require.ErrorIs(t, err, os.ErrInvalid)
+	require.False(t, cloned)
+
+	cloned, err = tryReflinkInput(dst, nil)
+	require.ErrorIs(t, err, os.ErrInvalid)
+	require.False(t, cloned)
+
+	closedDst, err := os.Create(filepath.Join(dir, "closed-dst"))
 	require.NoError(t, err)
 	require.NoError(t, closedDst.Close())
 	cloned, err = tryReflinkInput(closedDst, src)
+	require.Error(t, err)
+	require.False(t, cloned)
+
+	closedSrc, err := os.Open(srcPath)
+	require.NoError(t, err)
+	require.NoError(t, closedSrc.Close())
+	cloned, err = tryReflinkInput(dst, closedSrc)
 	require.Error(t, err)
 	require.False(t, cloned)
 }

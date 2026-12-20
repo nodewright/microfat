@@ -761,6 +761,20 @@ func TestMergeCompressionOverrides(t *testing.T) {
 	require.Equal(t, "standard", l)
 }
 
+type failAfterNCallsWriter struct {
+	failAt int
+	calls  int
+	buf    bytes.Buffer
+}
+
+func (f *failAfterNCallsWriter) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls >= f.failAt {
+		return 0, errors.New("simulated delayed write error")
+	}
+	return f.buf.Write(p)
+}
+
 func TestLZ4BlockEncoder_ReuseAndErrorRecovery(t *testing.T) {
 	t.Parallel()
 
@@ -784,6 +798,8 @@ func TestLZ4BlockEncoder_ReuseAndErrorRecovery(t *testing.T) {
 
 			// Inject a write error to move underlying writer into errorState, then verify Reset recovers cleanly.
 			require.Error(t, enc.Encode(&errWriter{}, payloadA))
+			// Also fail during Close (after header write succeeds) to verify Close error propagation and recovery.
+			require.Error(t, enc.Encode(&failAfterNCallsWriter{failAt: 2}, payloadB))
 
 			var bufA, bufB, expectedA bytes.Buffer
 			require.NoError(t, enc.Encode(&bufA, payloadA))

@@ -16,9 +16,6 @@ const maxReflinkEINTRRetries = 64
 var ioctlFileClone = unix.IoctlFileClone
 
 func tryReflinkInput(output, input *os.File) (bool, error) {
-	if output == nil || input == nil {
-		return false, errors.New("nil file for reflink")
-	}
 	rawOut, err := output.SyscallConn()
 	if err != nil {
 		return false, err
