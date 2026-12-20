@@ -85,6 +85,7 @@
           "ACCESSIBILITY.md" "/reference/accessibility"
           "docs/benchmarks/README.md" "/benchmarks/suite"
           "docs/benchmarks/v050-paired-results.md" "/benchmarks/v050-paired-results"
+          "docs/benchmarks/v060-paired-results.md" "/benchmarks/v060-paired-results"
           "docs/benchmarks/methodology.md" "/benchmarks/methodology"
           "docs/benchmarks/parallel-pack.md" "/benchmarks/parallel-pack"
           "docs/benchmarks/parallel-pack-results.md" "/benchmarks/parallel-pack-results"
@@ -132,7 +133,7 @@
             {{- $dest = printf "%s%s%s" .RelPermalink $query $fragment -}}
             {{- $resolved = true -}}
           {{- end -}}
-        {{- else if hasPrefix $repoTarget "docs/benchmarks/v050-paired-47335809560/" -}}
+        {{- else if or (hasPrefix $repoTarget "docs/benchmarks/v050-paired-47335809560/") (hasPrefix $repoTarget "docs/benchmarks/v060-paired-50558737739/") -}}
           {{- $staticSubpath := printf "data/benchmarks/%s" (strings.TrimPrefix "docs/benchmarks/" $repoTarget) -}}
           {{- $dest = printf "%s%s%s" (relURL $staticSubpath) $query $fragment -}}
           {{- $resolved = true -}}

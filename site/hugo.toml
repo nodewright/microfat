@@ -134,6 +134,10 @@ enableRobotsTXT = true
     target = "content/benchmarks/v050-paired-results.md"
 
   [[module.mounts]]
+    source = "../docs/benchmarks/v060-paired-results.md"
+    target = "content/benchmarks/v060-paired-results.md"
+
+  [[module.mounts]]
     source = "../docs/benchmarks/methodology.md"
     target = "content/benchmarks/methodology.md"
 
@@ -226,6 +230,10 @@ enableRobotsTXT = true
   [[module.mounts]]
     source = "../docs/benchmarks/v050-paired-47335809560"
     target = "static/data/benchmarks/v050-paired-47335809560"
+
+  [[module.mounts]]
+    source = "../docs/benchmarks/v060-paired-50558737739"
+    target = "static/data/benchmarks/v060-paired-50558737739"
 
   [[module.mounts]]
     source = "../.work/site-vendor"
@@ -404,6 +412,12 @@ enableRobotsTXT = true
   linkTitle = "v0.5.0 Paired Results"
   [cascade.target]
     path = "/benchmarks/v050-paired-results"
+
+[[cascade]]
+  weight = 25
+  linkTitle = "v0.6.0 Paired Results"
+  [cascade.target]
+    path = "/benchmarks/v060-paired-results"
 
 [[cascade]]
   weight = 30
