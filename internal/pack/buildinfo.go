@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -148,8 +149,28 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 	variants := make([]VariantBuildInfo, 0, len(idx.Variants))
 	var payloadBuf bytes.Buffer
 	hashBuf := make([]byte, buildInfoHashBufBytes)
+
+	var v3Cache *format.V3VariantCache
+	var seenV3 map[[format.HashLen]byte]cachedV3BuildInfo
+	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+		v3Cache, err = format.NewV3VariantCache(r, idx.V3, dictBytes, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer v3Cache.Close()
+		seenV3 = make(map[[format.HashLen]byte]cachedV3BuildInfo, len(idx.V3.Variants))
+	}
+
 	for _, entry := range idx.Variants {
-		vb, inspectErr := inspectSingleVariantBuildInfo(r, totalSize, idx, entry, dictBytes, &payloadBuf, hashBuf)
+		var (
+			vb         VariantBuildInfo
+			inspectErr error
+		)
+		if v3Cache != nil {
+			vb, inspectErr = inspectSingleV3VariantBuildInfo(idx.V3, entry, v3Cache, seenV3, &payloadBuf)
+		} else {
+			vb, inspectErr = inspectSingleVariantBuildInfo(r, totalSize, idx, entry, dictBytes, &payloadBuf, hashBuf)
+		}
 		if inspectErr != nil {
 			return nil, inspectErr
 		}
@@ -164,6 +185,106 @@ func inspectBuildInfoFromIndex(r io.ReaderAt, totalSize int64, idx *format.Index
 		DependencyDrift: drift,
 		HasDrift:        len(drift) > 0,
 	}, nil
+}
+
+type cachedV3BuildInfo struct {
+	info             VariantBuildInfo
+	uncompressedSize uint64
+	filtered         bool
+	extents          []format.V3Extent
+}
+
+func inspectSingleV3VariantBuildInfo(
+	v3 *format.V3Index,
+	entry format.VariantEntry,
+	v3Cache *format.V3VariantCache,
+	seen map[[format.HashLen]byte]cachedV3BuildInfo,
+	payloadBuf *bytes.Buffer,
+) (VariantBuildInfo, error) {
+	if !format.ValidateChecksum(entry.SHA256) {
+		return VariantBuildInfo{}, fmt.Errorf("%w: invalid checksum for variant %s", format.ErrInvalidChecksum, entry.Level)
+	}
+	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: invalid uncompressed size %d for variant %s",
+			format.ErrPayloadTooLarge, entry.UncompressedSize, entry.Level)
+	}
+	v3Var, found := v3.FindVariant(entry.Level)
+	if !found {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %q not found", format.ErrInvalidVariant, entry.Level)
+	}
+	if uint64(entry.UncompressedSize) != v3Var.UncompressedSize {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %s size %d != v3 size %d",
+			ErrSizeMismatch, entry.Level, entry.UncompressedSize, v3Var.UncompressedSize)
+	}
+	expectedV3Hex := hex.EncodeToString(v3Var.OrigSHA256[:])
+	if !strings.EqualFold(entry.SHA256, expectedV3Hex) {
+		return VariantBuildInfo{}, fmt.Errorf("%w: variant %s expected %s, got %s",
+			ErrChecksumMismatch, entry.Level, strings.ToLower(entry.SHA256), expectedV3Hex)
+	}
+
+	if prev, ok := seen[v3Var.OrigSHA256]; ok &&
+		prev.uncompressedSize == v3Var.UncompressedSize &&
+		prev.filtered == v3Var.Filtered &&
+		slices.Equal(prev.extents, v3Var.Extents) {
+		if err := v3Cache.SkipVariant(entry.Level); err != nil {
+			return VariantBuildInfo{}, err
+		}
+		return cloneVariantBuildInfo(prev.info, entry.Level, strings.ToLower(entry.SHA256)), nil
+	}
+
+	var vb VariantBuildInfo
+	if entry.UncompressedSize > buildInfoInlineThresholdBytes {
+		var err error
+		vb, err = inspectSpooledV3VariantBuildInfo(v3Cache, entry)
+		if err != nil {
+			return VariantBuildInfo{}, err
+		}
+	} else {
+		payloadBuf.Reset()
+		if err := v3Cache.ReconstructVariant(entry.Level, payloadBuf); err != nil {
+			return VariantBuildInfo{}, err
+		}
+		vb = inspectVariantPayloadBuildInfoReader(entry, bytes.NewReader(payloadBuf.Bytes()))
+	}
+
+	seen[v3Var.OrigSHA256] = cachedV3BuildInfo{
+		info:             vb,
+		uncompressedSize: v3Var.UncompressedSize,
+		filtered:         v3Var.Filtered,
+		extents:          v3Var.Extents,
+	}
+	return vb, nil
+}
+
+func inspectSpooledV3VariantBuildInfo(v3Cache *format.V3VariantCache, entry format.VariantEntry) (VariantBuildInfo, error) {
+	tmpFile, err := os.CreateTemp("", "microfat-buildinfo-*")
+	if err != nil {
+		return VariantBuildInfo{}, fmt.Errorf("creating buildinfo spool file for variant %s: %w", entry.Level, err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Truncate(0)
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err := v3Cache.ReconstructVariant(entry.Level, tmpFile); err != nil {
+		return VariantBuildInfo{}, err
+	}
+	return inspectVariantPayloadBuildInfoReader(entry, tmpFile), nil
+}
+
+func cloneVariantBuildInfo(src VariantBuildInfo, level, sha256Hex string) VariantBuildInfo {
+	dst := src
+	dst.Level = level
+	dst.SHA256 = sha256Hex
+	if src.Settings != nil {
+		dst.Settings = maps.Clone(src.Settings)
+	}
+	if src.Deps != nil {
+		dst.Deps = slices.Clone(src.Deps)
+	}
+	return dst
 }
 
 func inspectSingleVariantBuildInfo(
