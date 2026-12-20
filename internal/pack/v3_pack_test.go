@@ -2113,3 +2113,917 @@ func TestPackV3ContributionsAndPruneRedundant(t *testing.T) {
 		assert.Empty(t, noPredRep.Aliased)
 	})
 }
+
+func TestPackV3AvgChunkSizeConstantsAndClamping(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, 16384, V3MinAvgChunkSize)
+	assert.Equal(t, 2097152, V3MaxAvgChunkSize)
+	assert.Equal(t, 131072, V3DefaultAvgChunkSize)
+
+	minDefault, maxDefault, maskSDefault, maskLDefault := v3FastCDCMasks(0)
+	minExplicit, maxExplicit, maskSExplicit, maskLExplicit := v3FastCDCMasks(V3DefaultAvgChunkSize)
+	assert.Equal(t, minExplicit, minDefault)
+	assert.Equal(t, maxExplicit, maxDefault)
+	assert.Equal(t, maskSExplicit, maskSDefault)
+	assert.Equal(t, maskLExplicit, maskLDefault)
+
+	minClamp, maxClamp, maskSClamp, maskLClamp := v3FastCDCMasks(int(format.V3MaxBlockRawSize))
+	minMax, maxMax, maskSMax, maskLMax := v3FastCDCMasks(V3MaxAvgChunkSize)
+	assert.Equal(t, minMax, minClamp)
+	assert.Equal(t, maxMax, maxClamp)
+	assert.Equal(t, maskSMax, maskSClamp)
+	assert.Equal(t, maskLMax, maskLClamp)
+}
+
+func TestMemoryBudgetCoordinationAndEnvelopes(t *testing.T) {
+	t.Run("effective_cpu_and_memory_ceiling_hooks", func(t *testing.T) {
+		installPackResourceHooks(
+			t, testParallelWorkersEight,
+			cgroup.Limits{
+				CPUs:                      3,
+				MemoryLimitBytes:          testParallelMem256MiB,
+				EffectiveMemoryLimitBytes: testParallelMem256MiB,
+				MemoryLimitFinite:         true,
+			},
+			nil, testParallelMem512MiB, testParallelMem2GiB, true,
+		)
+		assert.Equal(t, 3, EffectiveCPUBudget())
+		ceil, ok := EffectiveMemoryCeiling()
+		assert.True(t, ok)
+		assert.Equal(t, testParallelMem256MiB, ceil)
+
+		b := NewMemoryBudget()
+		assert.True(t, b.HasCeiling())
+		assert.Equal(t, testParallelMem256MiB, b.CeilingBytes())
+		wantBudget := (testParallelMem256MiB/packUsableMemoryDenominator)*packUsableMemoryNumerator - packBaseMemoryReserveBytes
+		assert.Equal(t, wantBudget, b.WorkerBudgetBytes())
+		assert.Zero(t, b.InUseBytes())
+		assert.Zero(t, b.PeakUsedBytes())
+		assert.Equal(t, 1, b.MaxWorkersForCost(4, 128*packMebiByte))
+		assert.Equal(t, 4, b.MaxWorkersForCost(4, 16*packMebiByte))
+	})
+
+	t.Run("nil_unbounded_and_zero_cost_guards", func(t *testing.T) {
+		t.Parallel()
+		var nilBudget *MemoryBudget
+		assert.False(t, nilBudget.HasCeiling())
+		assert.Zero(t, nilBudget.CeilingBytes())
+		assert.Zero(t, nilBudget.WorkerBudgetBytes())
+		assert.Zero(t, nilBudget.InUseBytes())
+		assert.Zero(t, nilBudget.PeakUsedBytes())
+		assert.Equal(t, 3, nilBudget.MaxWorkersForCost(3, 128*packMebiByte))
+		rel, err := nilBudget.Acquire(t.Context(), 128*packMebiByte)
+		require.NoError(t, err)
+		rel()
+
+		unbounded := NewMemoryBudgetWithCeiling(0, false)
+		assert.False(t, unbounded.HasCeiling())
+		rel2, err := unbounded.Acquire(t.Context(), 128*packMebiByte)
+		require.NoError(t, err)
+		rel2()
+
+		tiny := NewMemoryBudgetWithCeiling(testParallelMem64MiB, true)
+		assert.Zero(t, tiny.WorkerBudgetBytes())
+		assert.Equal(t, 1, tiny.MaxWorkersForCost(4, packMebiByte))
+		relZero, err := tiny.Acquire(t.Context(), 0)
+		require.NoError(t, err)
+		relZero()
+	})
+
+	t.Run("bounds_cmd_link_and_v3_workers_under_128_256_512_mib_without_deadlock", func(t *testing.T) {
+		t.Parallel()
+		const (
+			goBuildCost  = 128 * packMebiByte
+			v3IngestCost = 32 * packMebiByte
+			v3WorkerCost = 16 * packMebiByte
+			buildJobs    = 4
+			v3WorkerJobs = 4
+		)
+
+		runStress := func(ceilingMiB int64) (peakBytes int64, maxActiveBuilds int32) {
+			budget := NewMemoryBudgetWithCeiling(ceilingMiB*packMebiByte, true)
+			var (
+				activeBuilds atomic.Int32
+				maxBuilds    atomic.Int32
+				wg           sync.WaitGroup
+			)
+			recordMax := func(cur int32) {
+				for {
+					prev := maxBuilds.Load()
+					if cur <= prev || maxBuilds.CompareAndSwap(prev, cur) {
+						return
+					}
+				}
+			}
+
+			for range buildJobs {
+				wg.Go(func() {
+					rel, err := budget.Acquire(t.Context(), goBuildCost)
+					require.NoError(t, err)
+					cur := activeBuilds.Add(1)
+					recordMax(cur)
+					// Also test nested/overlapping v3 worker requests while build holds budget.
+					activeBuilds.Add(-1)
+					rel()
+					rel() // idempotent second release must be safe
+				})
+			}
+			for i := range v3WorkerJobs {
+				cost := v3WorkerCost
+				if i%2 == 0 {
+					cost = v3IngestCost
+				}
+				wg.Go(func() {
+					rel, err := budget.Acquire(t.Context(), cost)
+					require.NoError(t, err)
+					rel()
+				})
+			}
+			wg.Wait()
+			assert.Zero(t, budget.InUseBytes())
+			return budget.PeakUsedBytes(), maxBuilds.Load()
+		}
+
+		// 128 MiB: workerBudget (~44.8 MiB) < 128 MiB -> single admission at a time, zero deadlock.
+		peak128, builds128 := runStress(128)
+		assert.Equal(t, int32(1), builds128)
+		assert.LessOrEqual(t, peak128, goBuildCost)
+
+		// 256 MiB: workerBudget (~153.6 MiB) allows 1x128 MiB build + 1x16 MiB v3 worker, never 2 builds.
+		peak256, builds256 := runStress(256)
+		assert.Equal(t, int32(1), builds256)
+		assert.LessOrEqual(t, peak256, int64(256)*packMebiByte)
+
+		// 512 MiB: workerBudget (~371.2 MiB) allows at most 2x128 MiB builds concurrently.
+		peak512, builds512 := runStress(512)
+		assert.LessOrEqual(t, builds512, int32(2))
+		assert.LessOrEqual(t, peak512, int64(512)*packMebiByte)
+	})
+
+	t.Run("overlap_enforcement_and_context_cancellation", func(t *testing.T) {
+		t.Parallel()
+		const goBuildCost = 128 * packMebiByte
+
+		// Under 256 MiB ceiling (budget ~153.6 MiB):
+		// Holder holds 128 MiB. A 16 MiB v3 worker fits (144 <= 153.6), while a 2nd 128 MiB build blocks and cancels cleanly.
+		budget256 := NewMemoryBudgetWithCeiling(testParallelMem256MiB, true)
+		relBuild, err := budget256.Acquire(t.Context(), goBuildCost)
+		require.NoError(t, err)
+
+		relV3, err := budget256.Acquire(t.Context(), 16*packMebiByte)
+		require.NoError(t, err)
+		assert.Equal(t, goBuildCost+16*packMebiByte, budget256.InUseBytes())
+		relV3()
+
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, acqErr := budget256.Acquire(waitCtx, goBuildCost)
+			errCh <- acqErr
+		}()
+		<-started
+		cancelWait()
+		require.ErrorIs(t, <-errCh, context.Canceled)
+
+		// Pre-cancelled context fails immediately.
+		_, preErr := budget256.Acquire(waitCtx, 1024)
+		require.ErrorIs(t, preErr, context.Canceled)
+		relBuild()
+		assert.Zero(t, budget256.InUseBytes())
+	})
+}
+
+func TestV3StreamPackerBitIdenticalWithSequentialPack(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go toolchain not available")
+	}
+
+	t.Setenv(SourceDateEpochEnv, "1787884200")
+	epochPtr, err := ParseSourceDateEpoch()
+	require.NoError(t, err)
+	require.NotNil(t, epochPtr)
+	require.Equal(t, int64(1787884200), *epochPtr)
+
+	modDir := setupTinyGoFixtureModule(t)
+	elfDir := t.TempDir()
+	stubPath := filepath.Join(elfDir, "stub")
+	v1Path := filepath.Join(elfDir, "v1")
+	v2Path := filepath.Join(elfDir, "v2")
+	v3Path := filepath.Join(elfDir, "v3")
+	v4Path := filepath.Join(elfDir, "v4")
+
+	compileRealGoVariantELF(t, modDir, v1Path, microarch.ArchAMD64, "GOAMD64", "v1", true)
+	compileRealGoVariantELF(t, modDir, v2Path, microarch.ArchAMD64, "GOAMD64", "v2", true)
+	compileRealGoVariantELF(t, modDir, v3Path, microarch.ArchAMD64, "GOAMD64", "v3", true)
+	compileRealGoVariantELF(t, modDir, v4Path, microarch.ArchAMD64, "GOAMD64", "v4", true)
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB-V3"), defaultFileMode))
+
+	// Make variants deterministically rich enough for dict training & pruning tests.
+	variants := map[string]string{
+		"v1": v1Path,
+		"v2": v2Path,
+		"v3": v3Path,
+		"v4": v4Path,
+	}
+
+	modes := []struct {
+		name               string
+		profile            string
+		enableDict         bool
+		dictProfitable     bool
+		pruneRedundant     bool
+		pruneMinUnique     int
+		variantCompression map[string]VariantCompressionOptions
+	}{
+		{
+			name:    "eager_balanced",
+			profile: codec.ProfileBalanced,
+		},
+		{
+			name:    "eager_latency",
+			profile: codec.ProfileLatency,
+		},
+		{
+			name:    "eager_mixed_variant_compression",
+			profile: codec.ProfileBalanced,
+			variantCompression: map[string]VariantCompressionOptions{
+				"v1": {Compression: codec.AlgorithmNone},
+				"v2": {Compression: codec.AlgorithmZstd, Level: testCompressionFastest},
+				"v3": {Compression: codec.AlgorithmZstd, Level: compressionBest},
+				"v4": {Compression: codec.AlgorithmLZ4},
+			},
+		},
+		{
+			name:       "barrier_enable_dict",
+			profile:    codec.ProfileBalanced,
+			enableDict: true,
+		},
+		{
+			name:           "barrier_dict_profitable_size",
+			profile:        codec.ProfileSize,
+			dictProfitable: true,
+		},
+		{
+			name:           "barrier_prune_redundant",
+			profile:        codec.ProfileBalanced,
+			pruneRedundant: true,
+			pruneMinUnique: 10000,
+		},
+	}
+
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := t.TempDir()
+			seqPath := filepath.Join(outDir, "seq.fat")
+			var seqPruneRep *V3PruneReport
+			var seqABIRep *ArtifactABIReport
+
+			seqOpts := DefaultOptions()
+			seqOpts.StubPath = stubPath
+			seqOpts.OutputPath = seqPath
+			seqOpts.TargetOS = testOSLinux
+			seqOpts.TargetArch = microarch.ArchAMD64
+			seqOpts.Variants = variants
+			seqOpts.FormatVersion = format.FormatVersion3
+			seqOpts.Profile = tc.profile
+			seqOpts.EnableDict = tc.enableDict
+			seqOpts.DictProfitable = tc.dictProfitable
+			seqOpts.DictSize = 8 * 1024
+			seqOpts.V3PruneRedundant = tc.pruneRedundant
+			seqOpts.V3PruneMinUniqueBlocks = tc.pruneMinUnique
+			seqOpts.VariantCompression = tc.variantCompression
+			seqOpts.VariantWorkerLimit = 1
+			seqOpts.CreatedUnix = epochPtr
+			seqOpts.SkipELFValidation = true // stub is synthetic bytes; variant ELFs are real Go binaries
+			seqOpts.ABIReportCallback = func(r *ArtifactABIReport) { seqABIRep = r }
+			seqOpts.V3PruneReportCallback = func(r *V3PruneReport) { seqPruneRep = r }
+
+			_, err := Pack(seqOpts)
+			require.NoError(t, err)
+			seqBytes, err := os.ReadFile(seqPath)
+			require.NoError(t, err)
+			seqSum := sha256.Sum256(seqBytes)
+
+			for _, env := range []struct {
+				name   string
+				budget *MemoryBudget
+			}{
+				{name: "128MiB", budget: NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)},
+				{name: "256MiB", budget: NewMemoryBudgetWithCeiling(testParallelMem256MiB, true)},
+				{name: "512MiB", budget: NewMemoryBudgetWithCeiling(testParallelMem512MiB, true)},
+				{name: "unbounded", budget: NewMemoryBudgetWithCeiling(0, false)},
+			} {
+				t.Run(env.name, func(t *testing.T) {
+					streamPath := filepath.Join(outDir, "stream-"+env.name+".fat")
+					var streamPruneRep *V3PruneReport
+					var streamABIRep *ArtifactABIReport
+					var workersReported int
+
+					streamOpts := seqOpts
+					streamOpts.OutputPath = streamPath
+					streamOpts.VariantWorkerLimit = 4
+					streamOpts.ABIReportCallback = func(r *ArtifactABIReport) { streamABIRep = r }
+					streamOpts.V3PruneReportCallback = func(r *V3PruneReport) { streamPruneRep = r }
+					streamOpts.VariantWorkers = func(w int) { workersReported = w }
+
+					sp, err := NewV3StreamPackerWithBudget(streamOpts, env.budget)
+					require.NoError(t, err)
+					defer func() { _ = sp.Close() }()
+
+					// Add variants concurrently in reverse rank order (v4, v2, v3, v1) to exercise out-of-order ingestion.
+					var wg sync.WaitGroup
+					errCh := make(chan error, len(variants))
+					for _, lvl := range []string{"v4", "v2", "v3", "v1"} {
+						p := variants[lvl]
+						wg.Go(func() {
+							errCh <- sp.AddVariant(t.Context(), lvl, p)
+						})
+					}
+					wg.Wait()
+					close(errCh)
+					for addErr := range errCh {
+						require.NoError(t, addErr)
+					}
+
+					_, err = sp.Finish(t.Context())
+					require.NoError(t, err)
+					assert.Positive(t, workersReported)
+					require.NotNil(t, streamABIRep)
+					assert.Equal(t, seqABIRep.Status, streamABIRep.Status)
+					assert.Equal(t, seqABIRep.Consistent, streamABIRep.Consistent)
+					require.Len(t, streamABIRep.Variants, len(seqABIRep.Variants))
+					for i := range seqABIRep.Variants {
+						assert.Equal(t, seqABIRep.Variants[i].Level, streamABIRep.Variants[i].Level)
+						assert.Equal(t, seqABIRep.Variants[i].Completeness, streamABIRep.Variants[i].Completeness)
+					}
+					assert.Equal(t, seqPruneRep, streamPruneRep)
+
+					streamBytes, err := os.ReadFile(streamPath)
+					require.NoError(t, err)
+					streamSum := sha256.Sum256(streamBytes)
+					assert.Equal(t, hex.EncodeToString(seqSum[:]), hex.EncodeToString(streamSum[:]),
+						"streamed Format v3 output must be bit-identical to sequential Pack")
+
+					_, verResults, err := VerifyBinary(bytes.NewReader(streamBytes), int64(len(streamBytes)))
+					require.NoError(t, err)
+					require.Len(t, verResults, len(variants))
+					for _, vr := range verResults {
+						assert.True(t, vr.Valid)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestV3StreamPackerOwnedDirAndErrorBranches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("owned_variant_dir_and_mixed_codec_fallback", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		ownedDir := filepath.Join(work, "owned")
+		require.NoError(t, os.MkdirAll(ownedDir, 0o700))
+
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+
+		sharedPayload := bytes.Repeat([]byte("shared_block_content_for_mixed_override_"), 2048)
+		v1Unique := bytes.Repeat([]byte("unique_v1_payload_content_0123456789abc_"), 2048)
+		v1Path := filepath.Join(ownedDir, "bin_v1")
+		v2Path := filepath.Join(ownedDir, "bin_v2")
+		v3Path := filepath.Join(ownedDir, "bin_v3")
+		require.NoError(t, os.WriteFile(v1Path, v1Unique, 0o700))
+		require.NoError(t, os.WriteFile(v2Path, sharedPayload, 0o700))
+		require.NoError(t, os.WriteFile(v3Path, sharedPayload, 0o700))
+
+		outPath := filepath.Join(work, "owned.fat")
+		epoch := int64(1787884200)
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = outPath
+		opts.FormatVersion = format.FormatVersion3
+		opts.OwnedVariantDir = ownedDir
+		opts.SkipELFValidation = true
+		opts.CreatedUnix = &epoch
+		opts.Variants = map[string]string{"v1": v1Path, "v2": v2Path, "v3": v3Path}
+		// Force v2 and v3 to share identical block content with different Zstd levels;
+		// adding v3 before v2 exercises fallback encoding in assembleEagerPool when canonical v2 wins.
+		opts.VariantCompression = map[string]VariantCompressionOptions{
+			"v1": {Compression: codec.AlgorithmZstd, Level: testCompressionFastest},
+			"v2": {Compression: codec.AlgorithmZstd, Level: testCompressionFastest},
+			"v3": {Compression: codec.AlgorithmZstd, Level: compressionBest},
+		}
+		var validatorCalls atomic.Int32
+		opts.VariantValidator = func(_, _ string) error {
+			validatorCalls.Add(1)
+			return nil
+		}
+
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+
+		require.NoError(t, sp.AddVariant(t.Context(), "v3", v3Path))
+		require.NoError(t, sp.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, sp.AddVariant(t.Context(), "v2", v2Path))
+		_, err = sp.Finish(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(3), validatorCalls.Load())
+
+		// Compare against sequential Pack with identical options.
+		seqOpts := opts
+		seqOpts.OutputPath = filepath.Join(work, "owned-seq.fat")
+		seqOpts.VariantWorkerLimit = 1
+		_, err = Pack(seqOpts)
+		require.NoError(t, err)
+		gotBytes, err := os.ReadFile(outPath)
+		require.NoError(t, err)
+		wantBytes, err := os.ReadFile(seqOpts.OutputPath)
+		require.NoError(t, err)
+		assert.Equal(t, wantBytes, gotBytes)
+	})
+
+	t.Run("validation_and_lifecycle_error_branches", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "stub")
+		v1Path := filepath.Join(work, "v1")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+		require.NoError(t, os.WriteFile(v1Path, []byte("PAYLOAD_V1"), defaultFileMode))
+
+		// Wrong format version
+		badVer := DefaultOptions()
+		badVer.StubPath = stubPath
+		badVer.OutputPath = filepath.Join(work, "badver.fat")
+		badVer.Variants = map[string]string{"v1": v1Path}
+		_, err := NewV3StreamPacker(badVer)
+		require.ErrorIs(t, err, format.ErrUnsupportedVersion)
+
+		// Invalid options (missing output)
+		badOpts := badVer
+		badOpts.FormatVersion = format.FormatVersion3
+		badOpts.OutputPath = ""
+		_, err = NewV3StreamPacker(badOpts)
+		require.Error(t, err)
+
+		// Missing stub
+		badStub := badVer
+		badStub.FormatVersion = format.FormatVersion3
+		badStub.StubPath = filepath.Join(work, "missing-stub")
+		_, err = NewV3StreamPacker(badStub)
+		require.ErrorIs(t, err, ErrStubMissing)
+
+		// Bad OwnedVariantDir (non-0700)
+		badOwnedDir := filepath.Join(work, "bad-owned")
+		require.NoError(t, os.MkdirAll(badOwnedDir, 0o755))
+		require.NoError(t, os.Chmod(badOwnedDir, 0o755))
+		badOwned := badVer
+		badOwned.FormatVersion = format.FormatVersion3
+		badOwned.SkipELFValidation = true
+		badOwned.OwnedVariantDir = badOwnedDir
+		_, err = NewV3StreamPacker(badOwned)
+		require.ErrorIs(t, err, ErrVariantNotFound)
+
+		// Lifecycle errors: unknown variant, duplicate variant, incomplete Finish, Add/Finish after Close
+		opts := badVer
+		opts.FormatVersion = format.FormatVersion3
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1Path, "v2": v1Path}
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+
+		require.ErrorIs(t, sp.AddVariant(t.Context(), "v4", v1Path), ErrInvalidVariant)
+		_, err = sp.Finish(t.Context())
+		require.ErrorContains(t, err, "incomplete v3 stream")
+
+		// Once Finish failed on incomplete stream, calling Finish again errors as already finished.
+		_, err = sp.Finish(t.Context())
+		require.ErrorContains(t, err, "already finished")
+		require.ErrorContains(t, sp.AddVariant(t.Context(), "v1", v1Path), "already finished")
+		require.NoError(t, sp.Close())
+		require.NoError(t, sp.Close()) // idempotent close
+
+		// Duplicate variant and cancelled context
+		sp2, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp2.Close() }()
+
+		require.NoError(t, sp2.AddVariant(t.Context(), "v1", v1Path))
+		require.ErrorIs(t, sp2.AddVariant(t.Context(), "v1", v1Path), ErrDuplicateVariant)
+
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, sp2.AddVariant(cancelCtx, "v2", v1Path), context.Canceled)
+		_, err = sp2.Finish(cancelCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		_, err = sp2.Finish(t.Context())
+		require.ErrorIs(t, err, ErrDuplicateVariant)
+
+		// Close before Finish
+		sp3, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		require.NoError(t, sp3.Close())
+		_, err = sp3.Finish(t.Context())
+		require.ErrorContains(t, err, "closed")
+	})
+
+	t.Run("real_elf_stub_and_variant_validation_errors", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath, variants := netPositiveVariantSet(t)
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(work, "val.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.Variants = variants
+
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+
+		// Missing variant path fails snapshot
+		err = sp.AddVariant(t.Context(), "v1", filepath.Join(work, "missing"))
+		require.ErrorIs(t, err, ErrVariantNotFound)
+
+		// Non-ELF file fails ValidateELFBinary
+		nonELF := filepath.Join(work, "non-elf")
+		require.NoError(t, os.WriteFile(nonELF, []byte("not-an-elf"), defaultFileMode))
+		sp2, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp2.Close() }()
+		err = sp2.AddVariant(t.Context(), "v1", nonELF)
+		require.ErrorIs(t, err, ErrInvalidELF)
+	})
+
+	t.Run("owned_dir_errors_and_eager_compressor_failures", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		ownedDir := filepath.Join(work, "owned")
+		require.NoError(t, os.MkdirAll(ownedDir, 0o700))
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+
+		v1Path := filepath.Join(ownedDir, "v1")
+		v2Path := filepath.Join(ownedDir, "v2")
+		require.NoError(t, os.WriteFile(v1Path, []byte("PAYLOAD_1"), 0o700))
+		require.NoError(t, os.WriteFile(v2Path, []byte("PAYLOAD_2"), 0o700))
+
+		// Outside OwnedVariantDir rejected fail-closed.
+		outsidePath := filepath.Join(work, "outside")
+		require.NoError(t, os.WriteFile(outsidePath, []byte("OUTSIDE"), 0o700))
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(work, "out.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.OwnedVariantDir = ownedDir
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+		require.ErrorIs(t, sp.AddVariant(t.Context(), "v1", outsidePath), ErrVariantNotFound)
+
+		// Mixed ELF machine across variants triggers ErrInvalidV3Index on merge.
+		x86ELF := makeSyntheticELFWithExecSections(elf.EM_X86_64, 128, []struct{ off, size uint64 }{{64, 32}})
+		armELF := makeSyntheticELFWithExecSections(elf.EM_AARCH64, 128, []struct{ off, size uint64 }{{64, 32}})
+		x86Path := filepath.Join(ownedDir, "x86")
+		armPath := filepath.Join(ownedDir, "arm")
+		require.NoError(t, os.WriteFile(x86Path, x86ELF, 0o700))
+		require.NoError(t, os.WriteFile(armPath, armELF, 0o700))
+		mixOpts := opts
+		mixOpts.Variants = map[string]string{"v1": x86Path, "v2": armPath}
+		spMix, err := NewV3StreamPacker(mixOpts)
+		require.NoError(t, err)
+		defer func() { _ = spMix.Close() }()
+		require.NoError(t, spMix.AddVariant(t.Context(), "v1", x86Path))
+		require.ErrorIs(t, spMix.AddVariant(t.Context(), "v2", armPath), format.ErrInvalidV3Index)
+
+		// Invalid compression level triggers eager compressor worker error propagated in Wait() / Finish().
+		badLevelOpts := opts
+		badLevelOpts.VariantCompression = map[string]VariantCompressionOptions{
+			"v1": {Compression: codec.AlgorithmZstd, Level: "no-such-level"},
+		}
+		spBad, err := NewV3StreamPacker(badLevelOpts)
+		require.NoError(t, err)
+		defer func() { _ = spBad.Close() }()
+		require.NoError(t, spBad.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spBad.AddVariant(t.Context(), "v2", v2Path))
+		_, err = spBad.Finish(t.Context())
+		require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+		// Direct v3EagerCompressor edge cases: nil block, Submit after Close, nil Close.
+		var nilEager *v3EagerCompressor
+		nilEager.Close()
+		ec := newV3EagerCompressor(NewMemoryBudgetWithCeiling(0, false), 1, v3DeterministicBlockWindowTarget(0), true)
+		ec.Submit(nil)
+		ec.Submit([]*v3PendingBlock{nil})
+		ec.Close()
+		ec.Submit([]*v3PendingBlock{{rawSize: 4, raw: []byte("abcd")}})
+
+		// estimateV3IngestMemoryBytes with filter disabled and overflow guard.
+		assert.Equal(t, int64(2048)+packWorkspaceNoneBytes, estimateV3IngestMemoryBytes(1024, true))
+		assert.Equal(t, int64(math.MaxInt64), estimateV3IngestMemoryBytes(math.MaxInt64, false))
+
+		// OwnedVariantDir VariantValidator error and tier mismatch, plus Finish barrier errors.
+		valErrOpts := opts
+		valErrOpts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+		valErrOpts.VariantValidator = func(_, _ string) error {
+			return errors.New("validator boom")
+		}
+		spValErr, err := NewV3StreamPacker(valErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spValErr.Close() }()
+		require.ErrorContains(t, spValErr.AddVariant(t.Context(), "v1", v1Path), "validator boom")
+		// Subsequent AddVariant observes recorded p.err immediately.
+		require.ErrorContains(t, spValErr.AddVariant(t.Context(), "v2", v2Path), "validator boom")
+
+		// Barrier mode Finish errors: EnableDict with tiny samples fails trainV3SharedDictionary.
+		dictErrOpts := opts
+		dictErrOpts.EnableDict = true
+		dictErrOpts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+		spDictErr, err := NewV3StreamPacker(dictErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spDictErr.Close() }()
+		require.NoError(t, spDictErr.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spDictErr.AddVariant(t.Context(), "v2", v2Path))
+		_, err = spDictErr.Finish(t.Context())
+		require.ErrorContains(t, err, "training shared dictionary")
+
+		// Barrier mode Finish error: tight MaxSpoolBytes fails selectV3ProfitableBlocksWithOptions.
+		spoolErrOpts := opts
+		spoolErrOpts.DictProfitable = true
+		spoolErrOpts.MaxSpoolBytes = 1
+		spoolErrOpts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+		spSpoolErr, err := NewV3StreamPacker(spoolErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spSpoolErr.Close() }()
+		require.NoError(t, spSpoolErr.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spSpoolErr.AddVariant(t.Context(), "v2", v2Path))
+		_, err = spSpoolErr.Finish(t.Context())
+		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+		// Direct assembleEagerPool fallback and error branch when eager results cache misses.
+		spFB, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = spFB.Close() }()
+		zc := codec.NewZstdCodec()
+		spFB.state.blocks = []*v3PendingBlock{
+			{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: compressionBest, rawSize: 4, raw: []byte("test")},
+		}
+		fbPool, err := spFB.assembleEagerPool()
+		require.NoError(t, err)
+		require.NoError(t, fbPool.Close())
+
+		spFB.state.blocks = []*v3PendingBlock{
+			{codecByte: format.V3CodecZstd, codecImpl: zc, compLevel: "bad-level", rawSize: 4, raw: []byte("test")},
+		}
+		_, err = spFB.assembleEagerPool()
+		require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+		var nilStream *V3StreamPacker
+		require.NoError(t, nilStream.Close())
+
+		// Deterministic budget Acquire cancellation inside readAndIngestVariant:
+		// cancel inside VariantValidator after AddVariant's entry ctx check has passed.
+		tightBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+		holdRel, acqErr := tightBudget.Acquire(t.Context(), testParallelMem128MiB)
+		require.NoError(t, acqErr)
+		budgetCancelCtx, cancelBudget := context.WithCancel(t.Context())
+		budgetCancelOpts := opts
+		budgetCancelOpts.VariantValidator = func(_, _ string) error {
+			cancelBudget()
+			return nil
+		}
+		spBudgetCancel, err := NewV3StreamPackerWithBudget(budgetCancelOpts, tightBudget)
+		require.NoError(t, err)
+		defer func() { _ = spBudgetCancel.Close() }()
+		require.ErrorIs(t, spBudgetCancel.AddVariant(budgetCancelCtx, "v1", v1Path), context.Canceled)
+		holdRel()
+
+		// Peer error recorded during AddVariant before acquiring p.mu to merge.
+		var spPeerErr *V3StreamPacker
+		peerErrOpts := opts
+		peerErrOpts.VariantValidator = func(_, _ string) error {
+			spPeerErr.recordError(errors.New("peer variant failed"))
+			return nil
+		}
+		spPeerErr, err = NewV3StreamPacker(peerErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spPeerErr.Close() }()
+		require.ErrorContains(t, spPeerErr.AddVariant(t.Context(), "v1", v1Path), "peer variant failed")
+
+		// readBoundedFromFile error path inside readAndIngestVariant.
+		closedF, err := os.Open(filepath.Clean(v1Path))
+		require.NoError(t, err)
+		require.NoError(t, closedF.Close())
+		_, err = spFB.readAndIngestVariant(t.Context(), "v1", v1Path, closedF, int64(len("test")))
+		require.ErrorIs(t, err, ErrVariantNotFound)
+
+		// Finish propagates assembleEagerPool error when eager results cache misses.
+		finPoolErrOpts := opts
+		finPoolErrOpts.Variants = map[string]string{"v1": v1Path}
+		spFinPoolErr, err := NewV3StreamPacker(finPoolErrOpts)
+		require.NoError(t, err)
+		defer func() { _ = spFinPoolErr.Close() }()
+		require.NoError(t, spFinPoolErr.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spFinPoolErr.eager.Wait())
+		spFinPoolErr.eager.mu.Lock()
+		spFinPoolErr.eager.results = map[v3EagerCompressKey][]byte{}
+		spFinPoolErr.eager.mu.Unlock()
+		spFinPoolErr.state.blocks[0].raw = []byte("test")
+		spFinPoolErr.state.blocks[0].rawSize = uint32(len("test"))
+		spFinPoolErr.state.blocks[0].codecByte = format.V3CodecZstd
+		spFinPoolErr.state.blocks[0].codecImpl = zc
+		spFinPoolErr.state.blocks[0].compLevel = "bad-level"
+		_, err = spFinPoolErr.Finish(t.Context())
+		require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+		// mergeIngestedVariant rejects exceeding format.V3MaxBlocks.
+		fullState := &v3BuildState{
+			blocks:       make([]*v3PendingBlock, format.V3MaxBlocks),
+			blockIdxByID: make(map[v3BlockKey]uint32),
+		}
+		_, err = fullState.mergeIngestedVariant(&v3IngestedVariant{
+			meta:        format.V3VariantMeta{Level: "v1"},
+			localBlocks: []*v3PendingBlock{{sha256: [32]byte{1}, codecByte: format.V3CodecZstd}},
+		})
+		require.ErrorIs(t, err, format.ErrInvalidV3Index)
+
+		// OwnedVariantDir + SkipELFValidation=false catches microarch tier mismatch,
+		// non-OwnedVariantDir VariantValidator & tier errors, and budget cancellation in AddVariant.
+		if _, lookErr := exec.LookPath("go"); lookErr == nil {
+			modDir := setupTinyGoFixtureModule(t)
+			realDir := filepath.Join(work, "real-owned")
+			require.NoError(t, os.MkdirAll(realDir, 0o700))
+			v1ELF := filepath.Join(realDir, "v1")
+			v3ELF := filepath.Join(realDir, "v3")
+			compileRealGoVariantELF(t, modDir, v1ELF, microarch.ArchAMD64, "GOAMD64", "v1", true)
+			compileRealGoVariantELF(t, modDir, v3ELF, microarch.ArchAMD64, "GOAMD64", "v3", true)
+
+			// 1. OwnedVariantDir tier mismatch (v3 ELF labeled v4).
+			tierOpts := DefaultOptions()
+			tierOpts.StubPath = v1ELF
+			tierOpts.OutputPath = filepath.Join(work, "tier-owned.fat")
+			tierOpts.FormatVersion = format.FormatVersion3
+			tierOpts.OwnedVariantDir = realDir
+			tierOpts.Variants = map[string]string{"v1": v1ELF, "v4": v3ELF}
+			spTier, err := NewV3StreamPacker(tierOpts)
+			require.NoError(t, err)
+			defer func() { _ = spTier.Close() }()
+			require.NoError(t, spTier.AddVariant(t.Context(), "v1", v1ELF))
+			require.ErrorIs(t, spTier.AddVariant(t.Context(), "v4", v3ELF), ErrInvalidELF)
+
+			// 2. Non-OwnedVariantDir VariantValidator error and tier mismatch.
+			valNonOwned := tierOpts
+			valNonOwned.OwnedVariantDir = ""
+			valNonOwned.VariantValidator = func(_, _ string) error { return errors.New("snap validator boom") }
+			spSnapVal, err := NewV3StreamPacker(valNonOwned)
+			require.NoError(t, err)
+			defer func() { _ = spSnapVal.Close() }()
+			require.ErrorContains(t, spSnapVal.AddVariant(t.Context(), "v1", v1ELF), "snap validator boom")
+
+			valNonOwned.VariantValidator = nil
+			spSnapTier, err := NewV3StreamPacker(valNonOwned)
+			require.NoError(t, err)
+			defer func() { _ = spSnapTier.Close() }()
+			require.ErrorIs(t, spSnapTier.AddVariant(t.Context(), "v4", v3ELF), ErrInvalidELF)
+
+			// 3. Budget Acquire cancellation inside readAndIngestVariant when holder occupies ceiling.
+			tightBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+			holdRel, acqErr := tightBudget.Acquire(t.Context(), 128*packMebiByte)
+			require.NoError(t, acqErr)
+			spCancel, err := NewV3StreamPackerWithBudget(tierOpts, tightBudget)
+			require.NoError(t, err)
+			defer func() { _ = spCancel.Close() }()
+			cancelCtx, cancelFn := context.WithCancel(t.Context())
+			cancelDone := make(chan error, 1)
+			go func() {
+				cancelDone <- spCancel.AddVariant(cancelCtx, "v1", v1ELF)
+			}()
+			// Cancel immediately so Acquire inside readAndIngestVariant returns context.Canceled.
+			cancelFn()
+			require.ErrorIs(t, <-cancelDone, context.Canceled)
+			holdRel()
+
+			// 4. NewV3StreamPacker fails fast on non-ELF stub and incompatible stub tier (v3 stub for v1 variant).
+			nonELFStub := filepath.Join(work, "non-elf-stub")
+			require.NoError(t, os.WriteFile(nonELFStub, []byte("plain"), 0o700))
+			badStubOpts := tierOpts
+			badStubOpts.StubPath = nonELFStub
+			_, err = NewV3StreamPacker(badStubOpts)
+			require.ErrorIs(t, err, ErrStubMissing)
+
+			higherStubOpts := tierOpts
+			higherStubOpts.StubPath = v3ELF
+			higherStubOpts.Variants = map[string]string{"v1": v1ELF}
+			_, err = NewV3StreamPacker(higherStubOpts)
+			require.ErrorIs(t, err, ErrInvalidELF)
+
+			// 5. readAndIngestVariant fails cleanly on out-of-bounds ELF exec section range.
+			oob := makeSyntheticELFWithExecSections(elf.EM_X86_64, 64, []struct{ off, size uint64 }{{64, 99999}})
+			oobPath := filepath.Join(realDir, "oob")
+			require.NoError(t, os.WriteFile(oobPath, oob, 0o700))
+			oobOpts := tierOpts
+			oobOpts.SkipELFValidation = true
+			oobOpts.Variants = map[string]string{"v1": oobPath}
+			spOOB, err := NewV3StreamPacker(oobOpts)
+			require.NoError(t, err)
+			defer func() { _ = spOOB.Close() }()
+			require.ErrorIs(t, spOOB.AddVariant(t.Context(), "v1", oobPath), format.ErrInvalidELFRange)
+
+			// 6. Finish propagates validatePayloadABIs error when variants have incompatible PT_INTERP ABIs.
+			dynELF := makeSyntheticELFWithPTInterp(t, "/lib64/ld-linux-x86-64.so.2")
+			dynPath := filepath.Join(realDir, "dyn")
+			require.NoError(t, os.WriteFile(dynPath, dynELF, 0o700))
+			abiOpts := tierOpts
+			abiOpts.SkipELFValidation = false
+			abiOpts.Variants = map[string]string{"v1": v1ELF, "v3": dynPath}
+			spABI, err := NewV3StreamPacker(abiOpts)
+			require.NoError(t, err)
+			defer func() { _ = spABI.Close() }()
+			require.NoError(t, spABI.AddVariant(t.Context(), "v1", v1ELF))
+			require.NoError(t, spABI.AddVariant(t.Context(), "v3", dynPath))
+			_, err = spABI.Finish(t.Context())
+			require.Error(t, err)
+
+			// 7. Finish checks ctx.Err() right before writeV3FatBinaryFile (cancelled inside ABIReportCallback).
+			finCancelCtx, finCancel := context.WithCancel(t.Context())
+			finOpts := tierOpts
+			finOpts.SkipELFValidation = true
+			finOpts.Variants = map[string]string{"v1": v1ELF}
+			finOpts.ABIReportCallback = func(_ *ArtifactABIReport) { finCancel() }
+			spFinCancel, err := NewV3StreamPacker(finOpts)
+			require.NoError(t, err)
+			defer func() { _ = spFinCancel.Close() }()
+			require.NoError(t, spFinCancel.AddVariant(t.Context(), "v1", v1ELF))
+			_, err = spFinCancel.Finish(finCancelCtx)
+			require.ErrorIs(t, err, context.Canceled)
+
+			// 8. Legacy Go stub rejected upfront by NewV3StreamPacker (validateStubForFormat).
+			goStubRepo := filepath.Join(work, "go-stub-repo")
+			goStubPkg := filepath.Join(goStubRepo, "cmd", "microfat-stub")
+			require.NoError(t, os.MkdirAll(goStubPkg, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(goStubRepo, "go.mod"), []byte("module example.com/gostub\ngo 1.25\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(goStubPkg, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600))
+			goStubPath := filepath.Join(work, "legacy-go-stub")
+			// #nosec G204 -- controlled go build inside test fixture
+			stubCmd := exec.CommandContext(t.Context(), "go", "build", "-o", goStubPath, "./cmd/microfat-stub")
+			stubCmd.Dir = goStubRepo
+			stubCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "GOAMD64=v1")
+			stubOut, stubErr := stubCmd.CombinedOutput()
+			require.NoErrorf(t, stubErr, "go stub build failed: %s", string(stubOut))
+			goStubOpts := tierOpts
+			goStubOpts.StubPath = goStubPath
+			goStubOpts.Variants = map[string]string{"v1": v1ELF}
+			_, err = NewV3StreamPacker(goStubOpts)
+			require.ErrorIs(t, err, ErrInvalidELF)
+		}
+	})
+}
+
+func makeSyntheticELFWithPTInterp(t *testing.T, interp string) []byte {
+	t.Helper()
+	const (
+		ehdrSize = 64
+		phdrSize = 56
+		phnum    = 2
+	)
+	interpBytes := append([]byte(interp), 0)
+	off := ehdrSize + phnum*phdrSize
+	total := off + len(interpBytes)
+	buf := make([]byte, total)
+	copy(buf[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	buf[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	buf[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	buf[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(buf[16:18], uint16(elf.ET_EXEC))
+	binary.LittleEndian.PutUint16(buf[18:20], uint16(elf.EM_X86_64))
+	binary.LittleEndian.PutUint32(buf[20:24], 1)
+	binary.LittleEndian.PutUint64(buf[24:32], 0x400000+uint64(off))
+	binary.LittleEndian.PutUint64(buf[32:40], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[52:54], ehdrSize)
+	binary.LittleEndian.PutUint16(buf[54:56], phdrSize)
+	binary.LittleEndian.PutUint16(buf[56:58], phnum)
+	// PT_LOAD covering entry point
+	binary.LittleEndian.PutUint32(buf[ehdrSize:ehdrSize+4], uint32(elf.PT_LOAD))
+	binary.LittleEndian.PutUint32(buf[ehdrSize+4:ehdrSize+8], uint32(elf.PF_R|elf.PF_X))
+	binary.LittleEndian.PutUint64(buf[ehdrSize+16:ehdrSize+24], 0x400000)
+	binary.LittleEndian.PutUint64(buf[ehdrSize+24:ehdrSize+32], 0x400000)
+	binary.LittleEndian.PutUint64(buf[ehdrSize+32:ehdrSize+40], uint64(total))
+	binary.LittleEndian.PutUint64(buf[ehdrSize+40:ehdrSize+48], uint64(total))
+	binary.LittleEndian.PutUint64(buf[ehdrSize+48:ehdrSize+56], 0x1000)
+	// PT_INTERP
+	p2 := ehdrSize + phdrSize
+	binary.LittleEndian.PutUint32(buf[p2:p2+4], uint32(elf.PT_INTERP))
+	binary.LittleEndian.PutUint32(buf[p2+4:p2+8], uint32(elf.PF_R))
+	binary.LittleEndian.PutUint64(buf[p2+8:p2+16], uint64(off))
+	binary.LittleEndian.PutUint64(buf[p2+16:p2+24], 0x400000+uint64(off))
+	binary.LittleEndian.PutUint64(buf[p2+32:p2+40], uint64(len(interpBytes)))
+	binary.LittleEndian.PutUint64(buf[p2+40:p2+48], uint64(len(interpBytes)))
+	binary.LittleEndian.PutUint64(buf[p2+48:p2+56], 1)
+	copy(buf[off:], interpBytes)
+	return buf
+}

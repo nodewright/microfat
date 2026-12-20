@@ -1,6 +1,6 @@
 # Historical Research Protocols & Study Cohorts
 
-This directory archives the 18 historical investigation protocols, confirmatory cohorts, and negative/retention evaluations conducted during `microfat` development. These studies remain preserved verbatim with their frozen commits, protocol constraints, and retained evidence archives; canonical architectural decisions are promoted in [ADRs](../adr/README.md), normative rules in [SPECs](../specs/README.md), and active server/CLI qualification suites in [Benchmarks](../benchmarks/README.md) and [`ADR-0001`](../design/adr-0001-formal-verification-and-v3-lab.md).
+This directory archives historical investigation protocols, confirmatory cohorts, and negative/retention evaluations conducted during `microfat` development. These studies remain preserved verbatim with their frozen commits, protocol constraints, and retained evidence archives; canonical architectural decisions are promoted in [ADRs](../adr/README.md), normative rules in [SPECs](../specs/README.md), and active server/CLI qualification suites in [Benchmarks](../benchmarks/README.md) and [`ADR-0001`](../design/adr-0001-formal-verification-and-v3-lab.md).
 
 ## Index by Study
 
@@ -36,6 +36,10 @@ This directory archives the 18 historical investigation protocols, confirmatory 
 
 - [Hosted service-p99 investigation protocol](hosted-p99-investigation.md) — Prospective four-cohort protocol investigating historical hosted `v0.2.4` service-p99 regression signals.
 - [Hosted service-p99 investigation results](hosted-p99-investigation-results.md) — Bounded inconclusive disposition and retained checksummed evidence cohorts (`benchmarks/testdata/p99-230/`).
+
+### `#731` Format v3 Chunk Sizing & Per-Block Codec Evaluation
+
+- [Format v3 FastCDC chunk sizing & offline per-block codec evaluation](v3-chunking-and-block-codec-eval.md) — Native `amd64` 5-family (`cmd/microfat` + `actionlint`, `fortio`, `govulncheck`, `task`) evaluation retaining `128 KiB` default chunking and profile codec selection while exposing opt-in `--v3-chunk-size`.
 
 ### `#742` `v0.6.0` Codec & Format v4 Track 4A Evaluations
 
