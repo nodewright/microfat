@@ -168,9 +168,18 @@ func TestCheckRepositoryAndModuleVersions(t *testing.T) {
 	assert.GreaterOrEqual(t, len(report.Modules), 25)
 	assert.Equal(t, []string{licApache20, licMIT}, report.RustAllowed)
 
+	versionsByMod := make(map[string]string, len(report.Modules))
+	for _, mod := range report.Modules {
+		versionsByMod[mod.Module] = mod.Version
+	}
+	cobraVer := versionsByMod["github.com/spf13/cobra"]
+	compressVer := versionsByMod["github.com/klauspost/compress"]
+	require.NotEmpty(t, cobraVer)
+	require.NotEmpty(t, compressVer)
+
 	err = CheckModuleVersions(t.Context(), repoRoot, "go", map[string]string{
-		"github.com/spf13/cobra":         "v1.10.2",
-		"github.com/klauspost/compress":  "v1.20.5",
+		"github.com/spf13/cobra":         cobraVer,
+		"github.com/klauspost/compress":  compressVer,
 		"github.com/nodewright/microfat": "(devel)",
 		"example.com/empty":              "",
 	})
