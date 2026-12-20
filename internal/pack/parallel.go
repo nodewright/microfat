@@ -104,11 +104,11 @@ func prepareVariantWorkPlans(levels []string, opts *Options) ([]variantWorkPlan,
 	plans := make([]variantWorkPlan, 0, len(levels))
 	for _, lvl := range levels {
 		cleanPath := filepath.Clean(opts.Variants[lvl])
-		stat, err := os.Stat(cleanPath)
+		size, err := opts.statVariantSize(cleanPath)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, cleanPath, err)
 		}
-		c, resolvedLevel, err := resolveVariantCompression(opts, lvl, stat.Size())
+		c, resolvedLevel, err := resolveVariantCompression(opts, lvl, size)
 		if err != nil {
 			return nil, err
 		}
@@ -116,10 +116,10 @@ func prepareVariantWorkPlans(levels []string, opts *Options) ([]variantWorkPlan,
 			level:          lvl,
 			normalizedLvl:  format.NormalizeVariant(lvl),
 			cleanPath:      cleanPath,
-			statSize:       stat.Size(),
+			statSize:       size,
 			codecImpl:      c,
 			resolvedLevel:  resolvedLevel,
-			estimatedBytes: estimateVariantWorkerMemoryBytes(stat.Size(), c.Name(), resolvedLevel),
+			estimatedBytes: estimateVariantWorkerMemoryBytes(size, c.Name(), resolvedLevel),
 		})
 	}
 	return plans, nil
@@ -396,7 +396,7 @@ func stageCompressedVariantBounded(
 	dictBytes []byte,
 	tracker *spoolBudgetTracker,
 ) parallelVariantResult {
-	variantBytes, err := readBoundedInput(plan.cleanPath, format.MaxPayloadSize)
+	variantBytes, err := opts.readVariantBoundedInput(plan.cleanPath, format.MaxPayloadSize)
 	if err != nil {
 		return parallelVariantResult{
 			err: fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, plan.cleanPath, err),

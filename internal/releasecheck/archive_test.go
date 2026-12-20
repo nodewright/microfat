@@ -1264,3 +1264,293 @@ func minimalDynamicStubELF(t *testing.T) []byte {
 	copy(buf[noteOffset+12+namePadded:], noteDesc)
 	return buf
 }
+
+func TestValidateArchiveOptionsRetainVariantDataAndSpool(t *testing.T) {
+	t.Parallel()
+
+	contract, err := releasecheck.NewReleaseContract("0.2.3")
+	require.NoError(t, err)
+	tiers := contract.ExpectedTiers[releasecheck.ArchAMD64]
+
+	// Build a >4 MiB baseline Go payload so compressed/v3 validation exercises temp-file spooling.
+	baseGo := getCompiledTestBinary(t, releasecheck.ArchAMD64, "v1")
+	const largePadding = 4*1024*1024 + 1024
+	largeBase := make([]byte, len(baseGo)+largePadding)
+	copy(largeBase, baseGo)
+
+	work := t.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	require.NoError(t, os.WriteFile(stubPath, baseGo, 0o755))
+
+	buildArchiveWithAlgorithm := func(name string, formatVer int, algo string, useLarge bool) string {
+		opts := pack.DefaultOptions()
+		opts.FormatVersion = formatVer
+		opts.StubPath = stubPath
+		opts.TargetArch = releasecheck.ArchAMD64
+		opts.AppName = releasecheck.ReleaseProjectName
+		opts.Compression = algo
+		opts.OutputPath = filepath.Join(work, name+"-fat")
+		opts.SkipELFValidation = true
+		for _, tier := range tiers {
+			payload := getCompiledTestBinary(t, releasecheck.ArchAMD64, tier)
+			if useLarge && tier == "v1" {
+				payload = largeBase
+			}
+			p := filepath.Join(work, name+"-"+tier)
+			require.NoError(t, os.WriteFile(p, payload, 0o755))
+			opts.Variants[tier] = p
+		}
+		_, packErr := pack.Pack(opts)
+		require.NoError(t, packErr)
+		fatBytes, readErr := os.ReadFile(opts.OutputPath)
+		require.NoError(t, readErr)
+
+		archivePath := filepath.Join(work, name+".tar.gz")
+		createOrderedTarGz(t, archivePath, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: fatBytes, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+			{Name: testReadme, Data: []byte("# README"), Mode: 0o644},
+		})
+		return archivePath
+	}
+
+	// 1. Default ValidateArchive leaves vf.Data == nil across uncompressed v2, compressed v2, and v3 (including >4 MiB spooled).
+	for _, tc := range []struct {
+		name      string
+		formatVer int
+		algo      string
+		useLarge  bool
+	}{
+		{name: "v2-none-large", formatVer: format.FormatVersion2, algo: codec.AlgorithmNone, useLarge: true},
+		{name: "v2-zstd-large", formatVer: format.FormatVersion2, algo: codec.AlgorithmZstd, useLarge: true},
+		{name: "v3-zstd-large", formatVer: format.FormatVersion3, algo: codec.AlgorithmZstd, useLarge: true},
+	} {
+		t.Run("default_no_retain/"+tc.name, func(t *testing.T) {
+			archivePath := buildArchiveWithAlgorithm(tc.name, tc.formatVer, tc.algo, tc.useLarge)
+			facts, valErr := releasecheck.ValidateArchive(archivePath, releasecheck.ArchAMD64, contract)
+			require.NoError(t, valErr)
+			defer func() { _ = facts.Cleanup() }()
+
+			for _, tier := range tiers {
+				vf := facts.EmbeddedVariants[tier]
+				require.NotNil(t, vf)
+				assert.Nil(t, vf.Data, "default ValidateArchive must not retain VariantFacts.Data for tier %s", tier)
+				assert.NotNil(t, vf.BuildInfo)
+				assert.NotNil(t, vf.ELFHeader)
+			}
+
+			// Verify no leftover variant-spool-* files in StagingDir.
+			matches, globErr := filepath.Glob(filepath.Join(facts.StagingDir, "variant-spool-*"))
+			require.NoError(t, globErr)
+			assert.Empty(t, matches)
+		})
+	}
+
+	// 2. Opt-in ValidateArchiveWithOptions & ValidateArtifactWithOptions retain vf.Data without aliasing.
+	optArchive := filepath.Join(work, "microfat_0.2.3_linux_amd64.tar.gz")
+	optEntries := createStandardValidEntries(t, releasecheck.ArchAMD64, contract)
+	createOrderedTarGz(t, optArchive, optEntries)
+
+	factsRetained, err := releasecheck.ValidateArtifactWithOptions(optArchive, releasecheck.ValidateOptions{RetainVariantData: true})
+	require.NoError(t, err)
+	defer func() { _ = factsRetained.Cleanup() }()
+
+	for _, tier := range tiers {
+		vf := factsRetained.EmbeddedVariants[tier]
+		require.NotNil(t, vf)
+		assert.Equal(t, getCompiledTestBinary(t, releasecheck.ArchAMD64, tier), vf.Data)
+	}
+
+	// Default ValidateArtifact leaves vf.Data == nil.
+	factsDefault, err := releasecheck.ValidateArtifact(optArchive)
+	require.NoError(t, err)
+	defer func() { _ = factsDefault.Cleanup() }()
+	for _, tier := range tiers {
+		assert.Nil(t, factsDefault.EmbeddedVariants[tier].Data)
+	}
+
+	// 3. Uncompressed v2 negative bounds/checksum and spooled v2 checksum mismatch fail closed.
+	t.Run("uncompressed_v2_corrupt_and_bounds", func(t *testing.T) {
+		fatBytes := createValidFatBinaryWithCodec(t, releasecheck.ArchAMD64, tiers, nil, codec.AlgorithmNone)
+		idx, readErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+		require.NoError(t, readErr)
+
+		// Corrupt payload byte.
+		corruptPayload := append([]byte(nil), fatBytes...)
+		corruptPayload[idx.Variants[0].Offset+4] ^= 0xff
+		corruptArchive := filepath.Join(work, "uncomp-corrupt.tar.gz")
+		createOrderedTarGz(t, corruptArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: corruptPayload, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr := releasecheck.ValidateArchive(corruptArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "checksum mismatch")
+
+		// CompressedSize != UncompressedSize (decrement so variants do not overlap in index validation).
+		badIdx := *idx
+		badIdx.Variants = append([]format.VariantEntry(nil), idx.Variants...)
+		badIdx.Variants[0].CompressedSize--
+		payloadEnd := idx.Variants[len(idx.Variants)-1].Offset + idx.Variants[len(idx.Variants)-1].CompressedSize
+		var badSizeFat bytes.Buffer
+		badSizeFat.Write(fatBytes[:payloadEnd])
+		_, writeErr := format.WriteIndexAndTrailer(&badSizeFat, &badIdx, payloadEnd)
+		require.NoError(t, writeErr)
+		badSizeArchive := filepath.Join(work, "uncomp-badsize.tar.gz")
+		createOrderedTarGz(t, badSizeArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: badSizeFat.Bytes(), Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr = releasecheck.ValidateArchive(badSizeArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "decompressing variant")
+	})
+
+	t.Run("spooled_v2_corrupt_cleans_up", func(t *testing.T) {
+		largeArchive := buildArchiveWithAlgorithm("v2-zstd-corrupt", format.FormatVersion2, codec.AlgorithmZstd, true)
+		// Corrupt a byte inside the extracted fat binary's compressed payload or rebuild with wrong SHA256.
+		// Re-pack using wrong SHA256 in index so zstd decompresses >4 MiB into spool file and fails SHA check.
+		fatBytes, readErr := os.ReadFile(filepath.Join(work, "v2-zstd-corrupt-fat"))
+		require.NoError(t, readErr)
+		idx, readErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+		require.NoError(t, readErr)
+		badHashIdx := *idx
+		badHashIdx.Variants = append([]format.VariantEntry(nil), idx.Variants...)
+		badHashIdx.Variants[0].SHA256 = strings.Repeat("0", 64)
+		payloadEnd := idx.Variants[len(idx.Variants)-1].Offset + idx.Variants[len(idx.Variants)-1].CompressedSize
+		var rebuilt bytes.Buffer
+		rebuilt.Write(fatBytes[:payloadEnd])
+		_, writeErr := format.WriteIndexAndTrailer(&rebuilt, &badHashIdx, payloadEnd)
+		require.NoError(t, writeErr)
+		createOrderedTarGz(t, largeArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: rebuilt.Bytes(), Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr := releasecheck.ValidateArchive(largeArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "checksum mismatch")
+	})
+
+	t.Run("missing_expected_tier", func(t *testing.T) {
+		partialFat := createValidFatBinary(t, releasecheck.ArchAMD64, []string{"v1", "v2"})
+		partialArchive := filepath.Join(work, "missing-tier.tar.gz")
+		createOrderedTarGz(t, partialArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: partialFat, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr := releasecheck.ValidateArchive(partialArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "missing expected tier")
+	})
+
+	t.Run("small_compressed_corrupt_and_checksum_and_bogus_codec", func(t *testing.T) {
+		zstdFat := createValidFatBinaryWithCodec(t, releasecheck.ArchAMD64, tiers, nil, codec.AlgorithmZstd)
+		idx, readErr := format.ReadTrailerAndIndex(bytes.NewReader(zstdFat), int64(len(zstdFat)))
+		require.NoError(t, readErr)
+
+		// Corrupt compressed stream in small (<4 MiB) variant.
+		corruptStream := append([]byte(nil), zstdFat...)
+		const streamCorruptOff = 12
+		corruptStream[idx.Variants[0].Offset+streamCorruptOff] ^= 0xff
+		corruptArchive := filepath.Join(work, "small-zstd-corrupt.tar.gz")
+		createOrderedTarGz(t, corruptArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: corruptStream, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr := releasecheck.ValidateArchive(corruptArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "decompressing variant")
+
+		// Valid compressed stream with wrong SHA256 in index.
+		badSumIdx := *idx
+		badSumIdx.Variants = append([]format.VariantEntry(nil), idx.Variants...)
+		const shaHexLen = 64
+		badSumIdx.Variants[0].SHA256 = strings.Repeat("0", shaHexLen)
+		payloadEnd := idx.Variants[len(idx.Variants)-1].Offset + idx.Variants[len(idx.Variants)-1].CompressedSize
+		var badSumFat bytes.Buffer
+		badSumFat.Write(zstdFat[:payloadEnd])
+		_, writeErr := format.WriteIndexAndTrailer(&badSumFat, &badSumIdx, payloadEnd)
+		require.NoError(t, writeErr)
+		badSumArchive := filepath.Join(work, "small-zstd-badsum.tar.gz")
+		createOrderedTarGz(t, badSumArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: badSumFat.Bytes(), Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr = releasecheck.ValidateArchive(badSumArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "checksum mismatch")
+
+		// Bogus Compression codec in index.
+		bogusCodecIdx := *idx
+		bogusCodecIdx.Variants = append([]format.VariantEntry(nil), idx.Variants...)
+		bogusCodecIdx.Variants[0].Compression = "bogus-codec"
+		var bogusFat bytes.Buffer
+		bogusFat.Write(zstdFat[:payloadEnd])
+		_, writeErr = format.WriteIndexAndTrailer(&bogusFat, &bogusCodecIdx, payloadEnd)
+		require.NoError(t, writeErr)
+		bogusArchive := filepath.Join(work, "bogus-codec.tar.gz")
+		createOrderedTarGz(t, bogusArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: bogusFat.Bytes(), Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr = releasecheck.ValidateArchive(bogusArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "getting codec")
+	})
+
+	t.Run("spooled_v2_corrupt_compressed_stream", func(t *testing.T) {
+		buildArchiveWithAlgorithm("v2-zstd-badstream", format.FormatVersion2, codec.AlgorithmZstd, true)
+		fatBytes, readErr := os.ReadFile(filepath.Join(work, "v2-zstd-badstream-fat"))
+		require.NoError(t, readErr)
+		idx, readErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+		require.NoError(t, readErr)
+		const streamCorruptOff = 12
+		fatBytes[idx.Variants[0].Offset+streamCorruptOff] ^= 0xff
+		badStreamArchive := filepath.Join(work, "v2-zstd-badstream.tar.gz")
+		createOrderedTarGz(t, badStreamArchive, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: fatBytes, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+		})
+		_, valErr := releasecheck.ValidateArchive(badStreamArchive, releasecheck.ArchAMD64, contract)
+		require.ErrorContains(t, valErr, "decompressing variant")
+	})
+}
+
+func BenchmarkValidateArchiveRetainOption(b *testing.B) {
+	contract, err := releasecheck.NewReleaseContract("0.2.3")
+	if err != nil {
+		b.Fatal(err)
+	}
+	t := &testing.T{}
+	tiers := contract.ExpectedTiers[releasecheck.ArchAMD64]
+	entries := createStandardValidEntries(t, releasecheck.ArchAMD64, contract)
+	archivePath := filepath.Join(b.TempDir(), "bench.tar.gz")
+	createOrderedTarGz(t, archivePath, entries)
+
+	for _, retain := range []bool{false, true} {
+		name := "retain_false"
+		if retain {
+			name = "retain_true"
+		}
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				facts, valErr := releasecheck.ValidateArchiveWithOptions(
+					archivePath,
+					releasecheck.ArchAMD64,
+					contract,
+					releasecheck.ValidateOptions{RetainVariantData: retain},
+				)
+				if valErr != nil {
+					b.Fatal(valErr)
+				}
+				if len(facts.EmbeddedVariants) != len(tiers) {
+					b.Fatalf("unexpected variant count %d", len(facts.EmbeddedVariants))
+				}
+				_ = facts.Cleanup()
+			}
+		})
+	}
+}

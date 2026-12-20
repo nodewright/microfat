@@ -24,6 +24,7 @@ const (
 	pgoOffFlag      = "-pgo=off"
 	defaultPGOFile  = "default.pgo"
 	defaultDirMode  = 0o750
+	ownedTmpDirMode = 0o700
 )
 
 // BuildOptions contains configuration parameters for building and packaging PGO variants.
@@ -213,15 +214,10 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 		return nil, fmt.Errorf("creating output directory %s: %w", absOutDir, err)
 	}
 
-	tmpDir, err := os.MkdirTemp(absOutDir, tempDirPattern)
+	tmpDir, err := createOwnedBuildTempDir(absOutDir)
 	if err != nil {
-		return nil, fmt.Errorf("creating temporary build directory: %w", err)
+		return nil, err
 	}
-	absTmpDir, err := filepath.Abs(tmpDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolving absolute temp directory %s: %w", tmpDir, err)
-	}
-	tmpDir = absTmpDir
 
 	if !opts.KeepIntermediates {
 		defer func() {
@@ -275,6 +271,7 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 	}
 
 	packOpts := assemblePackOptions(m, stubPath, finalOutput, appName, compiledMap, opts)
+	packOpts.OwnedVariantDir = tmpDir
 
 	idx, err := pack.Pack(packOpts)
 	if err != nil {
@@ -290,6 +287,25 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 		CompiledVariants:  compiledMap,
 		VariantPGOApplied: pgoMap,
 	}, nil
+}
+
+func createOwnedBuildTempDir(absOutDir string) (string, error) {
+	canonicalOutDir, err := filepath.EvalSymlinks(absOutDir)
+	if err != nil {
+		return "", fmt.Errorf("canonicalizing output directory %s: %w", absOutDir, err)
+	}
+
+	tmpDir, err := os.MkdirTemp(canonicalOutDir, tempDirPattern)
+	if err != nil {
+		return "", fmt.Errorf("creating temporary build directory: %w", err)
+	}
+	// #nosec G302,G703 -- owner-only directory permissions (0o700) for private build staging under newly created canonical dir.
+	if err := os.Chmod(tmpDir, ownedTmpDirMode); err != nil {
+		// #nosec G703 -- tmpDir is the newly created private temporary directory
+		_ = os.RemoveAll(tmpDir)
+		return "", fmt.Errorf("securing temporary build directory %s: %w", tmpDir, err)
+	}
+	return tmpDir, nil
 }
 
 func resolveAllVariantPGOs(m *Manifest) (map[string]string, error) {

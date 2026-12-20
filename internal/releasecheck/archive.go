@@ -23,17 +23,24 @@ import (
 )
 
 const (
-	maxSingleFileBytes   = 250 * 1024 * 1024 // 250 MB
-	maxTotalExtractBytes = 500 * 1024 * 1024 // 500 MB
-	maxArchiveBytes      = 512 * 1024 * 1024 // Includes tar headers and padding.
-	maxArchivePadding    = 1024 * 1024
-	maxArchiveEntries    = 1024
-	dirPerms             = 0o750
-	filePerms            = 0o644
-	execPerms            = 0o755
-	drainBufferSize      = 4096
-	releaseOSLinux       = "linux"
+	maxSingleFileBytes          = 250 * 1024 * 1024 // 250 MB
+	maxTotalExtractBytes        = 500 * 1024 * 1024 // 500 MB
+	maxArchiveBytes             = 512 * 1024 * 1024 // Includes tar headers and padding.
+	maxArchivePadding           = 1024 * 1024
+	maxArchiveEntries           = 1024
+	dirPerms                    = 0o750
+	filePerms                   = 0o644
+	execPerms                   = 0o755
+	drainBufferSize             = 4096
+	variantInlineThresholdBytes = 4 * 1024 * 1024
+	variantHashBufBytes         = 64 * 1024
+	releaseOSLinux              = "linux"
 )
+
+// ValidateOptions configures optional behavior for ValidateArchiveWithOptions and ValidateArtifactWithOptions.
+type ValidateOptions struct {
+	RetainVariantData bool
+}
 
 var rustSemverPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+`)
 
@@ -47,7 +54,9 @@ type VariantFacts struct {
 	Compression      string
 	BuildInfo        *buildinfo.BuildInfo
 	ELFHeader        *elf.FileHeader
-	Data             []byte
+	// Data holds the decompressed variant payload bytes; populated only when
+	// ValidateOptions{RetainVariantData: true} is specified.
+	Data []byte
 }
 
 // ExecutableFacts contains facts about an extracted executable binary.
@@ -196,6 +205,15 @@ func validateTarHeaderType(hdr *tar.Header, cleanName string) (skip bool, err er
 
 // ValidateArchive safely preflights, extracts, and validates an archive according to the contract.
 func ValidateArchive(archivePath, expectedArch string, contract *ReleaseContract) (*ArchiveFacts, error) {
+	return ValidateArchiveWithOptions(archivePath, expectedArch, contract, ValidateOptions{})
+}
+
+// ValidateArchiveWithOptions safely preflights, extracts, and validates an archive with explicit options.
+func ValidateArchiveWithOptions(
+	archivePath, expectedArch string,
+	contract *ReleaseContract,
+	opts ValidateOptions,
+) (*ArchiveFacts, error) {
 	af, _, err := inputfile.OpenRegularNoFollow(archivePath)
 	if err != nil {
 		return nil, fmt.Errorf("opening archive: %w", err)
@@ -255,7 +273,7 @@ func ValidateArchive(archivePath, expectedArch string, contract *ReleaseContract
 	}
 
 	microfatPath := filepath.Join(extractedDir, ReleaseProjectName)
-	if err := inspectFatBinary(microfatPath, expectedArch, contract, facts); err != nil {
+	if err := inspectFatBinary(microfatPath, expectedArch, contract, facts, opts); err != nil {
 		return nil, fmt.Errorf("validating fat binary in archive: %w", err)
 	}
 
@@ -355,7 +373,7 @@ func drainArchiveTrailer(r *io.LimitedReader) error {
 	}
 }
 
-func inspectFatBinary(fatPath, expectedArch string, contract *ReleaseContract, facts *ArchiveFacts) error {
+func inspectFatBinary(fatPath, expectedArch string, contract *ReleaseContract, facts *ArchiveFacts, opts ValidateOptions) error {
 	// #nosec G304 -- fatPath within validated staging directory
 	f, err := os.Open(fatPath)
 	if err != nil {
@@ -390,7 +408,7 @@ func inspectFatBinary(fatPath, expectedArch string, contract *ReleaseContract, f
 		return err
 	}
 
-	if err := decompressAndVerifyVariants(f, idx, expectedTiers, dictBytes, facts); err != nil {
+	if err := decompressAndVerifyVariants(f, idx, expectedTiers, dictBytes, facts, opts); err != nil {
 		return err
 	}
 
@@ -413,61 +431,30 @@ func readSharedDictBytes(f *os.File, idx *format.Index) ([]byte, error) {
 	return dictBytes, nil
 }
 
-func decompressAndVerifyVariants(f *os.File, idx *format.Index, expectedTiers []string, dictBytes []byte, facts *ArchiveFacts) error {
+func decompressAndVerifyVariants(
+	f *os.File,
+	idx *format.Index,
+	expectedTiers []string,
+	dictBytes []byte,
+	facts *ArchiveFacts,
+	opts ValidateOptions,
+) error {
 	tierMap := make(map[string]bool)
 	for _, t := range expectedTiers {
 		tierMap[t] = true
 	}
 
+	var smallBuf bytes.Buffer
+	hashBuf := make([]byte, variantHashBufBytes)
 	for _, v := range idx.Variants {
 		if !tierMap[v.Level] {
 			return fmt.Errorf("unexpected variant level %s in %s fat binary", v.Level, idx.TargetArch)
 		}
 
-		var decompBuf bytes.Buffer
-		hasher := sha256.New()
-		mw := io.MultiWriter(&decompBuf, hasher)
-		var decompErr error
-		if idx.Version == format.FormatVersion3 && idx.V3 != nil {
-			decompErr = format.ReconstructV3Variant(f, idx.V3, v.Level, mw, dictBytes, 0)
-		} else {
-			c, err := codec.Get(v.Compression)
-			if err != nil {
-				return fmt.Errorf("getting codec %s: %w", v.Compression, err)
-			}
-			decompErr = codec.DecompressSectionWithOptionalDict(
-				c, mw, f, v.Offset, v.CompressedSize, v.UncompressedSize, dictBytes,
-			)
+		vf, err := verifyAndExtractVariantFacts(f, idx, v, dictBytes, facts.StagingDir, opts, &smallBuf, hashBuf)
+		if err != nil {
+			return err
 		}
-		if decompErr != nil {
-			return fmt.Errorf("decompressing variant %s: %w", v.Level, decompErr)
-		}
-
-		actualHash := hex.EncodeToString(hasher.Sum(nil))
-		if actualHash != v.SHA256 {
-			return fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
-		}
-
-		payloadBytes := decompBuf.Bytes()
-		vf := &VariantFacts{
-			Level:            v.Level,
-			Offset:           v.Offset,
-			CompressedSize:   v.CompressedSize,
-			UncompressedSize: v.UncompressedSize,
-			SHA256:           actualHash,
-			Compression:      v.Compression,
-			Data:             payloadBytes,
-		}
-
-		payloadReader := bytes.NewReader(payloadBytes)
-		if bi, err := format.ReadBuildInfoBounded(payloadReader); err == nil {
-			vf.BuildInfo = bi
-		}
-		if elfFile, err := format.NewELFFileBounded(payloadReader); err == nil {
-			vf.ELFHeader = &elfFile.FileHeader
-			_ = elfFile.Close()
-		}
-
 		facts.EmbeddedVariants[v.Level] = vf
 	}
 
@@ -477,6 +464,151 @@ func decompressAndVerifyVariants(f *os.File, idx *format.Index, expectedTiers []
 		}
 	}
 	return nil
+}
+
+func verifyAndExtractVariantFacts(
+	f *os.File,
+	idx *format.Index,
+	v format.VariantEntry,
+	dictBytes []byte,
+	stagingDir string,
+	opts ValidateOptions,
+	smallBuf *bytes.Buffer,
+	hashBuf []byte,
+) (*VariantFacts, error) {
+	if !opts.RetainVariantData && idx.Version == format.FormatVersion2 && strings.EqualFold(v.Compression, codec.AlgorithmNone) {
+		return verifyUncompressedV2VariantFacts(f, v, hashBuf)
+	}
+	if !opts.RetainVariantData && v.UncompressedSize > variantInlineThresholdBytes {
+		return verifySpooledVariantFacts(f, idx, v, dictBytes, stagingDir)
+	}
+
+	var targetBuf *bytes.Buffer
+	if opts.RetainVariantData {
+		targetBuf = &bytes.Buffer{}
+	} else {
+		smallBuf.Reset()
+		targetBuf = smallBuf
+	}
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(targetBuf, hasher)
+	if err := writeDecompressedVariant(f, idx, v, dictBytes, mw); err != nil {
+		return nil, err
+	}
+
+	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	if actualHash != v.SHA256 {
+		return nil, fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
+	}
+
+	payloadBytes := targetBuf.Bytes()
+	vf := buildVariantFactsFromReader(v, actualHash, bytes.NewReader(payloadBytes))
+	if opts.RetainVariantData {
+		vf.Data = payloadBytes
+	}
+	return vf, nil
+}
+
+func verifyUncompressedV2VariantFacts(
+	r io.ReaderAt,
+	v format.VariantEntry,
+	hashBuf []byte,
+) (*VariantFacts, error) {
+	if v.CompressedSize != v.UncompressedSize {
+		return nil, fmt.Errorf("decompressing variant %s: %w (compressed %d != uncompressed %d)",
+			v.Level, codec.ErrSizeMismatch, v.CompressedSize, v.UncompressedSize)
+	}
+
+	sr := io.NewSectionReader(r, v.Offset, v.UncompressedSize)
+	hasher := sha256.New()
+	n, err := io.CopyBuffer(hasher, sr, hashBuf)
+	if err != nil {
+		return nil, fmt.Errorf("decompressing variant %s: %w", v.Level, err)
+	}
+	if n != v.UncompressedSize {
+		return nil, fmt.Errorf("decompressing variant %s: short read (%d of %d)", v.Level, n, v.UncompressedSize)
+	}
+	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	if actualHash != v.SHA256 {
+		return nil, fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
+	}
+	return buildVariantFactsFromReader(v, actualHash, sr), nil
+}
+
+func verifySpooledVariantFacts(
+	f *os.File,
+	idx *format.Index,
+	v format.VariantEntry,
+	dictBytes []byte,
+	stagingDir string,
+) (*VariantFacts, error) {
+	tmpFile, err := os.CreateTemp(stagingDir, "variant-spool-*")
+	if err != nil {
+		return nil, fmt.Errorf("creating variant spool file for %s: %w", v.Level, err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Truncate(0)
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(tmpFile, hasher)
+	if err := writeDecompressedVariant(f, idx, v, dictBytes, mw); err != nil {
+		return nil, err
+	}
+
+	actualHash := hex.EncodeToString(hasher.Sum(nil))
+	if actualHash != v.SHA256 {
+		return nil, fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
+	}
+	return buildVariantFactsFromReader(v, actualHash, tmpFile), nil
+}
+
+func writeDecompressedVariant(
+	f *os.File,
+	idx *format.Index,
+	v format.VariantEntry,
+	dictBytes []byte,
+	w io.Writer,
+) error {
+	var decompErr error
+	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+		decompErr = format.ReconstructV3Variant(f, idx.V3, v.Level, w, dictBytes, 0)
+	} else {
+		c, err := codec.Get(v.Compression)
+		if err != nil {
+			return fmt.Errorf("getting codec %s: %w", v.Compression, err)
+		}
+		decompErr = codec.DecompressSectionWithOptionalDict(
+			c, w, f, v.Offset, v.CompressedSize, v.UncompressedSize, dictBytes,
+		)
+	}
+	if decompErr != nil {
+		return fmt.Errorf("decompressing variant %s: %w", v.Level, decompErr)
+	}
+	return nil
+}
+
+func buildVariantFactsFromReader(v format.VariantEntry, actualHash string, r io.ReaderAt) *VariantFacts {
+	vf := &VariantFacts{
+		Level:            v.Level,
+		Offset:           v.Offset,
+		CompressedSize:   v.CompressedSize,
+		UncompressedSize: v.UncompressedSize,
+		SHA256:           actualHash,
+		Compression:      v.Compression,
+	}
+	if bi, err := format.ReadBuildInfoBounded(r); err == nil {
+		vf.BuildInfo = bi
+	}
+	if elfFile, err := format.NewELFFileBounded(r); err == nil {
+		vf.ELFHeader = &elfFile.FileHeader
+		_ = elfFile.Close()
+	}
+	return vf
 }
 
 // ExtractArchiveSafely preflights and safely extracts an archive to targetDir.

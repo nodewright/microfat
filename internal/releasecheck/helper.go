@@ -47,6 +47,11 @@ func ParseReleaseArtifactName(name string) (ArtifactIdentity, error) {
 
 // ValidateArtifact dispatches only after checking the explicit versioned kind.
 func ValidateArtifact(filename string) (*ArchiveFacts, error) {
+	return ValidateArtifactWithOptions(filename, ValidateOptions{})
+}
+
+// ValidateArtifactWithOptions dispatches with explicit validation options after checking the versioned kind.
+func ValidateArtifactWithOptions(filename string, opts ValidateOptions) (*ArchiveFacts, error) {
 	identity, err := ParseReleaseArtifactName(filename)
 	if err != nil {
 		return nil, err
@@ -58,7 +63,7 @@ func ValidateArtifact(filename string) (*ArchiveFacts, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ValidateArchive(filename, identity.Arch, contract)
+	return ValidateArchiveWithOptions(filename, identity.Arch, contract, opts)
 }
 
 func validateHelper(filename string, identity ArtifactIdentity) (*ArchiveFacts, error) {

@@ -238,16 +238,21 @@ func newInspectCmd() *cobra.Command {
 				return fmt.Errorf("reading binary manifest: %w", err)
 			}
 
-			var buildInfoReport *pack.BinaryBuildInfo
+			var (
+				buildInfoReport *pack.BinaryBuildInfo
+				stubEngine      string
+			)
 			if showBuildInfo {
-				_, buildInfoReport, err = pack.InspectBuildInfo(f, stat.Size())
+				buildInfoReport, err = pack.InspectBuildInfoWithIndex(f, stat.Size(), idx)
 				if err != nil {
 					return fmt.Errorf("inspecting embedded buildinfo: %w", err)
 				}
+				stubEngine = buildInfoReport.Stub.Engine
+			} else {
+				stubEngine = detectBoundedStubEngine(f, idx, stat.Size())
 			}
 
 			diag := idx.Diagnostics()
-			stubEngine := detectBoundedStubEngine(f, idx, stat.Size())
 			if jsonOutput {
 				out := struct {
 					*format.Index
