@@ -25,11 +25,13 @@ use zrip_core::dict::Dictionary as ZstdDictionary;
 use zrip_core::error::DecompressError as ZstdDecompressError;
 use zrip_core::frame::header::parse_frame_header;
 use zrip_core::frame::ZSTD_MAGIC;
-use zrip_decode::push::{PushDecoder as ZstdPushDecoder, Status as ZstdStatus};
+use zrip_decode::frame::find_frame_compressed_size;
+use zrip_decode::DecompressContext as ZstdDecompressContext;
 
 use crate::cgroup_linux::CgroupLimits;
 use crate::io::{
-    pread_exact, pread_up_to, read_range, write_all_fd, ByteCow, MappedFile, MappedWritableFile,
+    fstat_fd, pread_exact, pread_up_to, read_range, write_all_fd, ByteCow, MappedFile,
+    MappedWritableFile,
 };
 use crate::sha256_hw::FastSha256;
 use crate::telemetry::fatal;
@@ -157,8 +159,19 @@ pub(crate) fn hash_fd_stream_pread(
 }
 
 pub fn hash_fd_stream(fd: libc::c_int, expected_size: u64) -> Result<[u8; 32], &'static str> {
-    if let Some(m) = MappedFile::try_map_fd(fd, expected_size) {
-        return Ok(FastSha256::digest(m.as_slice()));
+    if let Some(st) = fstat_fd(fd) {
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            let actual = u64::try_from(st.st_size).map_err(|_| "cached entry truncated")?;
+            if actual < expected_size {
+                return Err("cached entry truncated");
+            }
+            if actual > expected_size {
+                return Err("cached entry exceeds expected size");
+            }
+            if let Some(m) = MappedFile::try_map_fd(fd, expected_size) {
+                return Ok(FastSha256::digest(m.as_slice()));
+            }
+        }
     }
     hash_fd_stream_pread(fd, expected_size)
 }
@@ -274,69 +287,124 @@ fn parse_zstd_dict(dict_bytes: Option<&[u8]>) -> Result<Option<ZstdDictionary>, 
         .map_err(|_| "invalid zstd dictionary")
 }
 
-pub fn make_zstd_push_decoder(
+pub fn make_zstd_decompress_context(
     dict_bytes: Option<&[u8]>,
-    max_output: usize,
-    max_window: u64,
-) -> Result<ZstdPushDecoder, &'static str> {
-    let eff_win = max_window.clamp(MIN_ZSTD_WINDOW, MAX_ZSTD_WINDOW);
+) -> Result<ZstdDecompressContext, &'static str> {
     Ok(match parse_zstd_dict(dict_bytes)? {
-        Some(dict) => ZstdPushDecoder::with_dict_and_limit(dict, max_output),
-        None => ZstdPushDecoder::with_limit(max_output),
-    }
-    .max_window(eff_win))
+        Some(dict) => ZstdDecompressContext::with_dict(dict),
+        None => ZstdDecompressContext::new(),
+    })
 }
 
-pub fn decompress_zstd_slice_with_decoder(
-    dec: &mut ZstdPushDecoder,
+pub fn validate_zstd_frames_window(src: &[u8], max_window: u64) -> Result<bool, &'static str> {
+    let eff_win = max_window.clamp(MIN_ZSTD_WINDOW, MAX_ZSTD_WINDOW);
+    let mut offset = 0usize;
+    let mut skips = 0usize;
+    let mut saw_zstd_frame = false;
+
+    while offset < src.len() {
+        if src.len() - offset < 4 {
+            return Err("zstd decompression failed: truncated zstd frame");
+        }
+        let magic = u32::from_le_bytes([
+            src[offset],
+            src[offset + 1],
+            src[offset + 2],
+            src[offset + 3],
+        ]);
+        if (magic & ZSTD_SKIPPABLE_MASK) == ZSTD_SKIPPABLE_BASE {
+            if src.len() - offset < 8 {
+                return Err("zstd decompression failed: truncated zstd frame");
+            }
+            skips += 1;
+            if skips > ZSTD_MAX_SKIPPABLE_FRAMES {
+                return Err("zstd decompression failed: excessive consecutive skippable frames");
+            }
+            let skip_len = u32::from_le_bytes([
+                src[offset + 4],
+                src[offset + 5],
+                src[offset + 6],
+                src[offset + 7],
+            ]) as usize;
+            let skip_total = skip_len
+                .checked_add(8)
+                .ok_or("zstd decompression failed: truncated zstd frame")?;
+            if skip_total > src.len() - offset {
+                return Err("zstd decompression failed: truncated zstd frame");
+            }
+            offset += skip_total;
+            continue;
+        }
+
+        if magic != ZSTD_MAGIC {
+            return Err(zstd_err_msg(ZstdDecompressError::BadMagic));
+        }
+        skips = 0;
+        saw_zstd_frame = true;
+
+        if offset + 4 >= src.len() {
+            return Err(zstd_err_msg(ZstdDecompressError::InputExhausted));
+        }
+        let fhd = src[offset + 4];
+        if (fhd & 0x20) == 0 {
+            if offset + 5 >= src.len() {
+                return Err(zstd_err_msg(ZstdDecompressError::InputExhausted));
+            }
+            let _ = parse_zstd_window_descriptor(fhd, src[offset + 5])?;
+        } else {
+            let _ = parse_zstd_window_descriptor(fhd, 0)?;
+        }
+
+        let hdr = parse_frame_header(&src[offset..]).map_err(|e| match e {
+            ZstdDecompressError::WindowTooLarge { .. } => {
+                "zstd frame window exceeds maximum allowed size"
+            }
+            other => zstd_err_msg(other),
+        })?;
+        if hdr.window_size > MAX_ZSTD_WINDOW {
+            return Err("zstd frame window exceeds maximum allowed size");
+        }
+        let frame_win = (if hdr.window_size == 0 {
+            hdr.frame_content_size.unwrap_or(MIN_ZSTD_WINDOW)
+        } else {
+            hdr.window_size
+        })
+        .max(MIN_ZSTD_WINDOW);
+        if frame_win > MAX_ZSTD_WINDOW || frame_win > eff_win {
+            return Err("zstd frame window exceeds maximum allowed size");
+        }
+
+        let frame_len = find_frame_compressed_size(&src[offset..]).map_err(|e| match e {
+            ZstdDecompressError::WindowTooLarge { .. } => {
+                "zstd frame window exceeds maximum allowed size"
+            }
+            other => zstd_err_msg(other),
+        })?;
+        if frame_len == 0 || frame_len > src.len() - offset {
+            return Err("zstd decompression failed: truncated zstd frame");
+        }
+        offset += frame_len;
+    }
+
+    Ok(saw_zstd_frame)
+}
+
+pub fn decompress_zstd_slice_with_context(
+    ctx: &mut ZstdDecompressContext,
     src: &[u8],
     dst: &mut [u8],
+    max_window: u64,
     hasher: &mut FastSha256,
 ) -> Result<usize, &'static str> {
-    dec.reset();
-    let mut in_pos = 0usize;
-    let mut out_pos = 0usize;
-    let mut overflow_probe = [0u8; 1];
-    loop {
-        let probing = out_pos >= dst.len();
-        let progress = if probing {
-            let p = dec
-                .decode(&src[in_pos..], &mut overflow_probe)
-                .map_err(zstd_err_msg)?;
-            if p.produced > 0 {
-                return Err("decompressed payload exceeds declared UncompressedSize");
-            }
-            p
-        } else {
-            dec.decode(&src[in_pos..], &mut dst[out_pos..])
-                .map_err(zstd_err_msg)?
-        };
-        in_pos += progress.consumed;
-        if progress.produced > 0 {
-            let end = out_pos + progress.produced;
-            hasher.update(&dst[out_pos..end]);
-            out_pos = end;
-        }
-        match progress.status {
-            ZstdStatus::NeedsOutput => {
-                if probing || dec.has_pending_output() {
-                    return Err("decompressed payload exceeds declared UncompressedSize");
-                }
-            }
-            ZstdStatus::NeedsInput => {
-                if in_pos >= src.len() || (progress.consumed == 0 && progress.produced == 0) {
-                    dec.finish().map_err(zstd_err_msg)?;
-                    return Ok(out_pos);
-                }
-            }
-            ZstdStatus::Finished => {
-                if in_pos >= src.len() {
-                    dec.finish().map_err(zstd_err_msg)?;
-                    return Ok(out_pos);
-                }
-            }
-        }
+    if !validate_zstd_frames_window(src, max_window)? {
+        return Ok(0);
     }
+    let produced = ctx.decompress_to_slice(src, dst).map_err(zstd_err_msg)?;
+    if produced > dst.len() {
+        return Err("decompressed payload exceeds declared UncompressedSize");
+    }
+    hasher.update(&dst[..produced]);
+    Ok(produced)
 }
 
 pub fn decompress_zstd_slice(
@@ -346,8 +414,17 @@ pub fn decompress_zstd_slice(
     max_window: u64,
     hasher: &mut FastSha256,
 ) -> Result<usize, &'static str> {
-    let mut dec = make_zstd_push_decoder(dict_bytes, dst.len(), max_window)?;
-    decompress_zstd_slice_with_decoder(&mut dec, src, dst, hasher)
+    if !validate_zstd_frames_window(src, max_window)? {
+        let _ = parse_zstd_dict(dict_bytes)?;
+        return Ok(0);
+    }
+    let mut ctx = make_zstd_decompress_context(dict_bytes)?;
+    let produced = ctx.decompress_to_slice(src, dst).map_err(zstd_err_msg)?;
+    if produced > dst.len() {
+        return Err("decompressed payload exceeds declared UncompressedSize");
+    }
+    hasher.update(&dst[..produced]);
+    Ok(produced)
 }
 
 fn lz4_copy_from_slice_to_dst(
@@ -601,173 +678,6 @@ fn write_verified_chunk(
     Ok(())
 }
 
-fn decompress_zstd_streaming_into_slice(
-    src_fd: libc::c_int,
-    variant: &SelectedVariant<'_>,
-    dst: &mut [u8],
-    dict_bytes: Option<&[u8]>,
-    max_window: u64,
-    sha_hasher: &mut FastSha256,
-) -> Result<usize, &'static str> {
-    let mut dec = make_zstd_push_decoder(dict_bytes, dst.len(), max_window)?;
-    let mut in_buf = vec![0u8; IO_BUF_SIZE];
-    let mut remaining = variant.compressed_size;
-    let mut offset = variant.offset;
-    let mut out_pos = 0usize;
-    let mut overflow_probe = [0u8; 1];
-
-    loop {
-        if remaining == 0 {
-            loop {
-                let probing = out_pos >= dst.len();
-                let p = if probing {
-                    let p = dec.decode(&[], &mut overflow_probe).map_err(zstd_err_msg)?;
-                    if p.produced > 0 {
-                        return Err("decompressed payload exceeds declared UncompressedSize");
-                    }
-                    p
-                } else {
-                    dec.decode(&[], &mut dst[out_pos..]).map_err(zstd_err_msg)?
-                };
-                if p.produced > 0 {
-                    sha_hasher.update(&dst[out_pos..out_pos + p.produced]);
-                    out_pos += p.produced;
-                }
-                if p.status != ZstdStatus::NeedsOutput {
-                    break;
-                }
-                if probing || p.produced == 0 {
-                    return Err("decompressed payload exceeds declared UncompressedSize");
-                }
-            }
-            dec.finish().map_err(zstd_err_msg)?;
-            return Ok(out_pos);
-        }
-
-        let to_read = cmp::min(in_buf.len() as u64, remaining) as usize;
-        pread_exact(src_fd, &mut in_buf[..to_read], offset)
-            .map_err(|_| "failed reading zstd payload chunk")?;
-        offset = offset.saturating_add(to_read as u64);
-        remaining -= to_read as u64;
-
-        let mut in_pos = 0usize;
-        loop {
-            let probing = out_pos >= dst.len();
-            let p = if probing {
-                let p = dec
-                    .decode(&in_buf[in_pos..to_read], &mut overflow_probe)
-                    .map_err(zstd_err_msg)?;
-                if p.produced > 0 {
-                    return Err("decompressed payload exceeds declared UncompressedSize");
-                }
-                p
-            } else {
-                dec.decode(&in_buf[in_pos..to_read], &mut dst[out_pos..])
-                    .map_err(zstd_err_msg)?
-            };
-            in_pos += p.consumed;
-            if p.produced > 0 {
-                sha_hasher.update(&dst[out_pos..out_pos + p.produced]);
-                out_pos += p.produced;
-            }
-            match p.status {
-                ZstdStatus::NeedsOutput => {
-                    if probing || p.produced == 0 {
-                        return Err("decompressed payload exceeds declared UncompressedSize");
-                    }
-                }
-                ZstdStatus::NeedsInput | ZstdStatus::Finished => {
-                    if in_pos >= to_read {
-                        break;
-                    }
-                    if p.consumed == 0 && p.produced == 0 {
-                        return Err("zstd decompression stalled");
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn decompress_zstd_streaming_fd(
-    src_fd: libc::c_int,
-    variant: &SelectedVariant<'_>,
-    dict_bytes: Option<&[u8]>,
-    max_window: u64,
-    target_fd: libc::c_int,
-    sha_hasher: &mut FastSha256,
-) -> Result<u64, &'static str> {
-    let eff_win = max_window.clamp(MIN_ZSTD_WINDOW, MAX_ZSTD_WINDOW);
-    let max_out = usize::try_from(variant.uncompressed_size).unwrap_or(usize::MAX);
-    let mut dec = match parse_zstd_dict(dict_bytes)? {
-        Some(dict) => ZstdPushDecoder::with_dict_and_limit(dict, max_out),
-        None => ZstdPushDecoder::with_limit(max_out),
-    }
-    .max_window(eff_win);
-
-    let mut in_buf = vec![0u8; IO_BUF_SIZE];
-    let mut out_buf = vec![0u8; IO_BUF_SIZE];
-    let mut remaining = variant.compressed_size;
-    let mut offset = variant.offset;
-    let mut written = 0u64;
-
-    loop {
-        if remaining == 0 {
-            loop {
-                let p = dec.decode(&[], &mut out_buf).map_err(zstd_err_msg)?;
-                if p.produced > 0 {
-                    write_verified_chunk(
-                        target_fd,
-                        &out_buf[..p.produced],
-                        &mut written,
-                        variant.uncompressed_size,
-                        sha_hasher,
-                    )?;
-                }
-                if p.status != ZstdStatus::NeedsOutput {
-                    break;
-                }
-            }
-            dec.finish().map_err(zstd_err_msg)?;
-            return Ok(written);
-        }
-
-        let to_read = cmp::min(in_buf.len() as u64, remaining) as usize;
-        pread_exact(src_fd, &mut in_buf[..to_read], offset)
-            .map_err(|_| "failed reading zstd payload chunk")?;
-        offset = offset.saturating_add(to_read as u64);
-        remaining -= to_read as u64;
-
-        let mut in_pos = 0usize;
-        loop {
-            let p = dec
-                .decode(&in_buf[in_pos..to_read], &mut out_buf)
-                .map_err(zstd_err_msg)?;
-            in_pos += p.consumed;
-            if p.produced > 0 {
-                write_verified_chunk(
-                    target_fd,
-                    &out_buf[..p.produced],
-                    &mut written,
-                    variant.uncompressed_size,
-                    sha_hasher,
-                )?;
-            }
-            match p.status {
-                ZstdStatus::NeedsOutput => continue,
-                ZstdStatus::NeedsInput | ZstdStatus::Finished => {
-                    if in_pos >= to_read {
-                        break;
-                    }
-                    if p.consumed == 0 && p.produced == 0 {
-                        return Err("zstd decompression stalled");
-                    }
-                }
-            }
-        }
-    }
-}
-
 pub fn verify_variant_integrity(
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
@@ -855,14 +765,10 @@ pub fn extract_variant_to_fd_with_mmap(
                 (Compression::Zstd, Some(src)) => {
                     decompress_zstd_slice(src, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
                 }
-                (Compression::Zstd, None) => decompress_zstd_streaming_into_slice(
-                    src_fd,
-                    variant,
-                    dst,
-                    dict_bytes,
-                    zstd_max_window,
-                    &mut sha_hasher,
-                )?,
+                (Compression::Zstd, None) => {
+                    let raw = read_variant_bytes(src_fd, variant)?;
+                    decompress_zstd_slice(&raw, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
+                }
             };
             // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE`.
             drop(dst_map);
@@ -912,14 +818,42 @@ pub fn extract_variant_to_fd_with_mmap(
                 w
             }
         }
-        Compression::Zstd => decompress_zstd_streaming_fd(
-            src_fd,
-            variant,
-            dict_bytes,
-            zstd_max_window,
-            target_fd,
-            &mut sha_hasher,
-        )?,
+        Compression::Zstd => {
+            let uncomp_len = usize::try_from(variant.uncompressed_size)
+                .map_err(|_| "uncompressed size overflows usize")?;
+            let mut full_dst = vec![0u8; uncomp_len];
+            let n = match mapped_slice {
+                Some(src) => decompress_zstd_slice(
+                    src,
+                    &mut full_dst,
+                    dict_bytes,
+                    zstd_max_window,
+                    &mut sha_hasher,
+                )?,
+                None => {
+                    let raw = read_variant_bytes(src_fd, variant)?;
+                    decompress_zstd_slice(
+                        &raw,
+                        &mut full_dst,
+                        dict_bytes,
+                        zstd_max_window,
+                        &mut sha_hasher,
+                    )?
+                }
+            };
+            if target_fd >= 0 {
+                write_all_fd(target_fd, &full_dst[..n]).map_err(|errno| match errno {
+                    libc::ENOSPC => {
+                        "failed writing decompressed zstd payload: no space left on device (ENOSPC)"
+                    }
+                    libc::EROFS => {
+                        "failed writing decompressed zstd payload: read-only file system (EROFS)"
+                    }
+                    _ => "failed writing decompressed zstd payload",
+                })?;
+            }
+            n as u64
+        }
         Compression::Lz4 => {
             let uncomp_len = usize::try_from(variant.uncompressed_size)
                 .map_err(|_| "uncompressed size overflows usize")?;
@@ -1361,6 +1295,125 @@ mod tests {
     }
 
     #[test]
+    fn zstd_slice_enforces_multiframe_window_and_skippable_bounds() {
+        // 1. Concatenated valid frames + skippable frames succeed and hash all produced bytes.
+        let part1 = b"first-zstd-frame-";
+        let part2 = b"second-zstd-frame!";
+        let mut multi = zstd_compress_raw_uncompressed_frame(part1);
+        multi.extend_from_slice(&ZSTD_SKIPPABLE_BASE.to_le_bytes());
+        multi.extend_from_slice(&2u32.to_le_bytes());
+        multi.extend_from_slice(b"hi");
+        multi.extend_from_slice(&zstd_compress_raw_uncompressed_frame(part2));
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(part1);
+        expected.extend_from_slice(part2);
+
+        let mut dst = vec![0u8; expected.len()];
+        let mut h = FastSha256::new();
+        let n = decompress_zstd_slice(&multi, &mut dst, None, MAX_ZSTD_WINDOW, &mut h).unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(dst, expected);
+        assert_eq!(h.finalize(), FastSha256::digest(&expected));
+
+        // 2. Second frame with 256 MiB window (FHD=0x00, Window_Desc=0x90) must fail LAW-KANI-06.
+        let mut bad_win = zstd_compress_raw_uncompressed_frame(part1);
+        bad_win.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x90, 0x01, 0x00, 0x00]);
+        let mut dst2 = vec![0u8; part1.len()];
+        assert!(decompress_zstd_slice(
+            &bad_win,
+            &mut dst2,
+            None,
+            MAX_ZSTD_WINDOW,
+            &mut FastSha256::new()
+        )
+        .is_err());
+
+        // 3. Second frame exceeding caller-clamped eff_win (e.g. 64 KiB frame under 32 KiB cap) fails.
+        let mut win_64k = zstd_compress_raw_uncompressed_frame(part1);
+        win_64k.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x30, 0x01, 0x00, 0x00]);
+        assert!(decompress_zstd_slice(
+            &win_64k,
+            &mut dst2,
+            None,
+            32 * 1024,
+            &mut FastSha256::new()
+        )
+        .is_err());
+
+        // 4. 9 consecutive skippable frames between valid frames fail closed.
+        let mut skip9 = zstd_compress_raw_uncompressed_frame(part1);
+        for _ in 0..=ZSTD_MAX_SKIPPABLE_FRAMES {
+            skip9.extend_from_slice(&ZSTD_SKIPPABLE_BASE.to_le_bytes());
+            skip9.extend_from_slice(&0u32.to_le_bytes());
+        }
+        skip9.extend_from_slice(&zstd_compress_raw_uncompressed_frame(part2));
+        assert!(decompress_zstd_slice(
+            &skip9,
+            &mut dst,
+            None,
+            MAX_ZSTD_WINDOW,
+            &mut FastSha256::new()
+        )
+        .is_err());
+
+        // 5. Empty or skippable-only inputs return 0 produced bytes cleanly.
+        let mut empty_dst = [];
+        assert_eq!(
+            decompress_zstd_slice(
+                b"",
+                &mut empty_dst,
+                None,
+                MAX_ZSTD_WINDOW,
+                &mut FastSha256::new()
+            ),
+            Ok(0)
+        );
+        let mut skip_only = Vec::new();
+        skip_only.extend_from_slice(&ZSTD_SKIPPABLE_BASE.to_le_bytes());
+        skip_only.extend_from_slice(&3u32.to_le_bytes());
+        skip_only.extend_from_slice(b"abc");
+        assert_eq!(
+            decompress_zstd_slice(
+                &skip_only,
+                &mut empty_dst,
+                None,
+                MAX_ZSTD_WINDOW,
+                &mut FastSha256::new()
+            ),
+            Ok(0)
+        );
+
+        // 6. Truncated header bounds (offset+4 / offset+5) and trailing garbage fail closed.
+        assert!(decompress_zstd_slice(
+            &[0x28, 0xB5, 0x2F, 0xFD],
+            &mut empty_dst,
+            None,
+            MAX_ZSTD_WINDOW,
+            &mut FastSha256::new()
+        )
+        .is_err());
+        assert!(decompress_zstd_slice(
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x00],
+            &mut empty_dst,
+            None,
+            MAX_ZSTD_WINDOW,
+            &mut FastSha256::new()
+        )
+        .is_err());
+        let mut trailing_junk = zstd_compress_raw_uncompressed_frame(part1);
+        trailing_junk.extend_from_slice(b"junk");
+        assert!(decompress_zstd_slice(
+            &trailing_junk,
+            &mut dst2,
+            None,
+            MAX_ZSTD_WINDOW,
+            &mut FastSha256::new()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn zstd_error_messages_preserve_runtime_qualification_classification() {
         let cases = [
             ZstdDecompressError::BadMagic,
@@ -1528,6 +1581,27 @@ mod tests {
             hash_fd_stream(fd.as_raw_fd(), 0),
             Err("cached entry exceeds expected size")
         );
+
+        // #792: hash_fd_stream verifies fstat size before mmap on exact, truncated, and oversized files.
+        let dir = make_temp_dir("hash-fstat");
+        let reg_path = dir.join("entry.bin");
+        let reg_payload = b"fstat-before-mmap-verified-payload-0123456789".repeat(128);
+        fs::write(&reg_path, &reg_payload).unwrap();
+        let reg_c = bytes_to_cstr(reg_path.as_os_str().as_bytes()).unwrap();
+        let reg_fd = open_nul_readonly(&reg_c).unwrap();
+        assert_eq!(
+            hash_fd_stream(reg_fd.as_raw_fd(), reg_payload.len() as u64),
+            Ok(FastSha256::digest(&reg_payload))
+        );
+        assert_eq!(
+            hash_fd_stream(reg_fd.as_raw_fd(), (reg_payload.len() as u64) + 4096),
+            Err("cached entry truncated")
+        );
+        assert_eq!(
+            hash_fd_stream(reg_fd.as_raw_fd(), (reg_payload.len() as u64) - 1),
+            Err("cached entry exceeds expected size")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1831,6 +1905,36 @@ mod tests {
         )
         .expect("unmapped Zstd with allow_mmap_dst=true must stream cleanly");
         assert_eq!(fs::read(&zstd_dst_path).unwrap(), zstd_raw);
+
+        // Non-mmap dst (allow_mmap_dst=false) and verify_variant_integrity (target_fd=-1) with Zstd.
+        let zstd_nommap_path = dir.join("unmapped_zstd_nommap.out");
+        let zstd_nommap_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&zstd_nommap_path)
+            .unwrap();
+        extract_variant_to_fd_with_mmap(
+            zstd_src_fd.as_raw_fd(),
+            None,
+            &zstd_var,
+            None,
+            MAX_ZSTD_WINDOW,
+            std::os::unix::io::AsRawFd::as_raw_fd(&zstd_nommap_file),
+            false,
+        )
+        .expect("unmapped Zstd with allow_mmap_dst=false must extract cleanly");
+        assert_eq!(fs::read(&zstd_nommap_path).unwrap(), zstd_raw);
+        let zstd_map = MappedFile::try_map_fd(zstd_src_fd.as_raw_fd(), zstd_comp.len() as u64);
+        verify_variant_integrity(
+            zstd_src_fd.as_raw_fd(),
+            zstd_map.as_ref(),
+            &zstd_var,
+            None,
+            MAX_ZSTD_WINDOW,
+        )
+        .expect("verify_variant_integrity with Zstd must pass");
 
         // Unmapped Compression::None with allow_mmap_dst=true must reject compressed_size != uncompressed_size.
         let none_src_path = dir.join("none-mismatch.src");

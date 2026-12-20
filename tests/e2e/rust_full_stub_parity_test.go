@@ -17,23 +17,24 @@ import (
 )
 
 const (
-	rustFullFlagHelp          = "--microfat:help"
-	rustFullFlagSpecialize    = "--microfat:specialize"
-	rustFullFlagTrimTo        = "--microfat:trim-to"
-	rustFullFlagSpecializeTo  = "--microfat:specialize-to"
-	rustFullFlagOptimize      = "--microfat:optimize"
-	rustFullFlagOptimizeTo    = "--microfat:optimize-to"
-	rustFullFlagBreakLinks    = "--microfat:break-hardlinks"
-	rustFullFlagStripPolicy   = "--microfat:metadata-policy=strip"
-	rustFullInvalidPolicyFlag = "--microfat:metadata-policy=invalid"
-	rustFullEnvLogJSON        = "MICROFAT_LOG=json"
-	rustFullEnvEpoch          = "SOURCE_DATE_EPOCH"
-	rustFullPinnedEpoch       = int64(1700001234)
-	rustFullFileModeExec      = os.FileMode(0o755)
-	rustFullFileModeSticky    = os.FileMode(0o755) | os.ModeSticky
-	rustFullFileModeGroupW    = os.FileMode(0o775)
-	rustFullCorruptPrefixLen  = 4
-	rustFullSingleVariantLen  = 1
+	rustFullFlagHelp            = "--microfat:help"
+	rustFullFlagSpecialize      = "--microfat:specialize"
+	rustFullFlagTrimTo          = "--microfat:trim-to"
+	rustFullFlagSpecializeTo    = "--microfat:specialize-to"
+	rustFullFlagOptimize        = "--microfat:optimize"
+	rustFullFlagOptimizeTo      = "--microfat:optimize-to"
+	rustFullFlagBreakLinks      = "--microfat:break-hardlinks"
+	rustFullFlagStripPolicy     = "--microfat:metadata-policy=strip"
+	rustFullInvalidPolicyFlag   = "--microfat:metadata-policy=invalid"
+	rustFullEnvLogJSON          = "MICROFAT_LOG=json"
+	rustFullEnvEpoch            = "SOURCE_DATE_EPOCH"
+	rustFullPinnedEpoch         = int64(1700001234)
+	rustFullFileModeExec        = os.FileMode(0o755)
+	rustFullFileModeSticky      = os.FileMode(0o755) | os.ModeSticky
+	rustFullFileModeGroupW      = os.FileMode(0o775)
+	rustFullCorruptPrefixLen    = 4
+	rustFullSingleVariantLen    = 1
+	rustFullDuplicateVariantLen = 2
 )
 
 func unmarshalBinaryInfoJSON(t *testing.T, stdout string) format.BinaryInfo {
@@ -137,6 +138,50 @@ func TestRustStubFullMetaRoutingAndSelectionFailure(t *testing.T) {
 					require.True(t, r.Valid)
 					_, statErr := os.Stat(r.CachedPath)
 					require.NoError(t, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("RejectsUnknownFlagsAndPositionalArgs", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			fatPath string
+		}{
+			{name: "V2", fatPath: fatV2},
+			{name: "V3", fatPath: fatV3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				badCases := [][]string{
+					{rustFullFlagHelp + "=foo"},
+					{rustFullFlagHelp, "--bogus"},
+					{rustFullFlagHelp, cacheExecutableJSON},
+					{rustFullFlagHelp, "--"},
+					{rustFullFlagHelp, "stray"},
+					{rustStubInfoFlag, "--bogus"},
+					{rustStubInfoFlag, "--verify"},
+					{stubInfoJSONFlag, "--"},
+					{rustStubInfoFlag, "stray"},
+					{rustStubPrewarmFlag, "--bogus"},
+					{rustStubPrewarmFlag + "=all", "--"},
+					{rustStubPrewarmFlag + "=all", "stray"},
+				}
+				for _, modeEnv := range [][]string{
+					stubInfoProcessEnvironment(t.TempDir(), "MICROFAT_CACHE_DIR="+t.TempDir()),
+					stubInfoProcessEnvironment(
+						t.TempDir(),
+						"MICROFAT_CACHE_DIR="+t.TempDir(),
+						rustStubForceLevelEnvPrefix+"v99",
+					),
+				} {
+					for _, args := range badCases {
+						out, errOut, code, execErr := executeFatBinary(t, tc.fatPath, modeEnv, args...)
+						require.Error(t, execErr, "expected error for args %v (out=%q err=%q)", args, out, errOut)
+						require.NotEqual(t, defaultExitCode, code, "expected non-zero exit for args %v", args)
+						require.NotContains(t, out, rustStubPayloadTag)
+					}
 				}
 			})
 		}
@@ -292,6 +337,56 @@ func TestRustStubFullPrewarmAndVerify(t *testing.T) {
 		require.NotEqual(t, defaultExitCode, code)
 		require.Contains(t, errOut, "refusal to prewarm over symlink or non-regular file")
 		require.Contains(t, errOut, `"event":"dispatch_error"`)
+	})
+
+	t.Run("DeduplicatesAliasedDigestsAcrossPrewarmAndVerify", func(t *testing.T) {
+		t.Parallel()
+		aliasPayload := filepath.Join(t.TempDir(), "alias-payload")
+		require.NoError(t, compileBinary("./testdata/whitespace_reporter", aliasPayload,
+			[]string{envBaselineAMD64, "GOARM64=" + manifestARM64Base}))
+		lvlA, lvlB := manifestARM64Base, "v8.1"
+		if currentHostArch == "amd64" {
+			lvlA, lvlB = "v1", "v2"
+		}
+		aliasFat := filepath.Join(t.TempDir(), "alias-prewarm-v3.fat")
+		creationEpochCommand(
+			t, nil,
+			inputPackCommand,
+			mountArchFlag, currentHostArch,
+			inputStubFlag, fullStub,
+			"--name", "alias-prewarm-v3.fat",
+			"-o", aliasFat,
+			telemetryFormatFlag, "3",
+			"--skip-elf-validation",
+			"-v", lvlA+"="+aliasPayload,
+			"-v", lvlB+"="+aliasPayload,
+		)
+		verifyFatIntegrity(t, aliasFat)
+		cacheDir := filepath.Join(t.TempDir(), "alias-cache")
+		aliasEnv := stubInfoProcessEnvironment(t.TempDir(), "MICROFAT_CACHE_DIR="+cacheDir)
+
+		preOut, preErr, preCode, err := executeFatBinary(t, aliasFat, aliasEnv, rustStubPrewarmFlag+"=all,json")
+		require.NoError(t, err, preErr)
+		require.Equal(t, defaultExitCode, preCode)
+		telemPre := unmarshalPrewarmJSON(t, preOut)
+		require.Len(t, telemPre.Results, rustFullDuplicateVariantLen)
+		require.True(t, telemPre.Results[0].Valid)
+		require.False(t, telemPre.Results[0].AlreadyCached)
+		require.Equal(t, format.PrewarmStatusExtracted, telemPre.Results[0].Status)
+		require.True(t, telemPre.Results[1].Valid)
+		require.True(t, telemPre.Results[1].AlreadyCached)
+		require.Zero(t, telemPre.Results[1].DecompressionUs)
+		require.Equal(t, format.PrewarmStatusAlreadyCached, telemPre.Results[1].Status)
+
+		verOut, verErr, verCode, err := executeFatBinary(t, aliasFat, aliasEnv, rustStubPrewarmFlag+"=all,verify,json")
+		require.NoError(t, err, verErr)
+		require.Equal(t, defaultExitCode, verCode)
+		telemVer := unmarshalPrewarmJSON(t, verOut)
+		require.Len(t, telemVer.Results, rustFullDuplicateVariantLen)
+		for _, r := range telemVer.Results {
+			require.True(t, r.Valid)
+			require.Equal(t, format.PrewarmStatusValid, r.Status)
+		}
 	})
 }
 
