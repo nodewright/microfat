@@ -156,3 +156,12 @@ func TestManifestAndBuildOptionsV3ChunkSize(t *testing.T) {
 	optsDefaultUnset := assemblePackOptions(mDefault, "stub", "out", "app", compiled, BuildOptions{FormatVersion: format.FormatVersion3})
 	assert.Equal(t, 0, optsDefaultUnset.V3AvgChunkSize)
 }
+
+func TestSortVariantsByMicroarchRankTieBreaker(t *testing.T) {
+	t.Parallel()
+
+	got := sortVariantsByMicroarchRank(testArchAMD64, []VariantConfig{{Level: "v2"}, {Level: "amd64_v2"}})
+	require.Len(t, got, 2)
+	assert.Equal(t, "amd64_v2", got[0].Level)
+	assert.Equal(t, "v2", got[1].Level)
+}

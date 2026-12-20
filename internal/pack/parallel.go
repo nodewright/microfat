@@ -138,22 +138,195 @@ func resolvePackWorkersForOptions(plans []variantWorkPlan, opts *Options) int {
 	return workers
 }
 
+// EffectiveCPUBudget returns the usable CPU concurrency budget bounded by
+// GOMAXPROCS and any finite cgroup CPU quota.
+func EffectiveCPUBudget() int {
+	cpuBudget := max(readPackGOMAXPROCSFunc(), 1)
+	limits, limitsErr := readPackCgroupLimitsFunc()
+	if limitsErr == nil && limits.CPUs > 0 && limits.CPUs < cpuBudget {
+		cpuBudget = limits.CPUs
+	}
+	return max(cpuBudget, 1)
+}
+
+// EffectiveMemoryCeiling returns the tightest finite memory ceiling in bytes across
+// cgroup v1/v2 limits, Go's runtime GOMEMLIMIT, and host /proc/meminfo MemAvailable,
+// along with whether a finite ceiling was detected.
+func EffectiveMemoryCeiling() (int64, bool) {
+	limits, limitsErr := readPackCgroupLimitsFunc()
+	return effectivePackMemoryCeiling(limits, limitsErr == nil)
+}
+
+// MemoryBudget coordinates concurrent memory reservations across compilation child
+// processes and streaming packaging workers against a shared memory ceiling.
+// When no reservation is currently active (InUseBytes == 0), a single admission
+// always proceeds to guarantee forward progress and prevent deadlock under tight ceilings.
+type MemoryBudget struct {
+	mu         sync.Mutex
+	cond       *sync.Cond
+	hasCeiling bool
+	ceiling    int64
+	budget     int64
+	inUse      int64
+	peak       int64
+}
+
+// NewMemoryBudget constructs a shared MemoryBudget from EffectiveMemoryCeiling.
+func NewMemoryBudget() *MemoryBudget {
+	ceiling, hasCeiling := EffectiveMemoryCeiling()
+	return NewMemoryBudgetWithCeiling(ceiling, hasCeiling)
+}
+
+// NewMemoryBudgetWithCeiling constructs a MemoryBudget using an explicit ceiling.
+func NewMemoryBudgetWithCeiling(ceilingBytes int64, hasCeiling bool) *MemoryBudget {
+	b := &MemoryBudget{
+		hasCeiling: hasCeiling,
+		ceiling:    max(ceilingBytes, int64(0)),
+	}
+	b.cond = sync.NewCond(&b.mu)
+	if hasCeiling && ceilingBytes > 0 {
+		usable := (ceilingBytes / packUsableMemoryDenominator) * packUsableMemoryNumerator
+		if usable > packBaseMemoryReserveBytes {
+			b.budget = usable - packBaseMemoryReserveBytes
+		}
+	}
+	return b
+}
+
+// HasCeiling reports whether a finite memory ceiling bounds this coordinator.
+func (b *MemoryBudget) HasCeiling() bool {
+	return b != nil && b.hasCeiling
+}
+
+// CeilingBytes returns the raw effective memory ceiling in bytes, or 0 if unbounded.
+func (b *MemoryBudget) CeilingBytes() int64 {
+	if b == nil || !b.hasCeiling {
+		return 0
+	}
+	return b.ceiling
+}
+
+// WorkerBudgetBytes returns the usable worker budget in bytes after reserving base overhead.
+func (b *MemoryBudget) WorkerBudgetBytes() int64 {
+	if b == nil || !b.hasCeiling {
+		return 0
+	}
+	return b.budget
+}
+
+// InUseBytes returns the currently reserved memory in bytes.
+func (b *MemoryBudget) InUseBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	inUse := b.inUse
+	b.mu.Unlock()
+	return inUse
+}
+
+// PeakUsedBytes returns the maximum concurrent memory reservation observed.
+func (b *MemoryBudget) PeakUsedBytes() int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	peak := b.peak
+	b.mu.Unlock()
+	return peak
+}
+
+// MaxWorkersForCost computes how many concurrent workers of costBytes fit within
+// the worker budget, always returning at least 1.
+func (b *MemoryBudget) MaxWorkersForCost(maxWorkers int, costBytes int64) int {
+	if maxWorkers <= 1 || b == nil || !b.hasCeiling {
+		return max(maxWorkers, 1)
+	}
+	if b.budget <= 0 {
+		return 1
+	}
+	cost := max(costBytes, int64(1))
+	return max(min(maxWorkers, int(b.budget/cost)), 1)
+}
+
+// Acquire reserves costBytes from the shared budget, waiting until enough budget
+// is available (or no other reservation is active) or ctx is cancelled.
+// The returned release function is idempotent.
+func (b *MemoryBudget) Acquire(ctx context.Context, costBytes int64) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	cost := max(costBytes, int64(0))
+	if b == nil || !b.hasCeiling || cost == 0 {
+		return func() {}, nil
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	var stopCancel func() bool
+	if ctx != nil && ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, func() {
+			b.mu.Lock()
+			b.cond.Broadcast()
+			b.mu.Unlock()
+		})
+		defer stopCancel()
+	}
+
+	for b.inUse > 0 && cost > b.budget-b.inUse {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		b.cond.Wait()
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	if cost > math.MaxInt64-b.inUse {
+		b.inUse = math.MaxInt64
+	} else {
+		b.inUse += cost
+	}
+	if b.inUse > b.peak {
+		b.peak = b.inUse
+	}
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			if cost >= b.inUse {
+				b.inUse = 0
+			} else {
+				b.inUse -= cost
+			}
+			b.cond.Broadcast()
+			b.mu.Unlock()
+		})
+	}
+	return release, nil
+}
+
 func resolvePackWorkerCount(plans []variantWorkPlan) int {
 	if len(plans) < packMinParallelVariants {
 		return 1
 	}
 
-	cpuBudget := readPackGOMAXPROCSFunc()
-	limits, limitsErr := readPackCgroupLimitsFunc()
-	if limitsErr == nil && limits.CPUs > 0 && limits.CPUs < cpuBudget {
-		cpuBudget = limits.CPUs
-	}
+	cpuBudget := EffectiveCPUBudget()
 	if cpuBudget < packMinParallelVariants {
 		return 1
 	}
 
 	maxWorkers := min(len(plans), cpuBudget)
-	memCeiling, hasCeiling := effectivePackMemoryCeiling(limits, limitsErr == nil)
+	memCeiling, hasCeiling := EffectiveMemoryCeiling()
 	if !hasCeiling {
 		return maxWorkers
 	}
