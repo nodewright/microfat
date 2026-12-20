@@ -37,6 +37,7 @@ const (
 	v3MinDictHistoryBytes      = 64
 	v3MinDictBlocks            = 2
 	v3MaxDictSampleBytes       = 128 * 1024
+	v3MaxDictTotalSampleBytes  = 4 * packMebiByte
 	v3DictHistoryFraction      = 4
 	v3DictRetryAttempts        = 2
 	v3MinRawDictHistBytes      = 8
@@ -311,8 +312,11 @@ func v3SectionAlignedSpans(raw []byte) []format.V3ExecRange {
 
 func v3ChunkVariantData(raw, probeImg []byte, avgSize int) []format.V3ExecRange {
 	minSize, maxSize, maskS, maskL := v3FastCDCMasks(avgSize)
+	maxAvg := int(format.V3MaxBlockRawSize) / v3CDCSizeMult
 	if avgSize < v3MinChunkFloor {
 		avgSize = v3DefaultChunkSize
+	} else if avgSize > maxAvg {
+		avgSize = maxAvg
 	}
 	spans := v3SectionAlignedSpans(raw)
 	var out []format.V3ExecRange
@@ -588,7 +592,7 @@ func v3StratifiedDictSamples(blocks []*v3PendingBlock, targetDictSize int, inclu
 	var sampleBlocks []*v3PendingBlock
 	totalRaw := 0
 	for _, b := range blocks {
-		if includeAll || b.codecByte == format.V3CodecZstd {
+		if len(b.raw) > 0 && (includeAll || b.codecByte == format.V3CodecZstd) {
 			sampleBlocks = append(sampleBlocks, b)
 			totalRaw += len(b.raw)
 		}
@@ -618,18 +622,49 @@ func v3StratifiedDictSamples(blocks []*v3PendingBlock, targetDictSize int, inclu
 	}
 
 	samples := make([][]byte, 0, len(sampleBlocks)+1)
+	histBytes := 0
 	if hist.Len() >= v3MinRawDictHistBytes {
-		samples = append(samples, hist.Bytes())
+		histSlice := hist.Bytes()
+		histBytes = len(histSlice)
+		samples = append(samples, histSlice)
 	}
+
+	sampleBudget := max(int(v3MaxDictTotalSampleBytes)-histBytes, 0)
+	if totalRaw <= sampleBudget {
+		for _, b := range sampleBlocks {
+			samples = appendV3DictChunks(samples, b.raw)
+		}
+		return samples
+	}
+
+	reserve := 0
+	if sampleBudget >= len(sampleBlocks) {
+		reserve = 1
+	}
+	distributable := sampleBudget - reserve*len(sampleBlocks)
+	remaining := sampleBudget
 	for _, b := range sampleBlocks {
-		s := b.raw
-		for len(s) > v3MaxDictSampleBytes {
-			samples = append(samples, s[:v3MaxDictSampleBytes])
-			s = s[v3MaxDictSampleBytes:]
+		if remaining <= 0 {
+			break
 		}
-		if len(s) > 0 {
-			samples = append(samples, s)
+		share := int((int64(len(b.raw)) * int64(distributable)) / int64(totalRaw))
+		want := min(reserve+share, len(b.raw), remaining)
+		if want <= 0 {
+			continue
 		}
+		remaining -= want
+		samples = appendV3DictChunks(samples, b.raw[:want])
+	}
+	return samples
+}
+
+func appendV3DictChunks(samples [][]byte, src []byte) [][]byte {
+	for len(src) > v3MaxDictSampleBytes {
+		samples = append(samples, src[:v3MaxDictSampleBytes])
+		src = src[v3MaxDictSampleBytes:]
+	}
+	if len(src) > 0 {
+		samples = append(samples, src)
 	}
 	return samples
 }
@@ -750,15 +785,26 @@ func resolveV3BlockWorkersWithBudget(blocks []*v3PendingBlock, workerLimit int, 
 	return max(maxWorkers, 1)
 }
 
+func v3BlockCost(blk *v3PendingBlock) int64 {
+	if blk == nil {
+		return 0
+	}
+	codecName := ""
+	if blk.codecImpl != nil {
+		codecName = blk.codecImpl.Name()
+	}
+	rawCost := int64(blk.rawLen()) * packRawPayloadGCFactor
+	ws := v3BlockEncoderWorkspaceBytes(codecName, blk.compLevel)
+	if rawCost > math.MaxInt64-ws {
+		return math.MaxInt64
+	}
+	return rawCost + ws
+}
+
 func worstV3BlockWorkerBytes(blocks []*v3PendingBlock) int64 {
 	var worstWorkerBytes int64
 	for _, b := range blocks {
-		codecName := ""
-		if b.codecImpl != nil {
-			codecName = b.codecImpl.Name()
-		}
-		est := int64(b.rawLen())*packRawPayloadGCFactor + v3BlockEncoderWorkspaceBytes(codecName, b.compLevel)
-		if est > worstWorkerBytes {
+		if est := v3BlockCost(b); est > worstWorkerBytes {
 			worstWorkerBytes = est
 		}
 	}
@@ -906,10 +952,20 @@ func encodeV3Block(
 	dict []byte,
 	maxBlockBytes int,
 	zstdEncs map[string]*codec.ZstdBlockEncoder,
+	lz4Encs map[string]*codec.LZ4BlockEncoder,
 	scratch *bytes.Buffer,
 	zstdScratch *[]byte,
 	reuseOutput bool,
+	releaseRaw bool,
 ) ([]byte, error) {
+	if blk.codecByte == format.V3CodecNone {
+		if _, isNone := blk.codecImpl.(*codec.NoneCodec); isNone {
+			if releaseRaw || reuseOutput {
+				return blk.raw, nil
+			}
+			return bytes.Clone(blk.raw), nil
+		}
+	}
 	if blk.codecByte == format.V3CodecZstd {
 		if _, isZstd := blk.codecImpl.(*codec.ZstdCodec); isZstd {
 			enc, ok := zstdEncs[blk.compLevel]
@@ -934,6 +990,29 @@ func encodeV3Block(
 			}
 			dst := make([]byte, 0, needCap)
 			return enc.Encode(dst, blk.raw), nil
+		}
+	}
+	if blk.codecByte == format.V3CodecLZ4 {
+		if _, isLZ4 := blk.codecImpl.(*codec.LZ4Codec); isLZ4 {
+			enc, ok := lz4Encs[blk.compLevel]
+			if !ok {
+				var initErr error
+				enc, initErr = codec.NewLZ4BlockEncoder(blk.compLevel)
+				if initErr != nil {
+					return nil, fmt.Errorf("compressing block %d: %w", idx, initErr)
+				}
+				lz4Encs[blk.compLevel] = enc
+			}
+			scratch.Reset()
+			if err := enc.Encode(scratch, blk.raw); err != nil {
+				return nil, fmt.Errorf("compressing block %d: %w", idx, err)
+			}
+			if reuseOutput {
+				return scratch.Bytes(), nil
+			}
+			out := make([]byte, scratch.Len())
+			copy(out, scratch.Bytes())
+			return out, nil
 		}
 	}
 
@@ -1075,6 +1154,7 @@ func runV3CompressWorker(
 		zstdScratch []byte
 	)
 	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
 	defer func() {
 		for _, enc := range zstdEncs {
 			_ = enc.Close()
@@ -1098,7 +1178,7 @@ func runV3CompressWorker(
 			return
 		}
 
-		out, encErr := encodeV3Block(blk, idx, dict, maxBlockBytes, zstdEncs, &scratch, &zstdScratch, useSpool)
+		out, encErr := encodeV3Block(blk, idx, dict, maxBlockBytes, zstdEncs, lz4Encs, &scratch, &zstdScratch, useSpool, releaseRaw)
 		if encErr != nil {
 			setV3FirstError(mu, firstEr, encErr)
 			return
@@ -1200,25 +1280,140 @@ func buildV3IndexFromCompressed(
 	return v3Idx, curOff, nil
 }
 
+func resolveV3IngestWorkers(levels []string, opts *Options, budget *MemoryBudget) int {
+	if len(levels) <= 1 {
+		return 1
+	}
+	maxWorkers := min(EffectiveCPUBudget(), len(levels))
+	if opts != nil && opts.VariantWorkerLimit > 0 {
+		maxWorkers = min(maxWorkers, opts.VariantWorkerLimit)
+	}
+	if budget != nil && budget.HasCeiling() {
+		var worstIngest int64
+		for _, lvl := range levels {
+			cleanPath := filepath.Clean(opts.Variants[lvl])
+			if size, err := opts.statVariantSize(cleanPath); err == nil {
+				cost := estimateV3IngestMemoryBytes(size, opts.V3DisableELFFilter)
+				if cost > worstIngest {
+					worstIngest = cost
+				}
+			}
+		}
+		if worstIngest > 0 {
+			maxWorkers = budget.MaxWorkersForCost(maxWorkers, worstIngest)
+		}
+	}
+	return max(maxWorkers, 1)
+}
+
+func ingestV3VariantFromFile(
+	ctx context.Context,
+	normLevel, cleanPath string,
+	opts *Options,
+	budget *MemoryBudget,
+	probeScratch, chunkScratch *[]byte,
+) (*v3IngestedVariant, error) {
+	f, size, err := opts.openVariantBoundedReaderAt(cleanPath, format.V3MaxPayloadSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, cleanPath, err)
+	}
+	ingestCost := estimateV3IngestMemoryBytes(size, opts.V3DisableELFFilter)
+	release, acqErr := budget.Acquire(ctx, ingestCost)
+	if acqErr != nil {
+		_ = f.Close()
+		return nil, acqErr
+	}
+	defer release()
+
+	raw, readErr := readBoundedFromFile(f, size, format.V3MaxPayloadSize)
+	_ = f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, cleanPath, readErr)
+	}
+
+	return ingestV3VariantIsolated(normLevel, raw, opts, probeScratch, chunkScratch)
+}
+
+func ingestV3VariantsParallel(
+	opts *Options,
+	levels []string,
+	budget *MemoryBudget,
+) ([]*v3IngestedVariant, error) {
+	ingested := make([]*v3IngestedVariant, len(levels))
+	errs := make([]error, len(levels))
+	workers := resolveV3IngestWorkers(levels, opts, budget)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	jobs := make(chan int, len(levels))
+	for i := range levels {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for range workers {
+		wg.Go(func() {
+			var probeScratch, chunkScratch []byte
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				lvl := levels[idx]
+				norm := format.NormalizeVariant(lvl)
+				cleanPath := filepath.Clean(opts.Variants[lvl])
+				iv, err := ingestV3VariantFromFile(ctx, norm, cleanPath, opts, budget, &probeScratch, &chunkScratch)
+				if err != nil {
+					errMu.Lock()
+					errs[idx] = err
+					if firstErr == nil && !errors.Is(err, context.Canceled) {
+						firstErr = err
+					}
+					errMu.Unlock()
+					cancel()
+					return
+				}
+				ingested[idx] = iv
+			}
+		})
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ingested, nil
+}
+
 func packV3(opts *Options, levels []string, createdUnix int64, abiReport *ArtifactABIReport) (*format.Index, error) {
+	budget := NewMemoryBudget()
+	ingested, err := ingestV3VariantsParallel(opts, levels, budget)
+	if err != nil {
+		return nil, err
+	}
+
 	state := &v3BuildState{
 		blockIdxByID: make(map[v3BlockKey]uint32),
 	}
 	variants := make([]format.V3VariantMeta, 0, len(levels))
-	for _, lvl := range levels {
-		norm := format.NormalizeVariant(lvl)
-		raw, err := opts.readVariantBoundedInput(filepath.Clean(opts.Variants[lvl]), format.V3MaxPayloadSize)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, opts.Variants[lvl], err)
+	for i, iv := range ingested {
+		meta, mergeErr := state.mergeIngestedVariant(iv)
+		if mergeErr != nil {
+			return nil, mergeErr
 		}
-		meta, err := state.ingestVariant(norm, raw, opts)
-		if err != nil {
-			return nil, err
-		}
+		ingested[i] = nil
 		variants = append(variants, meta)
 	}
-	state.probeScratch = nil
-	state.chunkScratch = nil
 
 	if opts.V3PruneRedundant {
 		pruneReport := pruneRedundantV3Variants(state, variants, opts, abiReport)
@@ -1232,7 +1427,6 @@ func packV3(opts *Options, levels []string, createdUnix int64, abiReport *Artifa
 		return nil, err
 	}
 
-	budget := NewMemoryBudget()
 	chosenDict, chosenPool, err := selectV3ProfitableBlocksWithOptions(
 		state, candidateDict, createdUnix, opts, variants, v3DeterministicBlockWindowTarget(opts.V3AvgChunkSize), budget,
 	)
@@ -1878,6 +2072,7 @@ type v3EagerCompressor struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	budget       *MemoryBudget
+	tracker      *spoolBudgetTracker
 	maxWorkers   int
 	windowTarget int
 	releaseRaw   bool
@@ -1892,12 +2087,18 @@ type v3EagerCompressor struct {
 	wg            sync.WaitGroup
 }
 
-func newV3EagerCompressor(budget *MemoryBudget, maxWorkers, windowTarget int, releaseRaw bool) *v3EagerCompressor {
+func newV3EagerCompressor(
+	budget *MemoryBudget,
+	maxWorkers, windowTarget int,
+	releaseRaw bool,
+	tracker *spoolBudgetTracker,
+) *v3EagerCompressor {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &v3EagerCompressor{
 		ctx:          ctx,
 		cancel:       cancel,
 		budget:       budget,
+		tracker:      tracker,
 		maxWorkers:   max(maxWorkers, 1),
 		windowTarget: windowTarget,
 		releaseRaw:   releaseRaw,
@@ -1957,42 +2158,13 @@ func (c *v3EagerCompressor) Submit(blocks []*v3PendingBlock) {
 	c.mu.Unlock()
 }
 
-func (c *v3EagerCompressor) nextQueuedBatchCostLocked() int64 {
-	var worst int64
-	for _, blk := range c.queue {
-		codecName := ""
-		if blk.codecImpl != nil {
-			codecName = blk.codecImpl.Name()
-		}
-		est := int64(blk.rawLen())*packRawPayloadGCFactor + v3BlockEncoderWorkspaceBytes(codecName, blk.compLevel)
-		if est > worst {
-			worst = est
-		}
-	}
-	return worst
-}
-
 func (c *v3EagerCompressor) runWorker() {
-	c.mu.Lock()
-	workerCost := c.nextQueuedBatchCostLocked()
-	c.mu.Unlock()
-
-	if c.budget != nil && workerCost > 0 {
-		release, acqErr := c.budget.Acquire(c.ctx, workerCost)
-		if acqErr != nil {
-			c.mu.Lock()
-			c.activeWorkers--
-			c.mu.Unlock()
-			return
-		}
-		defer release()
-	}
-
 	var (
 		scratch     bytes.Buffer
 		zstdScratch []byte
 	)
 	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
 	defer func() {
 		for _, enc := range zstdEncs {
 			_ = enc.Close()
@@ -2001,6 +2173,15 @@ func (c *v3EagerCompressor) runWorker() {
 
 	for {
 		c.mu.Lock()
+		if c.firstErr == nil && c.tracker != nil {
+			if used := c.tracker.used.Load(); used > c.tracker.limit {
+				c.firstErr = fmt.Errorf("%w: staged bytes %d exceed limit %d", ErrSpoolBudgetExceeded, used, c.tracker.limit)
+				c.cancel()
+			}
+		}
+		if c.firstErr == nil && c.ctx.Err() != nil {
+			c.firstErr = c.ctx.Err()
+		}
 		if c.closed || c.firstErr != nil || len(c.queue) == 0 {
 			c.activeWorkers--
 			c.mu.Unlock()
@@ -2014,13 +2195,42 @@ func (c *v3EagerCompressor) runWorker() {
 		}
 		c.mu.Unlock()
 
+		var release func()
+		if c.budget != nil && c.budget.HasCeiling() {
+			var acqErr error
+			release, acqErr = c.budget.Acquire(c.ctx, v3BlockCost(blk))
+			if acqErr != nil {
+				c.mu.Lock()
+				if c.firstErr == nil {
+					c.firstErr = acqErr
+				}
+				c.cancel()
+				c.activeWorkers--
+				c.mu.Unlock()
+				return
+			}
+		}
+
 		out, encErr := encodeV3Block(
-			blk, 0, nil, c.windowTarget, zstdEncs, &scratch, &zstdScratch, false,
+			blk, 0, nil, c.windowTarget, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, c.releaseRaw,
 		)
+		if release != nil {
+			release()
+		}
 		if encErr != nil {
 			c.mu.Lock()
 			if c.firstErr == nil {
 				c.firstErr = encErr
+				c.cancel()
+			}
+			c.activeWorkers--
+			c.mu.Unlock()
+			return
+		}
+		if bErr := recordV3SpoolBytes(c.tracker, len(out)); bErr != nil {
+			c.mu.Lock()
+			if c.firstErr == nil {
+				c.firstErr = bErr
 				c.cancel()
 			}
 			c.activeWorkers--
@@ -2042,15 +2252,7 @@ func (c *v3EagerCompressor) runWorker() {
 	}
 }
 
-func (c *v3EagerCompressor) Wait() error {
-	c.wg.Wait()
-	c.mu.Lock()
-	err := c.firstErr
-	c.mu.Unlock()
-	return err
-}
-
-func (c *v3EagerCompressor) Close() {
+func (c *v3EagerCompressor) abort() {
 	if c == nil {
 		return
 	}
@@ -2059,6 +2261,35 @@ func (c *v3EagerCompressor) Close() {
 	c.queue = nil
 	c.mu.Unlock()
 	c.cancel()
+}
+
+func (c *v3EagerCompressor) Wait() error {
+	return c.WaitContext(context.Background())
+}
+
+func (c *v3EagerCompressor) WaitContext(ctx context.Context) error {
+	if ctx != nil && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, c.abort)
+		defer stop()
+	}
+	c.wg.Wait()
+	c.mu.Lock()
+	err := c.firstErr
+	c.mu.Unlock()
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (c *v3EagerCompressor) Close() {
+	if c == nil {
+		return
+	}
+	c.abort()
 	c.wg.Wait()
 }
 
@@ -2067,6 +2298,7 @@ func (c *v3EagerCompressor) Close() {
 type V3StreamPacker struct {
 	opts            Options
 	budget          *MemoryBudget
+	spoolTracker    *spoolBudgetTracker
 	tempDir         string
 	ownedRoot       *ownedVariantRoot
 	ownedMu         sync.Mutex
@@ -2171,12 +2403,14 @@ func NewV3StreamPackerWithBudget(opts Options, budget *MemoryBudget) (*V3StreamP
 	}
 
 	barrierMode := opts.EnableDict || opts.DictProfitable || isSizeProfile(opts.Profile) || opts.V3PruneRedundant
+	spoolTracker := newSpoolBudgetTracker(opts.MaxSpoolBytes)
 	var eager *v3EagerCompressor
 	reportedWorkers := 1
 	if !barrierMode {
 		reportedWorkers = resolveV3EagerWorkers(&opts, budget)
 		eager = newV3EagerCompressor(
-			budget, reportedWorkers, v3DeterministicBlockWindowTarget(opts.V3AvgChunkSize), len(opts.VariantCompression) == 0,
+			budget, reportedWorkers, v3DeterministicBlockWindowTarget(opts.V3AvgChunkSize),
+			len(opts.VariantCompression) == 0, spoolTracker,
 		)
 	}
 
@@ -2184,6 +2418,7 @@ func NewV3StreamPackerWithBudget(opts Options, budget *MemoryBudget) (*V3StreamP
 	return &V3StreamPacker{
 		opts:            opts,
 		budget:          budget,
+		spoolTracker:    spoolTracker,
 		tempDir:         tempDir,
 		ownedRoot:       ownedRoot,
 		levels:          levels,
@@ -2233,6 +2468,9 @@ func (p *V3StreamPacker) AddVariant(ctx context.Context, level, path string) err
 		dupErr := fmt.Errorf("%w: variant %s already ingested", ErrDuplicateVariant, mapKey)
 		p.err = dupErr
 		p.mu.Unlock()
+		if p.eager != nil {
+			p.eager.abort()
+		}
 		return dupErr
 	}
 	p.started[canonicalIdx] = true
@@ -2265,6 +2503,9 @@ func (p *V3StreamPacker) AddVariant(ctx context.Context, level, path string) err
 	p.ingested[canonicalIdx] = iv
 	if mergeErr := p.mergeReadyLocked(); mergeErr != nil {
 		p.err = mergeErr
+		if p.eager != nil {
+			p.eager.abort()
+		}
 		return mergeErr
 	}
 	if !p.barrierMode && p.eager != nil {
@@ -2349,6 +2590,9 @@ func (p *V3StreamPacker) recordError(err error) {
 		p.err = err
 	}
 	p.mu.Unlock()
+	if p.eager != nil {
+		p.eager.abort()
+	}
 }
 
 func (p *V3StreamPacker) mergeReadyLocked() error {
@@ -2442,7 +2686,7 @@ func (p *V3StreamPacker) Finish(ctx context.Context) (*format.Index, error) {
 			return nil, err
 		}
 	} else {
-		if err := p.eager.Wait(); err != nil {
+		if err := p.eager.WaitContext(ctx); err != nil {
 			return nil, err
 		}
 		chosenPool, err = p.assembleEagerPool()
@@ -2473,6 +2717,7 @@ func (p *V3StreamPacker) assembleEagerPool() (*v3CompressedPool, error) {
 		zstdScratch []byte
 	)
 	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
 	defer func() {
 		for _, enc := range zstdEncs {
 			_ = enc.Close()
@@ -2494,11 +2739,16 @@ func (p *V3StreamPacker) assembleEagerPool() (*v3CompressedPool, error) {
 		if !ok {
 			var encErr error
 			compBytes, encErr = encodeV3Block(
-				blk, i, nil, v3DeterministicBlockWindowTarget(p.opts.V3AvgChunkSize), zstdEncs, &scratch, &zstdScratch, false,
+				blk, i, nil, v3DeterministicBlockWindowTarget(p.opts.V3AvgChunkSize),
+				zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true,
 			)
 			if encErr != nil {
 				_ = pool.Close()
 				return nil, encErr
+			}
+			if bErr := recordV3SpoolBytes(p.spoolTracker, len(compBytes)); bErr != nil {
+				_ = pool.Close()
+				return nil, bErr
 			}
 		}
 		_ = pool.store(i, compBytes)

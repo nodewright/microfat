@@ -11,17 +11,48 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const maxReflinkEINTRRetries = 64
+
 var ioctlFileClone = unix.IoctlFileClone
 
 func tryReflinkInput(output, input *os.File) (bool, error) {
-	err := ioctlFileClone(int(output.Fd()), int(input.Fd()))
-	if err == nil {
+	if output == nil || input == nil {
+		return false, errors.New("nil file for reflink")
+	}
+	rawOut, err := output.SyscallConn()
+	if err != nil {
+		return false, err
+	}
+	rawIn, err := input.SyscallConn()
+	if err != nil {
+		return false, err
+	}
+
+	var ioctlErr error
+	var inCtrlErr error
+	outCtrlErr := rawOut.Control(func(outFD uintptr) {
+		inCtrlErr = rawIn.Control(func(inFD uintptr) {
+			for range maxReflinkEINTRRetries {
+				ioctlErr = ioctlFileClone(int(outFD), int(inFD)) // #nosec G115 -- valid file descriptor from SyscallConn
+				if !errors.Is(ioctlErr, unix.EINTR) {
+					return
+				}
+			}
+		})
+	})
+	if outCtrlErr != nil {
+		return false, outCtrlErr
+	}
+	if inCtrlErr != nil {
+		return false, inCtrlErr
+	}
+	if ioctlErr == nil {
 		return true, nil
 	}
-	if isReflinkFallbackErr(err) {
+	if isReflinkFallbackErr(ioctlErr) {
 		return false, nil
 	}
-	return false, err
+	return false, ioctlErr
 }
 
 func isReflinkFallbackErr(err error) bool {
