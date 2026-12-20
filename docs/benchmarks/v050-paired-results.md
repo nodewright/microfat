@@ -9,6 +9,10 @@ bundles identical host-built `./cmd/microfat` (`detect --json`) variant ELFs ins
 cgroup v2 controls (`scripts/benchmark-controls.sh`), plus `128`, `256`, `512` MiB, and
 unlimited memory envelopes (`10` startup blocks, `5` Pack blocks per arm).
 
+> **Note:** For the subsequent `v0.6.0` candidate re-qualification (`run_id=50558737739`,
+> retaining `--format-version 3` as `opt-in` under `ADR-0014`), see
+> [v0.6.0 paired native qualification results](v060-paired-results.md).
+
 ## Campaigns
 
 1. **Initial Stage 1 baseline (identified `arm64` SHA-256 bottleneck):**

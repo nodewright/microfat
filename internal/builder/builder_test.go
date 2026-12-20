@@ -3,10 +3,14 @@ package builder_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +21,7 @@ import (
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/pack"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,6 +39,8 @@ const (
 	keyGOAMD64         = "GOAMD64"
 	keyGOARM64         = "GOARM64"
 	testCodecLZ4       = codec.AlgorithmLZ4
+	testLevelFastest   = "fastest"
+	testLevelBest      = "best"
 )
 
 func createDummyELF(t *testing.T, dir, name string, arch string) string {
@@ -1524,4 +1531,612 @@ variants:
 		},
 	})
 	require.ErrorContains(t, err, "output destination path")
+}
+
+func TestBuildAndPack_OwnedIntermediatesDirMode0700(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module ownedtest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	m := &builder.Manifest{
+		AppName:    "owned-handoff",
+		Package:    pkgDir,
+		Output:     filepath.Join(tmpDir, "bin", "ownedfat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}
+
+	res, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+		Concurrency:       1,
+		KeepIntermediates: true,
+	})
+	require.NoError(t, err)
+
+	info, err := os.Lstat(res.IntermediatesDir)
+	require.NoError(t, err)
+	const expectedOwnedDirPerm = os.FileMode(0o700)
+	require.Equal(t, expectedOwnedDirPerm, info.Mode()&os.ModePerm)
+	require.Len(t, res.Index.Variants, 1)
+}
+
+func TestBuildAndPack_SymlinkAncestorOutputCanonicalized(t *testing.T) {
+	t.Parallel()
+
+	tmpDir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module symancestortest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	realParent := filepath.Join(tmpDir, "real-out-parent")
+	require.NoError(t, os.MkdirAll(realParent, 0o755))
+	symParent := filepath.Join(tmpDir, "sym-out-parent")
+	require.NoError(t, os.Symlink(realParent, symParent))
+
+	m := &builder.Manifest{
+		AppName:    "symlink-ancestor-handoff",
+		Package:    pkgDir,
+		Output:     filepath.Join(symParent, "bin", "ownedfat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}
+
+	res, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+		Concurrency:       1,
+		KeepIntermediates: true,
+	})
+	require.NoError(t, err)
+
+	canonicalIntermediates, err := filepath.EvalSymlinks(res.IntermediatesDir)
+	require.NoError(t, err)
+	require.Equal(t, canonicalIntermediates, res.IntermediatesDir)
+}
+
+func TestBuildAndPack_OwnedTempDirCreationErrors(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module tmpdirerrtest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	// 1. os.MkdirAll fails when Output parent path collides with an existing regular file.
+	blockingFile := filepath.Join(tmpDir, "not-a-dir")
+	require.NoError(t, os.WriteFile(blockingFile, []byte("file"), 0o644))
+	_, err := builder.BuildAndPack(t.Context(), &builder.Manifest{
+		AppName:    "mkdirall-fail",
+		Package:    pkgDir,
+		Output:     filepath.Join(blockingFile, "sub", "fat"),
+		Stub:       stubFile,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+		Dir:        tmpDir,
+	}, builder.BuildOptions{})
+	require.ErrorContains(t, err, "creating output directory")
+
+	// 2. os.MkdirTemp fails when parent output directory is read-only (0o555) for non-root UID.
+	if os.Geteuid() != 0 {
+		roDir := filepath.Join(tmpDir, "ro-parent")
+		const readOnlyDirMode = os.FileMode(0o555)
+		require.NoError(t, os.MkdirAll(roDir, 0o755))
+		require.NoError(t, os.Chmod(roDir, readOnlyDirMode))
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o755) })
+
+		_, err = builder.BuildAndPack(t.Context(), &builder.Manifest{
+			AppName:    "mkdirtemp-fail",
+			Package:    pkgDir,
+			Output:     filepath.Join(roDir, "fat"),
+			Stub:       stubFile,
+			TargetOS:   testOSLinux,
+			TargetArch: testArchAMD64,
+			Variants:   []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+			Dir:        tmpDir,
+		}, builder.BuildOptions{})
+		require.ErrorContains(t, err, "creating temporary build directory")
+	}
+}
+
+func TestBuildAndPack_RankBasedWarmupOrdering(t *testing.T) {
+	t.Parallel()
+
+	realGo, err := exec.LookPath("go")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name          string
+		arch          string
+		tierEnv       string
+		manifestOrder []string
+		expectedFirst string
+	}{
+		{
+			name:          "amd64_v4_first_in_manifest_warms_v1_first",
+			arch:          testArchAMD64,
+			tierEnv:       keyGOAMD64,
+			manifestOrder: []string{"v4", "v2", "v3", "v1"},
+			expectedFirst: "v1",
+		},
+		{
+			name:          "arm64_v85_first_in_manifest_warms_v80_first",
+			arch:          testArchARM64,
+			tierEnv:       keyGOARM64,
+			manifestOrder: []string{"v8.5", testLevelV8_1, testLevelV8_0},
+			expectedFirst: testLevelV8_0,
+		},
+	}
+
+	for _, tc := range cases {
+		for _, fmtVer := range []int{format.FormatVersion2, format.FormatVersion3} {
+			t.Run(fmt.Sprintf("%s/v%d", tc.name, fmtVer), func(t *testing.T) {
+				t.Parallel()
+
+				tmpDir := t.TempDir()
+				stubFile := createDummyELF(t, tmpDir, "microfat-stub", tc.arch)
+
+				pkgDir := filepath.Join(tmpDir, "pkg")
+				require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"),
+					[]byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"warmup\") }\n"), 0o644))
+				require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+					[]byte("module warmuptest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+				logPath := filepath.Join(tmpDir, "go_invocations.log")
+				wrapperScript := filepath.Join(tmpDir, "go_wrapper.sh")
+				script := fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+tier="${%s:-unset}"
+printf 'start %%s\n' "$tier" >> %q
+%q "$@"
+rc=$?
+printf 'done %%s\n' "$tier" >> %q
+exit "$rc"
+`, tc.tierEnv, logPath, realGo, logPath)
+				require.NoError(t, os.WriteFile(wrapperScript, []byte(script), 0o755))
+
+				variants := make([]builder.VariantConfig, 0, len(tc.manifestOrder))
+				for _, lvl := range tc.manifestOrder {
+					variants = append(variants, builder.VariantConfig{Level: lvl, PGO: pgoOff})
+				}
+				outFile := filepath.Join(tmpDir, "bin", "warmup.fat")
+				m := &builder.Manifest{
+					AppName:    "warmup-order-app",
+					Package:    pkgDir,
+					Output:     outFile,
+					Stub:       stubFile,
+					TargetOS:   testOSLinux,
+					TargetArch: tc.arch,
+					Variants:   variants,
+					Dir:        tmpDir,
+				}
+
+				res, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{
+					GoBinary:          wrapperScript,
+					Concurrency:       4,
+					FormatVersion:     fmtVer,
+					SkipELFValidation: fmtVer == format.FormatVersion3, // dummy stub bytes
+				})
+				require.NoError(t, err)
+				require.Len(t, res.CompiledVariants, len(tc.manifestOrder))
+
+				logData, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				lines := strings.Split(strings.TrimSpace(string(logData)), "\n")
+				require.Len(t, lines, len(tc.manifestOrder)*2, "expected exact N start+done pairs with zero wasted builds")
+				assert.Equal(t, "start "+tc.expectedFirst, lines[0], "lowest-ranked tier must start first")
+				assert.Equal(t, "done "+tc.expectedFirst, lines[1], "lowest-ranked warmup build must complete before remaining fan-out")
+
+				f, err := os.Open(outFile)
+				require.NoError(t, err)
+				defer func() { _ = f.Close() }()
+				st, err := f.Stat()
+				require.NoError(t, err)
+				_, results, err := pack.VerifyBinary(f, st.Size())
+				require.NoError(t, err)
+				require.Len(t, results, len(tc.manifestOrder))
+				for _, r := range results {
+					assert.True(t, r.Valid)
+				}
+			})
+		}
+	}
+}
+
+func TestBuildAndPack_FormatV3StreamingDeterminismAndEnvelopes(t *testing.T) {
+	t.Setenv(pack.SourceDateEpochEnv, "1787884200")
+	epochPtr, err := pack.ParseSourceDateEpoch()
+	require.NoError(t, err)
+	require.NotNil(t, epochPtr)
+	require.Equal(t, int64(1787884200), *epochPtr)
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"),
+		[]byte("package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"v3 streaming\") }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module v3streamtest\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	// Intentionally put variants in unsorted manifest order (v4, v2, v1, v3).
+	baseManifest := &builder.Manifest{
+		AppName:       "v3-stream-det",
+		Package:       pkgDir,
+		Stub:          stubFile,
+		TargetOS:      testOSLinux,
+		TargetArch:    testArchAMD64,
+		FormatVersion: format.FormatVersion3,
+		Variants: []builder.VariantConfig{
+			{Level: "v4", PGO: pgoOff},
+			{Level: "v2", PGO: pgoOff},
+			{Level: "v1", PGO: pgoOff},
+			{Level: "v3", PGO: pgoOff},
+		},
+		Dir: tmpDir,
+	}
+
+	modes := []struct {
+		name               string
+		profile            string
+		enableDict         bool
+		dictProfitable     bool
+		pruneRedundant     bool
+		pruneMinUnique     int
+		variantCompression map[string]pack.VariantCompressionOptions
+	}{
+		{
+			name:    "eager_balanced",
+			profile: codec.ProfileBalanced,
+		},
+		{
+			name:    "eager_mixed_overrides",
+			profile: codec.ProfileBalanced,
+			variantCompression: map[string]pack.VariantCompressionOptions{
+				"v1": {Compression: codec.AlgorithmNone},
+				"v2": {Compression: codec.AlgorithmZstd, Level: testLevelFastest},
+				"v3": {Compression: codec.AlgorithmZstd, Level: testLevelBest},
+				"v4": {Compression: testCodecLZ4},
+			},
+		},
+		{
+			name:       "barrier_enable_dict",
+			profile:    codec.ProfileBalanced,
+			enableDict: true,
+		},
+		{
+			name:           "barrier_dict_profitable_size",
+			profile:        codec.ProfileSize,
+			dictProfitable: true,
+		},
+		{
+			name:           "barrier_prune_redundant",
+			profile:        codec.ProfileBalanced,
+			pruneRedundant: true,
+			pruneMinUnique: 10000,
+		},
+	}
+
+	const mib = int64(1024 * 1024)
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			seqOut := filepath.Join(tmpDir, tc.name+"-seq.fat")
+			var seqPrune *pack.V3PruneReport
+			var seqABI *pack.ArtifactABIReport
+			seqRes, err := builder.BuildAndPack(t.Context(), baseManifest, builder.BuildOptions{
+				OutputPath:            seqOut,
+				Concurrency:           1,
+				KeepIntermediates:     true,
+				SkipELFValidation:     true,
+				Profile:               tc.profile,
+				EnableDict:            tc.enableDict,
+				DictProfitable:        tc.dictProfitable,
+				DictSize:              8192,
+				PruneRedundant:        tc.pruneRedundant,
+				PruneMinUniqueBlocks:  tc.pruneMinUnique,
+				VariantCompression:    tc.variantCompression,
+				CreatedUnix:           epochPtr,
+				ABIReportCallback:     func(r *pack.ArtifactABIReport) { seqABI = r },
+				V3PruneReportCallback: func(r *pack.V3PruneReport) { seqPrune = r },
+			})
+			require.NoError(t, err)
+			seqBytes, err := os.ReadFile(seqOut)
+			require.NoError(t, err)
+			seqSHA := sha256.Sum256(seqBytes)
+
+			// Verify cross-path identity against direct pack.Pack on compiled intermediates.
+			directOut := filepath.Join(tmpDir, tc.name+"-direct-pack.fat")
+			directOpts := builder.AssemblePackOptionsForTest(
+				baseManifest, stubFile, directOut, baseManifest.AppName, seqRes.CompiledVariants,
+				builder.BuildOptions{
+					Concurrency:          1,
+					SkipELFValidation:    true,
+					Profile:              tc.profile,
+					EnableDict:           tc.enableDict,
+					DictProfitable:       tc.dictProfitable,
+					DictSize:             8192,
+					PruneRedundant:       tc.pruneRedundant,
+					PruneMinUniqueBlocks: tc.pruneMinUnique,
+					VariantCompression:   tc.variantCompression,
+					CreatedUnix:          epochPtr,
+				},
+			)
+			_, err = pack.Pack(directOpts)
+			require.NoError(t, err)
+			directBytes, err := os.ReadFile(directOut)
+			require.NoError(t, err)
+			directSHA := sha256.Sum256(directBytes)
+			assert.Equal(t, hex.EncodeToString(directSHA[:]), hex.EncodeToString(seqSHA[:]),
+				"BuildAndPack must match direct pack.Pack byte-for-byte")
+
+			for _, env := range []struct {
+				name   string
+				budget *pack.MemoryBudget
+			}{
+				{name: "128MiB", budget: pack.NewMemoryBudgetWithCeiling(128*mib, true)},
+				{name: "256MiB", budget: pack.NewMemoryBudgetWithCeiling(256*mib, true)},
+				{name: "512MiB", budget: pack.NewMemoryBudgetWithCeiling(512*mib, true)},
+				{name: "unbounded", budget: pack.NewMemoryBudgetWithCeiling(0, false)},
+			} {
+				t.Run(env.name, func(t *testing.T) {
+					concOut := filepath.Join(tmpDir, tc.name+"-"+env.name+".fat")
+					var concPrune *pack.V3PruneReport
+					var concABI *pack.ArtifactABIReport
+					concRes, err := builder.BuildAndPack(t.Context(), baseManifest, builder.BuildOptions{
+						OutputPath:            concOut,
+						Concurrency:           4,
+						SkipELFValidation:     true,
+						Profile:               tc.profile,
+						EnableDict:            tc.enableDict,
+						DictProfitable:        tc.dictProfitable,
+						DictSize:              8192,
+						PruneRedundant:        tc.pruneRedundant,
+						PruneMinUniqueBlocks:  tc.pruneMinUnique,
+						VariantCompression:    tc.variantCompression,
+						CreatedUnix:           epochPtr,
+						MemoryBudget:          env.budget,
+						ABIReportCallback:     func(r *pack.ArtifactABIReport) { concABI = r },
+						V3PruneReportCallback: func(r *pack.V3PruneReport) { concPrune = r },
+					})
+					require.NoError(t, err)
+					assert.Zero(t, env.budget.InUseBytes())
+					assert.Equal(t, seqABI.Status, concABI.Status)
+					assert.Equal(t, seqPrune, concPrune)
+					assert.Equal(t, concABI, concRes.ABIReport)
+					assert.Equal(t, concPrune, concRes.V3PruneReport)
+
+					concBytes, err := os.ReadFile(concOut)
+					require.NoError(t, err)
+					concSHA := sha256.Sum256(concBytes)
+					assert.Equal(t, hex.EncodeToString(seqSHA[:]), hex.EncodeToString(concSHA[:]),
+						"concurrent streamed BuildAndPack must be bit-identical to sequential BuildAndPack")
+
+					_, verResults, err := pack.VerifyBinary(bytes.NewReader(concBytes), int64(len(concBytes)))
+					require.NoError(t, err)
+					require.Len(t, verResults, 4)
+					for _, vr := range verResults {
+						assert.True(t, vr.Valid)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestBuildAndPack_FormatV3ErrorAndCancellationPaths(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	stubFile := createDummyELF(t, tmpDir, "microfat-stub", testArchAMD64)
+
+	pkgDir := filepath.Join(tmpDir, "pkg")
+	require.NoError(t, os.MkdirAll(pkgDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(pkgDir, "go.mod"),
+		[]byte("module v3errpkg\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+	t.Run("bad_stub_fails_fast_before_go_build", func(t *testing.T) {
+		t.Parallel()
+		nonELFStub := filepath.Join(tmpDir, "not-an-elf-stub")
+		require.NoError(t, os.WriteFile(nonELFStub, []byte("plain-text-stub"), 0o755))
+		marker := filepath.Join(tmpDir, "go_should_not_run")
+		fakeGo := filepath.Join(tmpDir, "fail_if_invoked.sh")
+		require.NoError(t, os.WriteFile(fakeGo, []byte(fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 1\n", marker)), 0o755))
+
+		m := &builder.Manifest{
+			AppName:       "v3-badstub",
+			Package:       pkgDir,
+			Output:        filepath.Join(tmpDir, "badstub.fat"),
+			Stub:          nonELFStub,
+			TargetOS:      testOSLinux,
+			TargetArch:    testArchAMD64,
+			FormatVersion: format.FormatVersion3,
+			Variants:      []builder.VariantConfig{{Level: "v1", PGO: pgoOff}},
+			Dir:           tmpDir,
+		}
+		_, err := builder.BuildAndPack(t.Context(), m, builder.BuildOptions{GoBinary: fakeGo})
+		require.Error(t, err)
+		assert.NoFileExists(t, marker)
+	})
+
+	t.Run("warmup_and_fanout_compile_failures", func(t *testing.T) {
+		t.Parallel()
+		badPkg := filepath.Join(tmpDir, "badpkg")
+		require.NoError(t, os.MkdirAll(badPkg, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(badPkg, "main.go"), []byte("package main\nfunc broken("), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(badPkg, "go.mod"),
+			[]byte("module v3badpkg\ngo "+microfat.GoVersion()+"\n"), 0o644))
+
+		mWarmupFail := &builder.Manifest{
+			AppName:       "v3-warmup-fail",
+			Package:       badPkg,
+			Output:        filepath.Join(tmpDir, "warmup-fail.fat"),
+			Stub:          stubFile,
+			TargetOS:      testOSLinux,
+			TargetArch:    testArchAMD64,
+			FormatVersion: format.FormatVersion3,
+			Variants:      []builder.VariantConfig{{Level: "v3", PGO: pgoOff}, {Level: "v1", PGO: pgoOff}},
+			Dir:           tmpDir,
+		}
+		_, err := builder.BuildAndPack(t.Context(), mWarmupFail, builder.BuildOptions{SkipELFValidation: true})
+		require.ErrorContains(t, err, "compiling variant v1")
+
+		// Warmup v1 succeeds, fanout v3 fails via wrapper.
+		realGo, err := exec.LookPath("go")
+		require.NoError(t, err)
+		failV3Go := filepath.Join(tmpDir, "fail_v3.sh")
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"${GOAMD64:-}\" = \"v3\" ]; then echo boom-v3 >&2; exit 2; fi\nexec %q \"$@\"\n", realGo)
+		require.NoError(t, os.WriteFile(failV3Go, []byte(script), 0o755))
+
+		mFanoutFail := &builder.Manifest{
+			AppName:       "v3-fanout-fail",
+			Package:       pkgDir,
+			Output:        filepath.Join(tmpDir, "fanout-fail.fat"),
+			Stub:          stubFile,
+			TargetOS:      testOSLinux,
+			TargetArch:    testArchAMD64,
+			FormatVersion: format.FormatVersion3,
+			Variants:      []builder.VariantConfig{{Level: "v3", PGO: pgoOff}, {Level: "v1", PGO: pgoOff}},
+			Dir:           tmpDir,
+		}
+		_, err = builder.BuildAndPack(t.Context(), mFanoutFail, builder.BuildOptions{
+			GoBinary:          failV3Go,
+			SkipELFValidation: true,
+		})
+		require.ErrorContains(t, err, "compiling variant v3")
+	})
+
+	t.Run("cancellation_between_variants_and_staged_identity_tamper_v3", func(t *testing.T) {
+		t.Parallel()
+		binDir := filepath.Join(tmpDir, "v3-cancel-bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		outFile := filepath.Join(binDir, "cancel_v3.fat")
+		pre := []byte("ORIGINAL_V3_BYTES")
+		require.NoError(t, os.WriteFile(outFile, pre, 0o755))
+
+		m := &builder.Manifest{
+			AppName:       "v3-cancel",
+			Package:       pkgDir,
+			Output:        outFile,
+			Stub:          stubFile,
+			TargetOS:      testOSLinux,
+			TargetArch:    testArchAMD64,
+			FormatVersion: format.FormatVersion3,
+			Variants:      []builder.VariantConfig{{Level: "v3", PGO: pgoOff}, {Level: "v1", PGO: pgoOff}},
+			Dir:           tmpDir,
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, err := builder.BuildAndPack(ctx, m, builder.BuildOptions{
+			Concurrency:       1,
+			SkipELFValidation: true,
+			Stdout:            &cancellingWriter{cancel: cancel},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		got, err := os.ReadFile(outFile)
+		require.NoError(t, err)
+		assert.Equal(t, pre, got)
+
+		// Tamper modtime after v1 compiled in Format v3 -> ErrStagedArtifactModified.
+		tamperDir := filepath.Join(tmpDir, "v3-tamper-bin")
+		require.NoError(t, os.MkdirAll(tamperDir, 0o755))
+		tamperOut := filepath.Join(tamperDir, "tamper_v3.fat")
+		mTamper := *m
+		mTamper.Output = tamperOut
+		mTamper.Variants = []builder.VariantConfig{{Level: "v1", PGO: pgoOff}}
+		_, err = builder.BuildAndPack(t.Context(), &mTamper, builder.BuildOptions{
+			SkipELFValidation: true,
+			Stdout:            &fileMutatingWriter{searchDir: tamperDir, restoreTime: false},
+		})
+		require.ErrorIs(t, err, builder.ErrStagedArtifactModified)
+
+		// Wrong buildinfo metadata in fan-out variant triggers ErrInvalidArtifactBuildInfo in Format v3.
+		realGo, err := exec.LookPath("go")
+		require.NoError(t, err)
+		wrongV3Go := filepath.Join(tmpDir, "wrong_v3.sh")
+		require.NoError(t, os.WriteFile(wrongV3Go,
+			[]byte(fmt.Sprintf("#!/bin/sh\nif [ \"${GOAMD64:-}\" = \"v3\" ]; then export GOAMD64=v4; fi\nexec %q \"$@\"\n", realGo)),
+			0o755))
+		mWrong := *m
+		mWrong.Output = filepath.Join(tmpDir, "wrong-v3.fat")
+		_, err = builder.BuildAndPack(t.Context(), &mWrong, builder.BuildOptions{
+			GoBinary:          wrongV3Go,
+			SkipELFValidation: true,
+		})
+		require.ErrorIs(t, err, builder.ErrInvalidArtifactBuildInfo)
+
+		// Pre-cancelled context fails cleanly on Format v3 warmup.
+		preCancelCtx, preCancel := context.WithCancel(t.Context())
+		preCancel()
+		_, err = builder.BuildAndPack(preCancelCtx, &mWrong, builder.BuildOptions{SkipELFValidation: true})
+		require.ErrorIs(t, err, context.Canceled)
+
+		// Context cancelled mid-build inside GoBinary wrapper cancels compileSingleVariant cleanly.
+		midCancelCtx, midCancel := context.WithCancel(t.Context())
+		startedMarker := filepath.Join(tmpDir, "slow_go_started")
+		slowGo := filepath.Join(tmpDir, "slow_go.sh")
+		require.NoError(t, os.WriteFile(slowGo,
+			[]byte(fmt.Sprintf("#!/bin/sh\ntouch %q\nsleep 5\nexit 1\n", startedMarker)), 0o755))
+		go func() {
+			for {
+				if _, statErr := os.Stat(startedMarker); statErr == nil {
+					midCancel()
+					return
+				}
+			}
+		}()
+		_, err = builder.BuildAndPack(midCancelCtx, &mWrong, builder.BuildOptions{
+			GoBinary:          slowGo,
+			SkipELFValidation: true,
+		})
+		require.ErrorIs(t, err, context.Canceled)
+
+		// Streaming AddVariant failure (legacy Go binary mis-validated or non-ELF stub disabled?
+		// Trigger AddVariant failure via corrupt ELF section headers after ValidateArtifactBuildInfo).
+		badABIStub := createDummyELF(t, tmpDir, "bad-abi-stub", testArchAMD64)
+		mAddErr := *m
+		mAddErr.Stub = badABIStub
+		mAddErr.Output = filepath.Join(tmpDir, "add-err.fat")
+		// Wrapper compiles real Go binary, then appends bogus section header count so AddVariant's
+		// v3ExecutableRangesELF or ValidateELFBinary rejects it inside recordAndStream.
+		corruptWrap := filepath.Join(tmpDir, "corrupt_elf.sh")
+		require.NoError(t, os.WriteFile(corruptWrap, []byte(fmt.Sprintf(`#!/bin/sh
+%q "$@"
+rc=$?
+[ "$rc" -ne 0 ] && exit "$rc"
+out=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+done
+# Overwrite e_shoff (offset 40) with invalid huge offset to trigger AddVariant error while preserving buildinfo.
+printf '\xff\xff\xff\xff\xff\xff\xff\x0f' | dd of="$out" bs=1 seek=40 count=8 conv=notrunc 2>/dev/null
+`, realGo)), 0o755))
+		_, err = builder.BuildAndPack(t.Context(), &mAddErr, builder.BuildOptions{
+			GoBinary:          corruptWrap,
+			SkipELFValidation: true,
+		})
+		require.Error(t, err)
+	})
 }

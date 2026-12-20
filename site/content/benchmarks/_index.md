@@ -14,6 +14,7 @@ Empirical performance, footprint, and memory-envelope evidence across native `am
 - [Interactive Benchmark Explorer](/explorer/) — Interactive Chart.js and tabular explorer over canonical `v0.5.0` vs `v0.4.1` paired qualification TSVs (`run_id=47335809560`).
 - [Server Benchmark Suite](suite/) — Reproducible Fortio HTTP server benchmark harness, calibration, and kernel-enforced cgroup controls.
 - [`v0.5.0` Paired Results](v050-paired-results/) — Full native `amd64` and `arm64` comparison of Format v2/v3 and `#![no_std]` Rust stubs against `v0.4.1` Go stubs and native baselines.
+- [`v0.6.0` Paired Results](v060-paired-results/) — Native `amd64` and `arm64` re-qualification (`run_id=50558737739`) evaluating the `v0.6.0` Format v2/v3 performance stack under `ADR-0014` (`opt-in` retained).
 - [Methodology & Metrics](methodology/) — Paired execution protocols, Hodges-Lehmann estimators, bootstrap confidence intervals, and measurement isolation.
 - [Parallel Pack Protocol](parallel-pack/) — Experimental protocol for concurrent multi-variant compression and dictionary training.
 - [Parallel Pack Results](parallel-pack-results/) — Qualification results for deterministic concurrent vs serialized `microfat pack` execution.

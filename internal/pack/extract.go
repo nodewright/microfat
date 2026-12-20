@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -52,6 +53,46 @@ func extractVariantWithDict(
 	return nil
 }
 
+// ExtractVariantWithIndex decompresses (or reconstructs for Format v3) and SHA-256-verifies
+// the requested embedded variant into w using an already-parsed index without modifying the source fat binary.
+func ExtractVariantWithIndex(r io.ReaderAt, idx *format.Index, level string, w io.Writer) (format.VariantEntry, error) {
+	if r == nil {
+		return format.VariantEntry{}, errors.New("nil binary reader")
+	}
+	if idx == nil {
+		return format.VariantEntry{}, errors.New("nil binary index")
+	}
+	if w == nil {
+		return format.VariantEntry{}, errors.New("nil output writer")
+	}
+
+	entry, found := idx.FindVariant(level)
+	if !found {
+		return format.VariantEntry{}, fmt.Errorf("variant level %q not found in binary manifest", level)
+	}
+
+	dictBytes, err := readVerifiedDictionary(r, idx)
+	if err != nil {
+		return format.VariantEntry{}, err
+	}
+
+	if err := extractVariantWithDict(r, idx, *entry, dictBytes, w); err != nil {
+		return format.VariantEntry{}, err
+	}
+	return *entry, nil
+}
+
+// ExtractVariantBytesWithIndex fully extracts and SHA-256-verifies the requested embedded variant
+// using an already-parsed index before returning its bytes.
+func ExtractVariantBytesWithIndex(r io.ReaderAt, idx *format.Index, level string) (format.VariantEntry, []byte, error) {
+	var buf bytes.Buffer
+	entry, err := ExtractVariantWithIndex(r, idx, level, &buf)
+	if err != nil {
+		return format.VariantEntry{}, nil, err
+	}
+	return entry, buf.Bytes(), nil
+}
+
 // ExtractVariant decompresses (or reconstructs for Format v3) and SHA-256-verifies
 // the requested embedded variant into w without modifying the source fat binary.
 func ExtractVariant(r io.ReaderAt, totalSize int64, level string, w io.Writer) (*format.Index, format.VariantEntry, error) {
@@ -60,20 +101,11 @@ func ExtractVariant(r io.ReaderAt, totalSize int64, level string, w io.Writer) (
 		return nil, format.VariantEntry{}, fmt.Errorf("reading index: %w", err)
 	}
 
-	entry, found := idx.FindVariant(level)
-	if !found {
-		return nil, format.VariantEntry{}, fmt.Errorf("variant level %q not found in binary manifest", level)
-	}
-
-	dictBytes, err := readVerifiedDictionary(r, idx)
+	entry, err := ExtractVariantWithIndex(r, idx, level, w)
 	if err != nil {
 		return nil, format.VariantEntry{}, err
 	}
-
-	if err := extractVariantWithDict(r, idx, *entry, dictBytes, w); err != nil {
-		return nil, format.VariantEntry{}, err
-	}
-	return idx, *entry, nil
+	return idx, entry, nil
 }
 
 // ExtractVariantBytes fully extracts and SHA-256-verifies the requested embedded variant

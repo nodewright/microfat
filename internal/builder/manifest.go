@@ -55,6 +55,7 @@ type Manifest struct {
 	TargetArch           string             `json:"target_arch,omitempty" yaml:"target_arch,omitempty"`
 	DefaultPGO           string             `json:"default_pgo,omitempty" yaml:"default_pgo,omitempty"`
 	FormatVersion        int                `json:"format_version,omitempty" yaml:"format_version,omitempty"`
+	V3ChunkSize          int                `json:"v3_chunk_size,omitempty" yaml:"v3_chunk_size,omitempty"`
 	PruneRedundant       bool               `json:"prune_redundant,omitempty" yaml:"prune_redundant,omitempty"`
 	PruneMinUniqueBlocks int                `json:"prune_min_unique_blocks,omitempty" yaml:"prune_min_unique_blocks,omitempty"`
 	BuildFlags           []string           `json:"build_flags,omitempty" yaml:"build_flags,omitempty"`
@@ -157,21 +158,8 @@ func ValidateManifest(m *Manifest) error {
 	if err := validateCompressionConfig(m.Compression, nil, "manifest root"); err != nil {
 		return err
 	}
-	if m.FormatVersion == format.FormatVersion1 {
-		return fmt.Errorf("%w: %w: Format v1 was removed in v0.4.0; use Format v2", ErrInvalidManifest, format.ErrUnsupportedVersion)
-	}
-	if m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion2 && m.FormatVersion != format.FormatVersion3 {
-		return fmt.Errorf("%w: %w: got format_version %d, expected %d or %d",
-			ErrInvalidManifest, format.ErrUnsupportedVersion, m.FormatVersion, format.FormatVersion2, format.FormatVersion3)
-	}
-	if m.PruneMinUniqueBlocks < 0 {
-		return fmt.Errorf("%w: prune_min_unique_blocks %d must be >= 1", ErrInvalidManifest, m.PruneMinUniqueBlocks)
-	}
-	if m.PruneMinUniqueBlocks > 0 && !m.PruneRedundant {
-		return fmt.Errorf("%w: prune_min_unique_blocks requires prune_redundant: true", ErrInvalidManifest)
-	}
-	if m.PruneRedundant && m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
-		return fmt.Errorf("%w: prune_redundant is only supported with format_version 3", ErrInvalidManifest)
+	if err := validateManifestFormatAndV3Options(m); err != nil {
+		return err
 	}
 
 	if m.StubProfile != "" {
@@ -208,6 +196,35 @@ func ValidateManifest(m *Manifest) error {
 	}
 
 	return validateTargetEnvironment(m)
+}
+
+func validateManifestFormatAndV3Options(m *Manifest) error {
+	if m.FormatVersion == format.FormatVersion1 {
+		return fmt.Errorf("%w: %w: Format v1 was removed in v0.4.0; use Format v2", ErrInvalidManifest, format.ErrUnsupportedVersion)
+	}
+	if m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion2 && m.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("%w: %w: got format_version %d, expected %d or %d",
+			ErrInvalidManifest, format.ErrUnsupportedVersion, m.FormatVersion, format.FormatVersion2, format.FormatVersion3)
+	}
+	if m.PruneMinUniqueBlocks < 0 {
+		return fmt.Errorf("%w: prune_min_unique_blocks %d must be >= 1", ErrInvalidManifest, m.PruneMinUniqueBlocks)
+	}
+	if m.PruneMinUniqueBlocks > 0 && !m.PruneRedundant {
+		return fmt.Errorf("%w: prune_min_unique_blocks requires prune_redundant: true", ErrInvalidManifest)
+	}
+	if m.PruneRedundant && m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("%w: prune_redundant is only supported with format_version 3", ErrInvalidManifest)
+	}
+	if m.V3ChunkSize != 0 {
+		if m.V3ChunkSize < pack.V3MinAvgChunkSize || m.V3ChunkSize > pack.V3MaxAvgChunkSize {
+			return fmt.Errorf("%w: v3_chunk_size %d must be between %d and %d bytes",
+				ErrInvalidManifest, m.V3ChunkSize, pack.V3MinAvgChunkSize, pack.V3MaxAvgChunkSize)
+		}
+		if m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
+			return fmt.Errorf("%w: v3_chunk_size is only supported with format_version 3", ErrInvalidManifest)
+		}
+	}
+	return nil
 }
 
 func validateCompressionConfig(c, inherited *CompressionConfig, contextStr string) error {
