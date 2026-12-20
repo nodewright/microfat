@@ -259,8 +259,11 @@ func TestRunSimulatesRootGoModUpdateWithoutDriftBreakage(t *testing.T) {
 		rootModPath := filepath.Join(tmp, goModFileName)
 		rootModData, err := os.ReadFile(rootModPath)
 		require.NoError(t, err)
+		currentCompress := parseGoModRequires(string(rootModData))["github.com/klauspost/compress"]
+		require.NotEmpty(t, currentCompress)
+		require.NotEqual(t, "v1.20.4", currentCompress)
 		updatedMod := strings.Replace(string(rootModData),
-			"github.com/klauspost/compress v1.20.5",
+			"github.com/klauspost/compress "+currentCompress,
 			"github.com/klauspost/compress v1.20.4", 1)
 		require.NotEqual(t, string(rootModData), updatedMod)
 		require.NoError(t, os.WriteFile(rootModPath, []byte(updatedMod), 0o600))
