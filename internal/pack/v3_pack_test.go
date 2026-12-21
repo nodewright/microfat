@@ -3479,14 +3479,14 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 	opts.SkipELFValidation = true
 	opts.Variants = map[string]string{"v1": v1Path, "v2": filepath.Join(dir, "missing")}
 	opts.VariantWorkerLimit = 1
-	_, err = ingestV3VariantsParallel(&opts, []string{"v2", "v1"}, NewMemoryBudgetWithCeiling(0, false))
+	_, _, err = ingestV3VariantsParallel(&opts, []string{"v2", "v1"}, NewMemoryBudgetWithCeiling(0, false))
 	require.ErrorIs(t, err, ErrVariantNotFound)
 
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	cancel()
-	var probeScratch, chunkScratch []byte
+	var chunkScratch []byte
 	cancelBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
-	_, err = ingestV3VariantFromFile(cancelCtx, "v1", v1Path, &opts, cancelBudget, &probeScratch, &chunkScratch)
+	_, err = ingestV3VariantFromFile(cancelCtx, "v1", v1Path, &opts, cancelBudget, &chunkScratch)
 	require.ErrorIs(t, err, context.Canceled)
 
 	// Trigger readBoundedFromFile size mismatch inside ingestV3VariantFromFile by shrinking file while blocked on Acquire.
@@ -3497,8 +3497,8 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 	require.NoError(t, acqErr)
 	truncErrCh := make(chan error, 1)
 	go func() {
-		var ps, cs []byte
-		_, tErr := ingestV3VariantFromFile(t.Context(), "v1", truncPath, &opts, tight, &ps, &cs)
+		var cs []byte
+		_, tErr := ingestV3VariantFromFile(t.Context(), "v1", truncPath, &opts, tight, &cs)
 		truncErrCh <- tErr
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -3557,4 +3557,127 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 	require.NoError(t, spBarrierFin.AddVariant(t.Context(), "v1", v1Path))
 	_, err = spBarrierFin.Finish(finBarrierCtx)
 	require.ErrorIs(t, err, context.Canceled)
+
+	// 7. In-place ELF filter ingest with oversized (>4 MiB) exec section triggers didSplit reverse+split identically to isolated copy.
+	const (
+		splitExecOff = 4096
+		splitExecLen = int(format.V3MaxBlockRawSize) + 64*1024
+		splitStride  = 13
+	)
+	splitELF := makeSyntheticELFWithExecSections(elf.EM_X86_64, splitExecOff+splitExecLen+512, []struct{ off, size uint64 }{
+		{off: splitExecOff, size: uint64(splitExecLen)},
+	})
+	for i := splitExecOff; i+splitStride < splitExecOff+splitExecLen; i += splitStride {
+		splitELF[i] = 0xE8
+	}
+	splitOpts := opts
+	splitOpts.V3AvgChunkSize = V3MaxAvgChunkSize
+	var isoProbe, isoChunk, inPlaceChunk []byte
+	wantSplit, err := ingestV3VariantIsolated("v1", splitELF, &splitOpts, &isoProbe, &isoChunk)
+	require.NoError(t, err)
+	gotSplit, err := ingestV3Variant("v1", bytes.Clone(splitELF), &splitOpts, nil, &inPlaceChunk, true)
+	require.NoError(t, err)
+	assert.Equal(t, wantSplit.meta, gotSplit.meta)
+	require.Len(t, gotSplit.localBlocks, len(wantSplit.localBlocks))
+	for i := range wantSplit.localBlocks {
+		assert.Equal(t, wantSplit.localBlocks[i].sha256, gotSplit.localBlocks[i].sha256)
+		assert.Equal(t, wantSplit.localBlocks[i].raw, gotSplit.localBlocks[i].raw)
+	}
+
+	// 8. ingestV3VariantsParallel propagates merge error on mismatched ELF machines across workers.
+	x86Path := filepath.Join(dir, "x86")
+	armPath := filepath.Join(dir, "arm")
+	x86Bytes := makeSyntheticELFWithExecSections(elf.EM_X86_64, 128, []struct{ off, size uint64 }{{64, 32}})
+	armBytes := makeSyntheticELFWithExecSections(elf.EM_AARCH64, 128, []struct{ off, size uint64 }{{64, 32}})
+	require.NoError(t, os.WriteFile(x86Path, x86Bytes, defaultFileMode))
+	require.NoError(t, os.WriteFile(armPath, armBytes, defaultFileMode))
+	mixMachOpts := opts
+	mixMachOpts.Variants = map[string]string{"v1": x86Path, "v2": armPath}
+	mixMachOpts.VariantWorkerLimit = 2
+	_, _, err = ingestV3VariantsParallel(&mixMachOpts, []string{"v1", "v2"}, NewMemoryBudgetWithCeiling(0, false))
+	require.ErrorIs(t, err, format.ErrInvalidV3Index)
+}
+
+func BenchmarkPackV3_IngestScale(b *testing.B) {
+	const (
+		benchExecOff     = 4096
+		benchExecSize    = 6 * 1024 * 1024
+		benchTailSize    = 4 * 1024 * 1024
+		benchWordStep    = 8
+		benchE8Stride    = 17
+		benchCallInsnLen = 5
+		benchByteMask    = 0xFF
+		benchDirPerm     = 0o750
+		benchFilePerm    = 0o600
+		benchLCGMult     = uint64(6364136223846793005)
+		benchLCGInc      = uint64(1442695040888963407)
+		benchLineWidth   = 64
+		benchCharMod     = 26
+		benchCallOp      = byte(0xE8)
+		benchVariantMult = uint64(0x9e3779b97f4a7c15)
+	)
+
+	work := b.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	if err := os.WriteFile(stubPath, []byte("STUB"), benchDirPerm); err != nil {
+		b.Fatal(err)
+	}
+
+	sharedCode := make([]byte, benchExecSize)
+	state := uint64(1)
+	for i := 0; i < len(sharedCode); i += benchWordStep {
+		state = state*benchLCGMult + benchLCGInc
+		for k := 0; k < benchWordStep && i+k < len(sharedCode); k++ {
+			sharedCode[i+k] = byte((state >> (uint(k) * 8)) & benchByteMask)
+		}
+	}
+	for i := 0; i+benchCallInsnLen < len(sharedCode); i += benchE8Stride {
+		sharedCode[i] = benchCallOp
+	}
+
+	variants := make(map[string]string, 3)
+	for vIdx, lvl := range []string{"v1", "v2", "v3"} {
+		tail := make([]byte, benchTailSize)
+		vState := uint64(vIdx+1) * benchVariantMult
+		for i := range tail {
+			if i%benchLineWidth == 0 {
+				vState = vState*benchLCGMult + benchLCGInc
+			}
+			tail[i] = byte('a' + (uint(vState)+uint(i))%benchCharMod)
+		}
+		img := makeBenchmarkVariantELF(sharedCode, tail, benchExecOff)
+		vp := filepath.Join(work, lvl)
+		if err := os.WriteFile(vp, img, benchFilePerm); err != nil {
+			b.Fatal(err)
+		}
+		variants[lvl] = vp
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version int
+		workers int
+	}{
+		{name: "v2", version: format.FormatVersion2, workers: 0},
+		{name: "v3_workers=1", version: format.FormatVersion3, workers: 1},
+		{name: "v3_workers=2", version: format.FormatVersion3, workers: 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			outPath := filepath.Join(work, "out-"+tc.name+".fat")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				opts := DefaultOptions()
+				opts.StubPath = stubPath
+				opts.OutputPath = outPath
+				opts.Variants = variants
+				opts.FormatVersion = tc.version
+				opts.VariantWorkerLimit = tc.workers
+				opts.SkipELFValidation = true
+				if _, err := Pack(opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

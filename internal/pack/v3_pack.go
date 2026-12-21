@@ -46,6 +46,7 @@ const (
 	v3SnapMarginBytes          = 16
 
 	v3MaxBlockWorkers                 = 8
+	v3MaxParallelIngestWorkers        = 2
 	v3WorkerWorkspaceZstdFastestBytes = 8 * packMebiByte
 	v3WorkerWorkspaceZstdDefaultBytes = 16 * packMebiByte
 	v3WorkerWorkspaceZstdBetterBytes  = 32 * packMebiByte
@@ -311,6 +312,10 @@ func v3SectionAlignedSpans(raw []byte) []format.V3ExecRange {
 }
 
 func v3ChunkVariantData(raw, probeImg []byte, avgSize int) []format.V3ExecRange {
+	return v3ChunkVariantDataWithSpans(raw, probeImg, avgSize, v3SectionAlignedSpans(raw))
+}
+
+func v3ChunkVariantDataWithSpans(raw, probeImg []byte, avgSize int, spans []format.V3ExecRange) []format.V3ExecRange {
 	minSize, maxSize, maskS, maskL := v3FastCDCMasks(avgSize)
 	maxAvg := int(format.V3MaxBlockRawSize) / v3CDCSizeMult
 	if avgSize < v3MinChunkFloor {
@@ -318,7 +323,6 @@ func v3ChunkVariantData(raw, probeImg []byte, avgSize int) []format.V3ExecRange 
 	} else if avgSize > maxAvg {
 		avgSize = maxAvg
 	}
-	spans := v3SectionAlignedSpans(raw)
 	var out []format.V3ExecRange
 	for _, sp := range spans {
 		off := int(sp.Start)   // #nosec G115 -- bounded by len(raw) <= V3MaxPayloadSize
@@ -463,6 +467,52 @@ func ingestV3VariantIsolated(
 	probeScratch *[]byte,
 	chunkScratch *[]byte,
 ) (*v3IngestedVariant, error) {
+	return ingestV3Variant(normLevel, raw, opts, probeScratch, chunkScratch, false)
+}
+
+func ingestV3Variant(
+	normLevel string,
+	raw []byte,
+	opts *Options,
+	probeScratch *[]byte,
+	chunkScratch *[]byte,
+	mutateRawInPlace bool,
+) (*v3IngestedVariant, error) {
+	return ingestV3VariantWithClone(normLevel, raw, opts, probeScratch, chunkScratch, mutateRawInPlace, true)
+}
+
+func prepareV3VariantFilter(
+	raw []byte,
+	disableELFFilter, mutateRawInPlace bool,
+	probeScratch *[]byte,
+) ([]byte, []format.V3ExecRange, uint16, error) {
+	if !mutateRawInPlace {
+		return v3PrepareVariantFilterProbe(raw, disableELFFilter, probeScratch)
+	}
+	if disableELFFilter {
+		return raw, nil, format.V3MachineNone, nil
+	}
+	execRanges, vMachine, err := v3ExecutableRangesELF(raw)
+	if err != nil {
+		return nil, nil, format.V3MachineNone, err
+	}
+	if len(execRanges) > 0 && vMachine != format.V3MachineNone {
+		if err := format.ApplyELFFilter(raw, execRanges, vMachine, true); err != nil {
+			return nil, nil, vMachine, err
+		}
+	}
+	return raw, execRanges, vMachine, nil
+}
+
+func ingestV3VariantWithClone(
+	normLevel string,
+	raw []byte,
+	opts *Options,
+	probeScratch *[]byte,
+	chunkScratch *[]byte,
+	mutateRawInPlace bool,
+	cloneBlocks bool,
+) (*v3IngestedVariant, error) {
 	if len(raw) == 0 || int64(len(raw)) > format.V3MaxPayloadSize {
 		return nil, fmt.Errorf("%w: variant %s length %d out of range", format.ErrPayloadTooLarge, normLevel, len(raw))
 	}
@@ -476,13 +526,24 @@ func ingestV3VariantIsolated(
 		return nil, err
 	}
 
-	probeImg, execRanges, vMachine, err := v3PrepareVariantFilterProbe(raw, opts.V3DisableELFFilter, probeScratch)
+	origSum := sha256.Sum256(raw)
+	spans := v3SectionAlignedSpans(raw)
+
+	probeImg, execRanges, vMachine, err := prepareV3VariantFilter(raw, opts.V3DisableELFFilter, mutateRawInPlace, probeScratch)
 	if err != nil {
 		return nil, fmt.Errorf("prepare filter probe for %s: %w", normLevel, err)
 	}
 
-	origSum := sha256.Sum256(raw)
-	chunks, didSplit := v3AlignChunksToExecRanges(v3ChunkVariantData(raw, probeImg, opts.V3AvgChunkSize), raw, execRanges, vMachine)
+	chunks, didSplit := v3AlignChunksToExecRanges(
+		v3ChunkVariantDataWithSpans(raw, probeImg, opts.V3AvgChunkSize, spans),
+		raw, execRanges, vMachine,
+	)
+	if mutateRawInPlace && didSplit && len(execRanges) > 0 && vMachine != format.V3MachineNone {
+		if err := format.ApplyELFFilter(raw, execRanges, vMachine, false); err != nil {
+			return nil, fmt.Errorf("prepare filter probe for %s: %w", normLevel, err)
+		}
+		probeImg = nil
+	}
 	extents := make([]format.V3Extent, 0, len(chunks))
 	localBlocks := make([]*v3PendingBlock, 0, len(chunks))
 	localIdxByID := make(map[v3BlockKey]uint32, len(chunks))
@@ -511,13 +572,17 @@ func ingestV3VariantIsolated(
 			}
 			localIdx = uint32(len(localBlocks)) // #nosec G115 -- checked < format.V3MaxBlocks
 			localIdxByID[key] = localIdx
+			blkRaw := candidate
+			if cloneBlocks || (didSplit && inside && vMachine != format.V3MachineNone) {
+				blkRaw = bytes.Clone(candidate)
+			}
 			localBlocks = append(localBlocks, &v3PendingBlock{
 				sha256:    blkSum,
 				codecByte: codecByte,
 				codecImpl: c,
 				compLevel: resolvedLevel,
 				rawSize:   uint32(chunkLen), // #nosec G115 -- bounded by V3MaxBlockRawSize
-				raw:       bytes.Clone(candidate),
+				raw:       blkRaw,
 			})
 		}
 		extents = append(extents, format.V3Extent{
@@ -544,6 +609,13 @@ func ingestV3VariantIsolated(
 }
 
 func (s *v3BuildState) mergeIngestedVariant(iv *v3IngestedVariant) (format.V3VariantMeta, error) {
+	return s.mergeIngestedVariantWithCompact(iv, false)
+}
+
+func (s *v3BuildState) mergeIngestedVariantWithCompact(
+	iv *v3IngestedVariant,
+	compactPartialAliased bool,
+) (format.V3VariantMeta, error) {
 	if s.machine == format.V3MachineNone && iv.machine != format.V3MachineNone {
 		s.machine = iv.machine
 	} else if s.machine != format.V3MachineNone && iv.machine != format.V3MachineNone && s.machine != iv.machine {
@@ -552,7 +624,15 @@ func (s *v3BuildState) mergeIngestedVariant(iv *v3IngestedVariant) (format.V3Var
 	}
 
 	localToGlobal := make([]uint32, len(iv.localBlocks))
+	var (
+		newBlocks  []*v3PendingBlock
+		totalBytes uint64
+		newBytes   uint64
+	)
 	for li, blk := range iv.localBlocks {
+		if compactPartialAliased {
+			totalBytes += uint64(len(blk.raw))
+		}
 		key := v3BlockKey{sha256: blk.sha256, codec: blk.codecByte}
 		blkIdx, exists := s.blockIdxByID[key]
 		if !exists {
@@ -562,8 +642,18 @@ func (s *v3BuildState) mergeIngestedVariant(iv *v3IngestedVariant) (format.V3Var
 			blkIdx = uint32(len(s.blocks)) // #nosec G115 -- checked < format.V3MaxBlocks
 			s.blockIdxByID[key] = blkIdx
 			s.blocks = append(s.blocks, blk)
+			if compactPartialAliased {
+				newBlocks = append(newBlocks, blk)
+				newBytes += uint64(len(blk.raw))
+			}
 		}
 		localToGlobal[li] = blkIdx
+	}
+	// Release the variant's backing raw buffer when <= 50% of its block bytes are unique.
+	if compactPartialAliased && len(newBlocks) > 0 && newBytes < totalBytes && newBytes*v3CDCSizeMult <= totalBytes {
+		for _, blk := range newBlocks {
+			blk.raw = bytes.Clone(blk.raw)
+		}
 	}
 
 	for ei := range iv.meta.Extents {
@@ -1283,6 +1373,8 @@ func resolveV3IngestWorkers(levels []string, opts *Options, budget *MemoryBudget
 	maxWorkers := min(EffectiveCPUBudget(), len(levels))
 	if opts != nil && opts.VariantWorkerLimit > 0 {
 		maxWorkers = min(maxWorkers, opts.VariantWorkerLimit)
+	} else {
+		maxWorkers = min(maxWorkers, v3MaxParallelIngestWorkers)
 	}
 	if budget != nil && budget.HasCeiling() {
 		var worstIngest int64
@@ -1307,7 +1399,7 @@ func ingestV3VariantFromFile(
 	normLevel, cleanPath string,
 	opts *Options,
 	budget *MemoryBudget,
-	probeScratch, chunkScratch *[]byte,
+	chunkScratch *[]byte,
 ) (*v3IngestedVariant, error) {
 	f, size, err := opts.openVariantBoundedReaderAt(cleanPath, format.V3MaxPayloadSize)
 	if err != nil {
@@ -1327,14 +1419,18 @@ func ingestV3VariantFromFile(
 		return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, cleanPath, readErr)
 	}
 
-	return ingestV3VariantIsolated(normLevel, raw, opts, probeScratch, chunkScratch)
+	return ingestV3VariantWithClone(normLevel, raw, opts, nil, chunkScratch, true, false)
 }
 
 func ingestV3VariantsParallel(
 	opts *Options,
 	levels []string,
 	budget *MemoryBudget,
-) ([]*v3IngestedVariant, error) {
+) (*v3BuildState, []format.V3VariantMeta, error) {
+	state := &v3BuildState{
+		blockIdxByID: make(map[v3BlockKey]uint32),
+	}
+	variants := make([]format.V3VariantMeta, len(levels))
 	ingested := make([]*v3IngestedVariant, len(levels))
 	workers := resolveV3IngestWorkers(levels, opts, budget)
 
@@ -1348,13 +1444,23 @@ func ingestV3VariantsParallel(
 	close(jobs)
 
 	var (
-		errMu    sync.Mutex
-		firstErr error
-		wg       sync.WaitGroup
+		mu        sync.Mutex
+		nextMerge int
+		firstErr  error
+		wg        sync.WaitGroup
 	)
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
+
 	for range workers {
 		wg.Go(func() {
-			var probeScratch, chunkScratch []byte
+			var chunkScratch []byte
 			for idx := range jobs {
 				if ctx.Err() != nil {
 					return
@@ -1362,46 +1468,50 @@ func ingestV3VariantsParallel(
 				lvl := levels[idx]
 				norm := format.NormalizeVariant(lvl)
 				cleanPath := filepath.Clean(opts.Variants[lvl])
-				iv, err := ingestV3VariantFromFile(ctx, norm, cleanPath, opts, budget, &probeScratch, &chunkScratch)
+				iv, err := ingestV3VariantFromFile(ctx, norm, cleanPath, opts, budget, &chunkScratch)
 				if err != nil {
-					errMu.Lock()
-					if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(err, context.Canceled)) {
-						firstErr = err
-					}
-					errMu.Unlock()
-					cancel()
+					recordErr(err)
+					return
+				}
+
+				mu.Lock()
+				if firstErr != nil {
+					mu.Unlock()
 					return
 				}
 				ingested[idx] = iv
+				for nextMerge < len(levels) && ingested[nextMerge] != nil {
+					ready := ingested[nextMerge]
+					ingested[nextMerge] = nil
+					meta, mergeErr := state.mergeIngestedVariantWithCompact(ready, true)
+					if mergeErr != nil {
+						if firstErr == nil || errors.Is(firstErr, context.Canceled) {
+							firstErr = mergeErr
+						}
+						mu.Unlock()
+						cancel()
+						return
+					}
+					variants[nextMerge] = meta
+					nextMerge++
+				}
+				mu.Unlock()
 			}
 		})
 	}
 	wg.Wait()
 
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, nil, firstErr
 	}
-	return ingested, nil
+	return state, variants, nil
 }
 
 func packV3(opts *Options, levels []string, createdUnix int64, abiReport *ArtifactABIReport) (*format.Index, error) {
 	budget := NewMemoryBudget()
-	ingested, err := ingestV3VariantsParallel(opts, levels, budget)
+	state, variants, err := ingestV3VariantsParallel(opts, levels, budget)
 	if err != nil {
 		return nil, err
-	}
-
-	state := &v3BuildState{
-		blockIdxByID: make(map[v3BlockKey]uint32),
-	}
-	variants := make([]format.V3VariantMeta, 0, len(levels))
-	for i, iv := range ingested {
-		meta, mergeErr := state.mergeIngestedVariant(iv)
-		if mergeErr != nil {
-			return nil, mergeErr
-		}
-		ingested[i] = nil
-		variants = append(variants, meta)
 	}
 
 	if opts.V3PruneRedundant {
@@ -2519,8 +2629,8 @@ func (p *V3StreamPacker) readAndIngestVariant(
 		return nil, fmt.Errorf("%w: %s (%w)", ErrVariantNotFound, path, readErr)
 	}
 
-	var probeScratch, chunkScratch []byte
-	return ingestV3VariantIsolated(normLevel, raw, &p.opts, &probeScratch, &chunkScratch)
+	var chunkScratch []byte
+	return ingestV3Variant(normLevel, raw, &p.opts, nil, &chunkScratch, true)
 }
 
 func (p *V3StreamPacker) openAndValidateVariant(canonicalIdx int, mapKey, path string) (*os.File, int64, error) {
