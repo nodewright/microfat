@@ -174,6 +174,24 @@ pub const fn is_unsafe_cache_mode_bits(mode: u32, unsafe_mask: u32) -> bool {
 }
 
 #[inline]
+pub fn is_hex_digest_64(name: &[u8]) -> bool {
+    name.len() == 64 && name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[inline]
+pub fn is_staging_temp_name(name: &[u8]) -> bool {
+    name.len() > 10
+        && name.starts_with(b".exec-")
+        && name.ends_with(b".tmp")
+        && !name.iter().any(|&b| b == b'/' || b == 0)
+}
+
+#[inline]
+pub fn is_prune_eligible_name(name: &[u8]) -> bool {
+    is_hex_digest_64(name) || is_staging_temp_name(name)
+}
+
+#[inline]
 pub fn format_u64_decimal(mut n: u64, buf: &mut [u8; 24]) -> &[u8] {
     if n == 0 {
         buf[23] = b'0';
@@ -499,6 +517,67 @@ mod tests {
         assert_eq!(p_15.disabled_len, 15);
         assert!(!p_15.is_disabled(80));
         assert!(should_replace_variant_with_policy(None, 80, arm_all, &p_15));
+    }
+
+    #[test]
+    fn prune_name_predicates_enforce_strict_digest_and_staging_syntax() {
+        let valid_hex = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_hex_digest_64(valid_hex));
+        assert!(is_prune_eligible_name(valid_hex));
+
+        // Reject uppercase hex, wrong lengths, and non-hex characters.
+        let mut upper_hex = *valid_hex;
+        upper_hex[0] = b'A';
+        assert!(!is_hex_digest_64(&upper_hex));
+        assert!(!is_prune_eligible_name(&upper_hex));
+
+        let mut upper_end = *valid_hex;
+        upper_end[63] = b'F';
+        assert!(!is_hex_digest_64(&upper_end));
+
+        let mut non_hex = *valid_hex;
+        non_hex[10] = b'g';
+        assert!(!is_hex_digest_64(&non_hex));
+
+        let mut slash_hex = *valid_hex;
+        slash_hex[5] = b'/';
+        assert!(!is_hex_digest_64(&slash_hex));
+
+        let mut nul_hex = *valid_hex;
+        nul_hex[5] = 0;
+        assert!(!is_hex_digest_64(&nul_hex));
+
+        assert!(!is_hex_digest_64(&valid_hex[..63]));
+        assert!(!is_hex_digest_64(&[b'0'; 65]));
+        assert!(!is_hex_digest_64(b""));
+
+        // Staging temp names require `.exec-<nonempty>.tmp` without `/` or NUL.
+        assert!(is_staging_temp_name(b".exec-0123456789abcdef.tmp"));
+        assert!(is_staging_temp_name(b".exec-a.tmp"));
+        assert!(is_prune_eligible_name(b".exec-a.tmp"));
+
+        for bad_staging in [
+            b"".as_slice(),
+            b".exec-.tmp",
+            b".exec-",
+            b".tmp",
+            b"exec-1234.tmp",
+            b".exec-1234.tm",
+            b".exec-a/b.tmp",
+            b".exec-a\0b.tmp",
+            b".",
+            b"..",
+            b"README.md",
+        ] {
+            assert!(
+                !is_staging_temp_name(bad_staging),
+                "expected staging predicate to reject {bad_staging:?}"
+            );
+            assert!(
+                !is_prune_eligible_name(bad_staging),
+                "expected prune predicate to reject {bad_staging:?}"
+            );
+        }
     }
 }
 

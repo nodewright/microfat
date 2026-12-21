@@ -171,6 +171,7 @@ self-dispatching fat executable with zero persistent process overhead and payloa
 	cmd.AddCommand(newPackCmd())
 	cmd.AddCommand(newPgoPackCmd())
 	cmd.AddCommand(newPrewarmCmd())
+	cmd.AddCommand(newCacheCmd())
 	cmd.AddCommand(newDoctorCmd())
 	cmd.AddCommand(newUpdateCmd())
 	cmd.AddCommand(newBenchmarkCmd())

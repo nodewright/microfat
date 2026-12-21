@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -26,6 +27,7 @@ type prewarmCommandOptions struct {
 	jsonOutput      bool
 	verifyOnly      bool
 	planOnly        bool
+	prune           bool
 	maxPayloadBytes string
 }
 
@@ -43,9 +45,12 @@ func newPrewarmCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.jsonOutput, "json", false, "Output results in JSON format")
 	cmd.Flags().BoolVar(&opts.verifyOnly, "verify", false, "Verify selected cache entries without extracting")
 	cmd.Flags().BoolVar(&opts.planOnly, "plan", false, "Plan selected work using read-only cache checks; never extract or execute")
+	cmd.Flags().BoolVar(&opts.prune, "prune", false, "Evict stale cache entries not belonging to this binary after prewarming")
 	cmd.Flags().StringVar(&opts.maxPayloadBytes, "max-payload-bytes", "", "Cap unique selected raw payload bytes (unsigned decimal)")
 	cmd.MarkFlagsMutuallyExclusive("all", "level")
 	cmd.MarkFlagsMutuallyExclusive("plan", "verify")
+	cmd.MarkFlagsMutuallyExclusive("plan", "prune")
+	cmd.MarkFlagsMutuallyExclusive("verify", "prune")
 	return cmd
 }
 
@@ -127,16 +132,56 @@ func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error 
 		}
 		return printPrewarmVerification(cmd.OutOrStdout(), path, idx, results, resolvedDir, opts.jsonOutput)
 	}
-	results, runErr := pack.PrewarmBinaryWithIndex(f, idx, levels, opts.cacheDir, admission)
+	return opts.runMaterialize(cmd.OutOrStdout(), path, f, idx, levels, admission)
+}
+
+func (opts *prewarmCommandOptions) runMaterialize(
+	out io.Writer,
+	path string,
+	r io.ReaderAt,
+	idx *format.Index,
+	levels []string,
+	admission pack.PrewarmOptions,
+) error {
+	var (
+		results     []format.PrewarmResult
+		resolvedDir string
+		runErr      error
+		pruneReport *format.CacheGCReport
+		pruneErr    error
+	)
+	if opts.prune {
+		dirFD, dirPath, err := format.ResolveCacheDirFD(opts.cacheDir)
+		if err != nil {
+			return fmt.Errorf("resolving cache directory: %w", err)
+		}
+		if dirFD >= 0 {
+			defer func() { _ = cache.CloseFD(dirFD) }()
+		}
+		resolvedDir = dirPath
+		results, runErr = pack.PrewarmBinaryAtFDWithIndex(r, idx, levels, dirFD, resolvedDir, admission)
+		if runErr == nil {
+			pruneReport, pruneErr = cache.GCAtFD(dirFD, resolvedDir, cache.GCOptions{
+				KeepDigests: collectIndexVariantDigests(idx),
+			})
+			if pruneErr != nil {
+				pruneReport = nil
+			}
+		}
+	} else {
+		results, runErr = pack.PrewarmBinaryWithIndex(r, idx, levels, opts.cacheDir, admission)
+		resolvedDir = opts.cacheDir
+	}
+
 	if runErr == nil || len(results) > 0 {
-		resolvedDir := opts.cacheDir
 		if len(results) > 0 {
 			resolvedDir = filepath.Dir(results[0].CachedPath)
 		}
+		var err error
 		if opts.jsonOutput {
-			err = printPrewarmJSON(cmd.OutOrStdout(), idx, results, resolvedDir)
+			err = printPrewarmJSONWithPrune(out, idx, results, resolvedDir, pruneReport)
 		} else {
-			printPrewarmResults(cmd.OutOrStdout(), path, idx, results, resolvedDir, runErr == nil)
+			printPrewarmResults(out, path, idx, results, resolvedDir, runErr == nil, pruneReport)
 		}
 		if err != nil {
 			return err
@@ -144,6 +189,9 @@ func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error 
 	}
 	if runErr != nil {
 		return fmt.Errorf("prewarming binary: %w", runErr)
+	}
+	if pruneErr != nil {
+		return fmt.Errorf("pruning stale cache entries: %w", pruneErr)
 	}
 	return nil
 }
@@ -172,15 +220,43 @@ func (opts *prewarmCommandOptions) selectLevels(idx *format.Index) ([]string, er
 }
 
 func printPrewarmJSON(out io.Writer, idx *format.Index, results []format.PrewarmResult, cacheDir string) error {
+	return printPrewarmJSONWithPrune(out, idx, results, cacheDir, nil)
+}
+
+func printPrewarmJSONWithPrune(
+	out io.Writer,
+	idx *format.Index,
+	results []format.PrewarmResult,
+	cacheDir string,
+	pruneReport *format.CacheGCReport,
+) error {
 	telem := format.PrewarmTelemetry{
 		Event:             format.EventPrewarm,
 		TimestampUnixNano: time.Now().UnixNano(),
 		AppName:           idx.AppName,
 		CacheDir:          cacheDir,
 		Results:           results,
+		Prune:             pruneReport,
 	}
-	if err := json.MarshalWrite(out, telem, jsontext.WithIndent("  ")); err != nil {
+	var buf bytes.Buffer
+	if err := json.MarshalWrite(&buf, telem, jsontext.WithIndent("  ")); err != nil {
+		if telem.Prune != nil {
+			fallback := telem
+			fallback.Prune = nil
+			var fallbackBuf bytes.Buffer
+			if fallbackErr := json.MarshalWrite(&fallbackBuf, fallback, jsontext.WithIndent("  ")); fallbackErr == nil {
+				if _, writeErr := out.Write(fallbackBuf.Bytes()); writeErr != nil {
+					return fmt.Errorf("encoding json: %w (and writing fallback prewarm json: %w)", err, writeErr)
+				}
+				if _, nlErr := fmt.Fprintln(out); nlErr != nil {
+					return fmt.Errorf("encoding json: %w (and writing fallback prewarm json: %w)", err, nlErr)
+				}
+			}
+		}
 		return fmt.Errorf("encoding json: %w", err)
+	}
+	if _, err := out.Write(buf.Bytes()); err != nil {
+		return fmt.Errorf("writing prewarm json: %w", err)
 	}
 	if _, err := fmt.Fprintln(out); err != nil {
 		return fmt.Errorf("writing prewarm json: %w", err)
@@ -222,7 +298,13 @@ func printPrewarmVerification(
 }
 
 func printPrewarmResults(
-	out io.Writer, path string, idx *format.Index, results []format.PrewarmResult, cacheDir string, complete bool,
+	out io.Writer,
+	path string,
+	idx *format.Index,
+	results []format.PrewarmResult,
+	cacheDir string,
+	complete bool,
+	pruneReport *format.CacheGCReport,
 ) {
 	_, _ = fmt.Fprintf(out, "Prewarming cache for '%s' (%s - %s/%s)...\n", path, idx.AppName, idx.TargetOS, idx.TargetArch)
 	_, _ = fmt.Fprintf(out, "Cache Directory: %s\n\n", cacheDir)
@@ -236,6 +318,10 @@ func printPrewarmResults(
 	}
 	if complete {
 		_, _ = fmt.Fprintln(out, "\nResult: Cache prewarming complete.")
+		if pruneReport != nil {
+			_, _ = fmt.Fprintf(out, "Pruned %d stale cache entries (%d bytes reclaimed)\n",
+				pruneReport.RemovedCount, pruneReport.ReclaimedBytes)
+		}
 	} else {
 		_, _ = fmt.Fprintf(out, "\nResult: Prewarming stopped after %d completed variants.\n", len(results))
 	}

@@ -32,6 +32,7 @@ flowchart TD
         SB["microfat sbom"] --> SBOMDoc["CycloneDX 1.7 / SPDX 3.0.1"]
         E["microfat trim"] --> Trimmed["Single-Variant Fat Binary"]
         F["microfat prewarm"] --> PrewarmedCache["$XDG_CACHE_HOME/microfat"]
+        G["microfat cache status / gc"] --> PrewarmedCache
     end
 
     subgraph RuntimeDispatches ["Runtime Execution (Rust Launcher Stubs)"]
@@ -708,6 +709,10 @@ microfat prewarm bin/myapp --all --plan --json --max-payload-bytes=33554432 \
 microfat prewarm bin/myapp --all --max-payload-bytes=33554432 \
   --cache-dir /var/cache/microfat
 
+# Prewarm and prune stale cache entries not belonging to this binary
+microfat prewarm bin/myapp --prune
+microfat prewarm bin/myapp --all --prune --json
+
 # Structured JSON output for initContainers
 microfat prewarm bin/myapp --json
 ```
@@ -721,13 +726,25 @@ microfat prewarm bin/myapp --json
 | `--verify` | *(none)* | `bool` | `false` | Verify existing cache entries without creating directories, repairing permissions, extracting, or removing entries. |
 | `--plan` | *(none)* | `bool` | `false` | Report selected declarations, read-only cache checks and materialization prerequisites without extracting or executing payloads. |
 | `--max-payload-bytes` | *(none)* | `decimal bytes` | unlimited | Admit at most this many unique selected raw payload bytes, independently of cache state. |
+| `--prune` | *(none)* | `bool` | `false` | Evict stale cache entries not belonging to this binary after prewarming succeeds. |
 | `--json` | *(none)* | `bool` | `false` | Output results in JSON telemetry format. |
 
 `--all` and `--level` are mutually exclusive. Omit both to select the host-compatible variant.
 Explicit `--level` and `--all` can stage supported foreign-architecture payloads without executing
-them. Unsupported target architectures fail. `--plan` and `--verify` are mutually exclusive;
-`--max-payload-bytes` works with planning, verification and extraction. These two new flags apply
-to the CLI only; the embedded launcher interface is unchanged.
+them. Unsupported target architectures fail. `--plan` and `--verify` are mutually exclusive, and
+`--prune` is mutually exclusive with both `--plan` and `--verify`. `--max-payload-bytes` works with
+planning, verification and extraction. `--plan` and `--max-payload-bytes` apply to the CLI only.
+
+When `--prune` is set, pruning executes on the **same pinned `dirFD`** strictly **after** prewarming
+succeeds for all selected variants. If prewarming fails, pruning does not run and existing cache
+entries remain untouched. On success, pruning retains every embedded variant SHA-256 digest in the
+binary's Format v2/v3 index and evicts superseded 64-hex digest entries (`reason: "superseded"`) and
+stale `.exec-*.tmp` staging files (`age >= 5m`, `reason: "stale_staging"`), leaving symlinks,
+directories, foreign-owned files, unsafe-mode entries, fresh staging files, and unrelated filenames
+untouched. Text mode appends `Pruned <N> stale cache entries (<B> bytes reclaimed)`; `--json`
+populates `"prune"` (`cache_gc` schema) inside the `event: "prewarm"` payload (`PrewarmTelemetry.Prune`).
+If pruning fails after prewarming succeeds, completed prewarm results are emitted to stdout before
+returning a non-zero exit status.
 
 Prewarm and verification deduplicate variants by `(sha256, uncompressed_size, fsverity_sha256)`
 and fail closed if two selected variants share `(sha256, uncompressed_size)` with conflicting
@@ -816,6 +833,173 @@ when applying the work.
 
 ---
 
+## `cache`
+
+Inspect and garbage-collect extracted executable variants in the local node cache using the same
+descriptor-pinned security model as runtime dispatch (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+ownership validation, mode checks, and `unlinkat`).
+
+### `microfat cache status`
+
+Inspect the resolved cache directory strictly read-only and report mount execution capability,
+aggregate entry/byte counts, and per-entry integrity status without creating directories, repairing
+permissions, or modifying files.
+
+```bash
+# Inspect default auto-discovered cache directory
+microfat cache status
+
+# Inspect an explicit cache directory as JSON
+microfat cache status --cache-dir /var/cache/microfat --json
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--cache-dir` | *(none)* | `string` | *(unset)* | Custom cache directory path (rejects explicit empty string). |
+| `--json` | *(none)* | `bool` | `false` | Output `CacheStatusReport` JSON to stdout. |
+
+No positional arguments are accepted.
+
+#### Read-Only Resolution & Inspection Semantics
+
+- **Candidate precedence**: `--cache-dir` → `MICROFAT_CACHE_DIR` → `$XDG_CACHE_HOME/microfat`
+  (or `$HOME/.cache/microfat`) → `$TMPDIR/.microfat-<euid>` (or `/tmp/.microfat-<euid>`).
+- **Security checks**: Opens candidates via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+  rejecting `/`, non-directories (`ENOTDIR`), symlinks (`ELOOP`), foreign UIDs (`uid != geteuid()`),
+  and insecure modes (`(mode & 0o7022) != 0`).
+- **Mount `exec` / `noexec` reporting**: Reports Linux `fstatfs` `ST_NOEXEC` status as `"exec"`,
+  `"noexec"`, or `"unknown"`. Does **not** fail on `ST_NOEXEC`; auto-discovery prefers the first
+  safe `exec` candidate and falls back to the first safe `noexec` candidate if none are `exec`.
+- **Missing directory**: When an explicit path returns `ENOENT`, or all auto-discovery candidates
+  return `ENOENT`, reports `exists: false`, `mount_exec: "unknown"`, `entry_count: 0`,
+  `total_bytes: 0`, `entries: []` and exits `0`.
+- **Entry classification**: Enumerates via `openat(dirFD, ".", O_RDONLY|O_DIRECTORY|O_CLOEXEC, 0)`
+  and `fstatat(dirFD, name, AT_SYMLINK_NOFOLLOW)` (skipping entries removed concurrently with `ENOENT`):
+  - `[0-9a-f]{64}` names are classified as `kind: "digest"`.
+  - `.exec-*.tmp` names (non-empty inner token, no `/` or `\x00`) are classified as `kind: "staging"`.
+  - All other filenames increment `untracked_count` without hashing or modification.
+  - Non-regular entries (`!S_ISREG`), foreign-owned entries, or entries with `(mode & 0o6022) != 0`
+    report `validity: "unsafe"`, `valid: false` (`size_bytes: 0` when `!S_ISREG`) and increment `unsafe_count`.
+  - Safe regular staging files report `validity: "staging"`, `valid: false`, and increment `staging_count`.
+  - Safe regular digest files lacking owner execute permission (`0o100`) report `validity: "non_executable"`, `valid: false`.
+  - Safe regular executable digest files are opened via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
+    re-`fstat`-checked, and SHA-256-verified: matching digests report `validity: "valid"` (`valid: true`);
+    mismatches report `validity: "corrupt"` (`valid: false`).
+  - `entries` are sorted deterministically by `name` ascending.
+
+#### JSON Schema (`event: "cache_status"`)
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `event` | `string` | Always `"cache_status"`. |
+| `timestamp_unix_nano` | `int64` | Report creation timestamp (UTC Unix nanoseconds). |
+| `cache_dir` | `string` | Resolved directory path (or primary candidate path if missing). |
+| `exists` | `bool` | `false` when no cache directory exists yet (`ENOENT`). |
+| `mount_exec` | `string` | `"exec"`, `"noexec"`, or `"unknown"`. |
+| `entry_count` | `int` | Count of inspected managed entries (`digest` + `staging`). |
+| `total_bytes` | `int64` | Sum of `size_bytes` across `entries`. |
+| `staging_count` | `int` | Count of `.exec-*.tmp` entries. |
+| `unsafe_count` | `int` | Count of managed-named entries with unsafe type, owner, or mode. |
+| `untracked_count` | `int` | Count of directory entries matching neither `[0-9a-f]{64}` nor `.exec-*.tmp`. |
+| `entries` | `[]CacheStatusEntry` | Always non-null array sorted by `name` ascending (`name`, `kind`, `size_bytes`, `mtime_unix_nano`, `mtime`, `mode`, `validity`, `valid`, optional `error`). |
+
+#### Exit Codes
+- `0`: Inspection succeeded (including `exists: false` and `mount_exec: "noexec"`).
+- `1`: Invalid flags/arguments or cache directory security validation failure.
+
+---
+
+### `microfat cache gc`
+
+Prune superseded, expired, or over-budget cached variants and stale staging temporary files while
+protecting active fat binary digests and enforcing strict descriptor-pinned security boundaries.
+
+```bash
+# Retain variants embedded in active fat binaries and prune superseded digests
+microfat cache gc --keep-for /usr/local/bin/myapp --keep-for /usr/local/bin/worker
+
+# Preview age- and size-bounded eviction without deleting files
+microfat cache gc --keep-for bin/myapp --max-age 7d --max-bytes 512MiB --dry-run --json
+
+# Purge all evictable entries in a custom cache directory
+microfat cache gc --cache-dir /var/cache/microfat --max-bytes 0
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--cache-dir` | *(none)* | `string` | *(unset)* | Custom cache directory path (rejects explicit empty string). |
+| `--keep-for` | *(none)* | `stringArray` | `[]` | Repeatable path to an active Format v2/v3 fat binary whose embedded variant digests must be retained (rejects empty elements). |
+| `--max-age` | *(none)* | `string` | *(unset)* | Non-negative age threshold for unretained entries (`time.ParseDuration` syntax plus `<N>d` = `24h` and `<N>w` = `168h`; `0` matches all unretained entries). |
+| `--max-bytes` | *(none)* | `string` | *(unset)* | Target maximum cache bytes (parsed via IEC/SI byte sizes, e.g. `256MiB`, `1GB`, `0`; `0` purges all evictable entries). |
+| `--dry-run` | *(none)* | `bool` | `false` | Plan and report candidate evictions without unlinking files. |
+| `--json` | *(none)* | `bool` | `false` | Output `CacheGCReport` JSON to stdout. |
+
+No positional arguments are accepted. At least one of `--keep-for`, `--max-age`, or `--max-bytes` is required.
+
+#### Pre-Checks, Precedence & Eviction Order
+
+1. **Up-front fail-closed validation**: Before touching the cache directory, validates policy flags
+   and opens/parses every `--keep-for` Format v2/v3 fat binary. Any missing, unreadable, or corrupt
+   `--keep-for` binary fails closed with exit `1`.
+2. **Directory validation**: Resolves the cache directory via the shared read-only per-candidate
+   resolver with `ST_NOEXEC` rejection enabled (`ErrCacheDirNoExec`). A missing directory (`ENOENT`)
+   yields `exists: false`, `removed_count: 0`, `reclaimed_bytes: 0` with exit `0`; security errors or
+   `ST_NOEXEC` fail closed with exit `1`.
+3. **Deterministic eviction phases**:
+   - **Phase 1 — Stale staging (`reason: "stale_staging"`)**: Evicts safe regular `.exec-*.tmp` files
+     whose age is `>= 5m` (`StaleStagingGrace`) or meets `--max-age` (`max_age == 0 || age >= max_age`).
+     Fresh staging files are treated as active writes, preserved (`skipped_other_count++`), and
+     counted in `remaining_bytes`.
+   - **Phase 2 — Protected `--keep-for` set**: Safe regular `[0-9a-f]{64}` entries matching any
+     embedded variant digest from `--keep-for` binaries are retained unconditionally (`kept_count`,
+     `kept_bytes`) and are never evicted by `--max-age` or `--max-bytes`.
+   - **Phase 3 — Keep-for-only mode** (`--keep-for` supplied without `--max-age` or `--max-bytes`):
+     Evicts all safe digest entries outside the protected set (`reason: "superseded"`).
+   - **Phase 4 — `--max-age` phase** (`reason: "max_age"`): Evicts remaining non-kept safe digest
+     entries where `max_age == 0 || age >= max_age` (`--max-age=0` evicts all non-kept entries,
+     including future-mtime entries).
+   - **Phase 5 — `--max-bytes` phase** (`reason: "max_bytes"`): Computes `remaining_bytes` across
+     retained `--keep-for` entries, surviving unretained digest entries, and surviving fresh staging
+     entries. Sorts surviving unretained digest entries deterministically by `(mtime ASC, name ASC)`
+     (oldest first, lexicographic tie-break) and evicts entries until `remaining_bytes <= max_bytes`
+     or no evictable entries remain (if `kept_bytes > max_bytes`, eviction stops cleanly after
+     removing all evictable entries).
+
+#### Security Invariants
+- Enumerates via `openat(dirFD, ".", O_RDONLY|O_DIRECTORY|O_CLOEXEC, 0)` and `fstatat(dirFD, name, AT_SYMLINK_NOFOLLOW)`,
+  and removes entries solely via `unlinkat(dirFD, name, 0)`.
+- **Never** follows symlinks or deletes symlinks, subdirectories, FIFOs, sockets, devices, foreign-owned
+  files, files with unsafe permissions (`mode & 0o6022 != 0`), fresh staging files, or unrelated filenames.
+- Entries disappearing concurrently (`ENOENT` on `fstatat` or `unlinkat`) are skipped cleanly and
+  omitted from `removed`, `removed_count`, and `reclaimed_bytes`.
+
+#### JSON Schema (`event: "cache_gc"`)
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `event` | `string` | Always `"cache_gc"`. |
+| `timestamp_unix_nano` | `int64` | Report creation timestamp (UTC Unix nanoseconds). |
+| `cache_dir` | `string` | Resolved directory path. |
+| `exists` | `bool` | `false` when no cache directory exists yet (`ENOENT`). |
+| `dry_run` | `bool` | `true` when `--dry-run` was supplied. |
+| `kept_digests` | `[]string` | Optional sorted unique lowercase 64-hex digests protected by `--keep-for` (or binary manifest). |
+| `kept_count`, `kept_bytes` | `int`, `int64` | Count and total bytes of matching protected entries retained on disk. |
+| `removed_count`, `reclaimed_bytes` | `int`, `int64` | Count and total bytes unlinked (or planned under `--dry-run`). |
+| `remaining_count`, `remaining_bytes` | `int`, `int64` | Count and total bytes of safe managed entries remaining after GC. |
+| `skipped_unsafe_count` | `int` | Non-regular, foreign-UID, or `0o6022`-mode entries left untouched. |
+| `skipped_other_count` | `int` | Unrelated filenames and fresh (non-stale) staging files left untouched. |
+| `removed` | `[]CacheGCEntry` | Always non-null array (`name`, `kind`, `size_bytes`, `mtime_unix_nano`, `reason`: `"superseded"` \| `"max_age"` \| `"max_bytes"` \| `"stale_staging"`). |
+
+#### Exit Codes
+- `0`: GC completed (or planned under `--dry-run`), including `exists: false` or zero removals.
+- `1`: Invalid flags/arguments, missing/corrupt `--keep-for` binary, cache directory security or
+  `ST_NOEXEC` failure, or non-`ENOENT` `unlinkat` failure (in `--json` mode, partial `CacheGCReport`
+  reflecting completed removals is emitted to stdout before exiting `1`).
+
+---
+
 ## 3. Runtime Launcher Stub Meta-Commands
 
 Every fat binary packaged with the `full` launcher stub (`--stub-profile=full`) supports built-in meta-commands:
@@ -826,10 +1010,12 @@ Every fat binary packaged with the `full` launcher stub (`--stub-profile=full`) 
 ./myapp --microfat:info=json
 ./myapp --microfat:info --json
 
-# 2. Prewarm variant into node cache and exit 0
+# 2. Prewarm variant into node cache and exit 0 (optionally pruning stale entries)
 ./myapp --microfat:prewarm
 ./myapp --microfat:prewarm=all
 ./myapp --microfat:prewarm=verify
+./myapp --microfat:prewarm --prune
+./myapp --microfat:prewarm=all,prune
 
 # 3. In-place trim unneeded variants on disk
 ./myapp --microfat:trim
@@ -858,6 +1044,17 @@ is `auto`, `cache`, or `memfd`; `auto` lists separate prospective cache and memf
 with Format v3 `--fs-verity` (`V3VariantFlagHasFsVerity`), omitted otherwise. Inspection does not
 choose an execution path, run the application, or populate the cache. The memfd plan accounts for
 page-rounded retained executable storage.
+
+`--microfat:prewarm` accepts `--prune` / `-prune` or the comma-separated `prune` directive (such as
+`./myapp --microfat:prewarm=all,prune`). `--prune` is mutually exclusive with `--verify` / `verify`
+(failing closed with exit `1`) and runs on the same pinned `dirFD` strictly after materialization
+succeeds for all selected targets, retaining all embedded variant digests in the binary manifest
+and pruning superseded digest entries (`reason: "superseded"`) and stale `.exec-*.tmp` staging
+files (`age >= 5m`, `reason: "stale_staging"`). Text mode appends
+`[microfat] Pruned <N> stale cache entries (<B> bytes reclaimed)`; `--json` attaches `"prune"`
+(`cache_gc` schema matching `PrewarmTelemetry.Prune`) to the `"event": "prewarm"` JSON object.
+If pruning fails after materialization succeeds, completed prewarm results are emitted to stdout
+before exiting `1`.
 
 Help and info remain available when CPU compatibility or selection policy excludes every payload.
 JSON info then leaves `selected_variant` empty, reports `selection_error`, and omits prospective

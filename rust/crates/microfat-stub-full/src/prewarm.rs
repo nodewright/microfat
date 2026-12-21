@@ -8,9 +8,9 @@ use microfat_stub_core::lifecycle::{add_prewarm_bytes, admit_prewarm_bytes};
 use microfat_stub_core::microarch::{parse_normalized_level_rank, TargetArch};
 use microfat_stub_core::policy::{encode_hex_sha256, format_u64_decimal};
 use microfat_stub_runtime::cache::{
-    inspect_cache_entry_at_fd, materialize_nonexec_in_dir_fd,
+    inspect_cache_entry_at_fd, materialize_nonexec_in_dir_fd, prune_cache_dir_at_fd,
     resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path_checked,
-    validate_cache_entry_at_fd_detailed, CacheVerifyStatus,
+    validate_cache_entry_at_fd_detailed, CachePruneReport, CacheVerifyStatus,
 };
 use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use microfat_stub_runtime::extract::DispatchVariant;
@@ -76,6 +76,14 @@ fn push_unique(out: &mut Vec<usize>, idx: usize) {
     }
 }
 
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PrewarmOptions {
+    pub targets: Vec<usize>,
+    pub json_output: bool,
+    pub verify_only: bool,
+    pub prune: bool,
+}
+
 pub fn parse_prewarm_args(
     arg1: &[u8],
     rest_args: &[&[u8]],
@@ -83,10 +91,11 @@ pub fn parse_prewarm_args(
     default_level: Option<&[u8]>,
     initial_json: bool,
     initial_verify: bool,
-) -> Result<(Vec<usize>, bool, bool), String> {
+) -> Result<PrewarmOptions, String> {
     let mut target_indices: Vec<usize> = Vec::new();
     let mut json_output = initial_json;
     let mut verify_only = initial_verify;
+    let mut prune = false;
 
     if let Some(val) = arg1.strip_prefix(FLAG_PREWARM_EQ) {
         let mut saw_token = false;
@@ -98,6 +107,8 @@ pub fn parse_prewarm_args(
             saw_token = true;
             if tok.eq_ignore_ascii_case(b"verify") {
                 verify_only = true;
+            } else if tok.eq_ignore_ascii_case(b"prune") {
+                prune = true;
             } else if tok.eq_ignore_ascii_case(b"all") {
                 for i in 0..index.variant_count() {
                     push_unique(&mut target_indices, i);
@@ -133,6 +144,8 @@ pub fn parse_prewarm_args(
             json_output = true;
         } else if arg == b"--verify" || arg == b"-verify" {
             verify_only = true;
+        } else if arg == b"--prune" || arg == b"-prune" {
+            prune = true;
         } else if crate::is_ignored_lifecycle_flag(arg) {
             continue;
         } else {
@@ -142,6 +155,10 @@ pub fn parse_prewarm_args(
                 "\" for --microfat:prewarm",
             ]));
         }
+    }
+
+    if verify_only && prune {
+        return Err(String::from("--verify and --prune are mutually exclusive"));
     }
 
     if target_indices.is_empty() {
@@ -158,7 +175,12 @@ pub fn parse_prewarm_args(
         ));
     }
 
-    Ok((target_indices, json_output, verify_only))
+    Ok(PrewarmOptions {
+        targets: target_indices,
+        json_output,
+        verify_only,
+        prune,
+    })
 }
 
 fn check_prewarm_admission(index: &ParsedFullIndex<'_>, targets: &[usize]) -> Result<(), String> {
@@ -214,10 +236,80 @@ fn push_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(format_u64_decimal(v, &mut buf));
 }
 
+fn push_i64(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+        push_u64(out, v.unsigned_abs());
+    } else {
+        push_u64(out, v as u64);
+    }
+}
+
+fn push_prune_json_field(out: &mut Vec<u8>, cache_dir: &[u8], gc: &CachePruneReport) {
+    out.extend_from_slice(b",\n  \"prune\": {\n");
+    out.extend_from_slice(b"    \"event\": \"cache_gc\",\n");
+    out.extend_from_slice(b"    \"timestamp_unix_nano\": ");
+    push_u64(out, realtime_ns() as u64);
+    out.extend_from_slice(b",\n    \"cache_dir\": \"");
+    push_json_escaped(out, cache_dir);
+    out.extend_from_slice(b"\",\n    \"exists\": true,\n    \"dry_run\": false");
+    if !gc.kept_digests.is_empty() {
+        out.extend_from_slice(b",\n    \"kept_digests\": [\n");
+        for (i, hex) in gc.kept_digests.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(b",\n");
+            }
+            out.extend_from_slice(b"      \"");
+            out.extend_from_slice(hex);
+            out.push(b'"');
+        }
+        out.extend_from_slice(b"\n    ]");
+    }
+    out.extend_from_slice(b",\n    \"kept_count\": ");
+    push_u64(out, gc.kept_count);
+    out.extend_from_slice(b",\n    \"kept_bytes\": ");
+    push_u64(out, gc.kept_bytes);
+    out.extend_from_slice(b",\n    \"removed_count\": ");
+    push_u64(out, gc.removed_count);
+    out.extend_from_slice(b",\n    \"reclaimed_bytes\": ");
+    push_u64(out, gc.reclaimed_bytes);
+    out.extend_from_slice(b",\n    \"remaining_count\": ");
+    push_u64(out, gc.remaining_count);
+    out.extend_from_slice(b",\n    \"remaining_bytes\": ");
+    push_u64(out, gc.remaining_bytes);
+    out.extend_from_slice(b",\n    \"skipped_unsafe_count\": ");
+    push_u64(out, gc.skipped_unsafe_count);
+    out.extend_from_slice(b",\n    \"skipped_other_count\": ");
+    push_u64(out, gc.skipped_other_count);
+    out.extend_from_slice(b",\n    \"removed\": [");
+    for (i, entry) in gc.removed.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"\n      {\n        \"name\": \"");
+        push_json_escaped(out, &entry.name);
+        out.extend_from_slice(b"\",\n        \"kind\": \"");
+        out.extend_from_slice(entry.kind.as_bytes());
+        out.extend_from_slice(b"\",\n        \"size_bytes\": ");
+        push_u64(out, entry.size_bytes);
+        out.extend_from_slice(b",\n        \"mtime_unix_nano\": ");
+        push_i64(out, entry.mtime_unix_nano);
+        out.extend_from_slice(b",\n        \"reason\": \"");
+        out.extend_from_slice(entry.reason.as_bytes());
+        out.extend_from_slice(b"\"\n      }");
+    }
+    if gc.removed.is_empty() {
+        out.extend_from_slice(b"]\n  }\n");
+    } else {
+        out.extend_from_slice(b"\n    ]\n  }\n");
+    }
+}
+
 fn format_prewarm_json(
     app_name: &[u8],
     cache_dir: &[u8],
     results: &[PrewarmResultItem<'_>],
+    prune: Option<&CachePruneReport>,
 ) -> Result<Vec<u8>, String> {
     if core::str::from_utf8(app_name).is_err() {
         return Err(String::from(
@@ -241,7 +333,19 @@ fn format_prewarm_json(
             ));
         }
     }
-    let mut out = Vec::with_capacity(512 + results.len() * 256);
+    if let Some(gc) = prune {
+        for entry in &gc.removed {
+            if core::str::from_utf8(&entry.name).is_err() {
+                return Err(String::from(
+                    "cannot encode non-UTF-8 entry name in prewarm JSON output: /prune/removed/name",
+                ));
+            }
+        }
+    }
+    let extra_prune_cap = prune.map_or(0, |gc| {
+        256 + gc.kept_digests.len() * 72 + gc.removed.len() * 192
+    });
+    let mut out = Vec::with_capacity(512 + results.len() * 256 + extra_prune_cap);
     out.extend_from_slice(b"{\n  \"event\": \"prewarm\",\n  \"timestamp_unix_nano\": ");
     push_u64(&mut out, realtime_ns() as u64);
     if !app_name.is_empty() {
@@ -284,7 +388,13 @@ fn format_prewarm_json(
         }
         out.extend_from_slice(b"\n    }");
     }
-    out.extend_from_slice(b"\n  ]\n}\n");
+    if let Some(gc) = prune {
+        out.extend_from_slice(b"\n  ]");
+        push_prune_json_field(&mut out, cache_dir, gc);
+        out.extend_from_slice(b"}\n");
+    } else {
+        out.extend_from_slice(b"\n  ]\n}\n");
+    }
     Ok(out)
 }
 
@@ -292,10 +402,44 @@ fn emit_prewarm_json(
     app_name: &[u8],
     cache_dir: &[u8],
     results: &[PrewarmResultItem<'_>],
+    prune: Option<&CachePruneReport>,
 ) -> Result<(), String> {
-    let out = format_prewarm_json(app_name, cache_dir, results)?;
+    let out = format_prewarm_json(app_name, cache_dir, results, prune)?;
     write_stdout(&out);
     Ok(())
+}
+
+fn emit_prewarm_text(results: &[PrewarmResultItem<'_>], prune: Option<&CachePruneReport>) {
+    for r in results {
+        let mut line = Vec::with_capacity(192);
+        if r.already_cached {
+            line.extend_from_slice(b"[microfat] Variant '");
+            line.extend_from_slice(r.level);
+            line.extend_from_slice(b"' already cached at '");
+            line.extend_from_slice(&r.cached_path);
+            line.extend_from_slice(b"'\n");
+        } else {
+            line.extend_from_slice(b"[microfat] Prewarmed variant '");
+            line.extend_from_slice(r.level);
+            line.extend_from_slice(b"' to cache at '");
+            line.extend_from_slice(&r.cached_path);
+            line.extend_from_slice(b"' (");
+            push_u64(&mut line, r.uncompressed_size);
+            line.extend_from_slice(b" bytes in ");
+            push_u64(&mut line, r.decompression_us);
+            line.extend_from_slice(b" \xC2\xB5s)\n");
+        }
+        write_stdout(&line);
+    }
+    if let Some(gc) = prune {
+        let mut line = Vec::with_capacity(96);
+        line.extend_from_slice(b"[microfat] Pruned ");
+        push_u64(&mut line, gc.removed_count);
+        line.extend_from_slice(b" stale cache entries (");
+        push_u64(&mut line, gc.reclaimed_bytes);
+        line.extend_from_slice(b" bytes reclaimed)\n");
+        write_stdout(&line);
+    }
 }
 
 fn log_json_requested() -> bool {
@@ -536,6 +680,55 @@ fn materialize_targets_in_dir_fd<'a>(
     Ok(results)
 }
 
+fn finalize_prewarm_output<F>(
+    app_name: &[u8],
+    cache_dir: &[u8],
+    results: &[PrewarmResultItem<'_>],
+    emit_json: bool,
+    prune: bool,
+    run_prune: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<CachePruneReport, String>,
+{
+    let prune_outcome: Result<Option<CachePruneReport>, String> = if prune {
+        run_prune().map(Some)
+    } else {
+        Ok(None)
+    };
+
+    match prune_outcome {
+        Ok(prune_report) => {
+            if emit_json {
+                match format_prewarm_json(app_name, cache_dir, results, prune_report.as_ref()) {
+                    Ok(out) => write_stdout(&out),
+                    Err(err) => {
+                        if prune_report.is_some() {
+                            if let Ok(fallback) =
+                                format_prewarm_json(app_name, cache_dir, results, None)
+                            {
+                                write_stdout(&fallback);
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                emit_prewarm_text(results, prune_report.as_ref());
+            }
+            Ok(())
+        }
+        Err(prune_err) => {
+            if emit_json {
+                let _ = emit_prewarm_json(app_name, cache_dir, results, None);
+            } else {
+                emit_prewarm_text(results, None);
+            }
+            Err(prune_err)
+        }
+    }
+}
+
 pub fn run_prewarm(
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
@@ -546,7 +739,7 @@ pub fn run_prewarm(
 ) -> Result<(), String> {
     let initial_json = arg1.ends_with(b"=json") || crate::info::has_json_flag(rest_args);
     let initial_verify = has_verify_flag(rest_args);
-    let (targets, json_output, verify_only) = parse_prewarm_args(
+    let opts = parse_prewarm_args(
         arg1,
         rest_args,
         index,
@@ -554,12 +747,12 @@ pub fn run_prewarm(
         initial_json,
         initial_verify,
     )?;
-    let emit_json = json_output || log_json_requested();
+    let emit_json = opts.json_output || log_json_requested();
 
     // SAFETY: `libc::geteuid` takes no pointers and cannot fail.
     let euid = unsafe { libc::geteuid() };
 
-    if verify_only {
+    if opts.verify_only {
         let (dir_fd, cache_dir) = resolve_existing_cache_dir_for_verify(euid)
             .map_err(|err| crate::join_strs(&["resolving cache directory: ", err.msg()]))?;
         if emit_json && core::str::from_utf8(&cache_dir).is_err() {
@@ -568,9 +761,9 @@ pub fn run_prewarm(
             ));
         }
         let (results, all_valid) =
-            verify_targets_in_dir_fd(dir_fd.as_raw_fd(), &cache_dir, index, &targets, euid)?;
+            verify_targets_in_dir_fd(dir_fd.as_raw_fd(), &cache_dir, index, &opts.targets, euid)?;
         if emit_json {
-            emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
+            emit_prewarm_json(index.app_name(), &cache_dir, &results, None)?;
         } else {
             for r in &results {
                 let mut line = Vec::with_capacity(192);
@@ -606,14 +799,14 @@ pub fn run_prewarm(
         return Ok(());
     }
 
-    check_prewarm_admission(index, &targets)?;
+    check_prewarm_admission(index, &opts.targets)?;
     if emit_json {
         if core::str::from_utf8(index.app_name()).is_err() {
             return Err(String::from(
                 "cannot encode non-UTF-8 app name in prewarm JSON output: /app_name",
             ));
         }
-        for &idx in &targets {
+        for &idx in &opts.targets {
             let s = index.variant_summary(idx);
             if core::str::from_utf8(s.level).is_err() {
                 return Err(String::from(
@@ -639,34 +832,33 @@ pub fn run_prewarm(
         euid,
         cgroup_limits,
     };
-    let results = materialize_targets_in_dir_fd(&mat_ctx, index, &targets)?;
+    let results = materialize_targets_in_dir_fd(&mat_ctx, index, &opts.targets)?;
 
-    if emit_json {
-        emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
-    } else {
-        for r in &results {
-            let mut line = Vec::with_capacity(192);
-            if r.already_cached {
-                line.extend_from_slice(b"[microfat] Variant '");
-                line.extend_from_slice(r.level);
-                line.extend_from_slice(b"' already cached at '");
-                line.extend_from_slice(&r.cached_path);
-                line.extend_from_slice(b"'\n");
-            } else {
-                line.extend_from_slice(b"[microfat] Prewarmed variant '");
-                line.extend_from_slice(r.level);
-                line.extend_from_slice(b"' to cache at '");
-                line.extend_from_slice(&r.cached_path);
-                line.extend_from_slice(b"' (");
-                push_u64(&mut line, r.uncompressed_size);
-                line.extend_from_slice(b" bytes in ");
-                push_u64(&mut line, r.decompression_us);
-                line.extend_from_slice(b" \xC2\xB5s)\n");
+    finalize_prewarm_output(
+        index.app_name(),
+        &cache_dir,
+        &results,
+        emit_json,
+        opts.prune,
+        || {
+            let mut keep_sha256 = Vec::with_capacity(index.variant_count());
+            for i in 0..index.variant_count() {
+                keep_sha256.push(index.variant_summary(i).sha256);
             }
-            write_stdout(&line);
-        }
-    }
-    Ok(())
+            prune_cache_dir_at_fd(dir_fd.as_raw_fd(), euid, &keep_sha256).map_err(|err| {
+                if err.errno() != 0 {
+                    crate::join_strs(&[
+                        "pruning stale cache entries: ",
+                        err.msg(),
+                        ": ",
+                        errno_description(err.errno()),
+                    ])
+                } else {
+                    crate::join_strs(&["pruning stale cache entries: ", err.msg()])
+                }
+            })
+        },
+    )
 }
 
 #[cfg(test)]
@@ -708,7 +900,7 @@ mod tests {
             ],
         };
 
-        let (ids, json, verify) = parse_prewarm_args(
+        let opts1 = parse_prewarm_args(
             b"--microfat:prewarm=all,verify,json",
             &[],
             &index,
@@ -717,11 +909,12 @@ mod tests {
             false,
         )
         .expect("all,verify,json");
-        assert_eq!(ids, alloc::vec![0, 1]);
-        assert!(json);
-        assert!(verify);
+        assert_eq!(opts1.targets, alloc::vec![0, 1]);
+        assert!(opts1.json_output);
+        assert!(opts1.verify_only);
+        assert!(!opts1.prune);
 
-        let (ids2, json2, verify2) = parse_prewarm_args(
+        let opts2 = parse_prewarm_args(
             b"--microfat:prewarm=amd64_v3",
             &[b"--json", b"-verify"],
             &index,
@@ -730,9 +923,76 @@ mod tests {
             false,
         )
         .expect("normalized level + trailing flags");
-        assert_eq!(ids2, alloc::vec![1]);
-        assert!(json2);
-        assert!(verify2);
+        assert_eq!(opts2.targets, alloc::vec![1]);
+        assert!(opts2.json_output);
+        assert!(opts2.verify_only);
+        assert!(!opts2.prune);
+
+        let opts_prune_comma = parse_prewarm_args(
+            b"--microfat:prewarm=all,PrUne",
+            &[],
+            &index,
+            None,
+            false,
+            false,
+        )
+        .expect("all,PrUne");
+        assert_eq!(opts_prune_comma.targets, alloc::vec![0, 1]);
+        assert!(opts_prune_comma.prune);
+        assert!(!opts_prune_comma.verify_only);
+
+        let opts_prune_flag = parse_prewarm_args(
+            b"--microfat:prewarm",
+            &[b"--prune", b"--json"],
+            &index,
+            Some(b"v1"),
+            false,
+            false,
+        )
+        .expect("--prune --json with default level");
+        assert_eq!(opts_prune_flag.targets, alloc::vec![0]);
+        assert!(opts_prune_flag.prune);
+        assert!(opts_prune_flag.json_output);
+
+        let opts_prune_short = parse_prewarm_args(
+            b"--microfat:prewarm=v3",
+            &[b"-prune"],
+            &index,
+            None,
+            false,
+            false,
+        )
+        .expect("-prune");
+        assert_eq!(opts_prune_short.targets, alloc::vec![1]);
+        assert!(opts_prune_short.prune);
+
+        // Mutual exclusion between verify and prune.
+        for (a1, rest, init_v) in [
+            (
+                b"--microfat:prewarm=all,verify,prune".as_slice(),
+                [].as_slice(),
+                false,
+            ),
+            (
+                b"--microfat:prewarm=all,verify".as_slice(),
+                [b"--prune".as_slice()].as_slice(),
+                false,
+            ),
+            (
+                b"--microfat:prewarm=all,prune".as_slice(),
+                [b"-verify".as_slice()].as_slice(),
+                false,
+            ),
+            (
+                b"--microfat:prewarm".as_slice(),
+                [b"--verify".as_slice(), b"--prune".as_slice()].as_slice(),
+                true,
+            ),
+        ] {
+            let err = parse_prewarm_args(a1, rest, &index, Some(b"v1"), false, init_v)
+                .expect_err("verify + prune must fail closed");
+            assert!(err.contains("mutually exclusive"));
+        }
 
         let err = parse_prewarm_args(
             b"--microfat:prewarm=v9",
@@ -888,10 +1148,80 @@ mod tests {
             b"demo",
             "/tmp/cache-日本語-\"q\"\\x".as_bytes(),
             &[valid_item],
+            None,
         )
         .expect("valid UTF-8 Unicode path with quotes/backslashes must encode");
         let text = core::str::from_utf8(&encoded).expect("output must be strict UTF-8");
         assert!(text.contains("cache-日本語-\\\"q\\\"\\\\x"));
+        assert!(!text.contains("\"prune\""));
+
+        let prune_report = CachePruneReport {
+            kept_digests: alloc::vec![[b'a'; 64]],
+            kept_count: 1,
+            kept_bytes: 4096,
+            removed_count: 1,
+            reclaimed_bytes: 1234,
+            remaining_count: 1,
+            remaining_bytes: 4096,
+            skipped_unsafe_count: 2,
+            skipped_other_count: 3,
+            removed: alloc::vec![microfat_stub_runtime::cache::PrunedEntry {
+                name: [b'b'; 64].to_vec(),
+                kind: "digest",
+                size_bytes: 1234,
+                mtime_unix_nano: 1_700_000_000_000_000_000,
+                reason: "superseded",
+            }],
+        };
+        let encoded_with_prune = format_prewarm_json(
+            b"demo",
+            b"/tmp/cache",
+            &[PrewarmResultItem {
+                level: b"v3",
+                sha256_hex: [b'a'; 64],
+                uncompressed_size: 4096,
+                cached_path: b"/tmp/cache/aaa".to_vec(),
+                already_cached: true,
+                decompression_us: 0,
+                valid: true,
+                status: "already_cached",
+                error: "",
+            }],
+            Some(&prune_report),
+        )
+        .expect("prune JSON must encode");
+        let prune_text = core::str::from_utf8(&encoded_with_prune).unwrap();
+        assert!(prune_text.contains("\"prune\": {"));
+        assert!(prune_text.contains("\"event\": \"cache_gc\""));
+        assert!(prune_text.contains("\"exists\": true"));
+        assert!(prune_text.contains("\"dry_run\": false"));
+        assert!(prune_text.contains("\"kept_digests\": ["));
+        assert!(prune_text.contains("\"removed_count\": 1"));
+        assert!(prune_text.contains("\"reclaimed_bytes\": 1234"));
+        assert!(prune_text.contains("\"reason\": \"superseded\""));
+
+        let bad_prune_report = CachePruneReport {
+            kept_digests: Vec::new(),
+            kept_count: 0,
+            kept_bytes: 0,
+            removed_count: 1,
+            reclaimed_bytes: 10,
+            remaining_count: 0,
+            remaining_bytes: 0,
+            skipped_unsafe_count: 0,
+            skipped_other_count: 0,
+            removed: alloc::vec![microfat_stub_runtime::cache::PrunedEntry {
+                name: b".exec-\xff.tmp".to_vec(),
+                kind: "staging",
+                size_bytes: 10,
+                mtime_unix_nano: 0,
+                reason: "stale_staging",
+            }],
+        };
+        let prune_utf8_err =
+            format_prewarm_json(b"demo", b"/tmp/cache", &[], Some(&bad_prune_report))
+                .expect_err("non-UTF-8 removed entry name must fail closed");
+        assert!(prune_utf8_err.contains("/prune/removed/name"));
 
         let bad_dir = b"/tmp/cache-\xff";
         let bad_item = PrewarmResultItem {
@@ -905,7 +1235,7 @@ mod tests {
             status: "extracted",
             error: "",
         };
-        let err = format_prewarm_json(b"demo", bad_dir, &[bad_item])
+        let err = format_prewarm_json(b"demo", bad_dir, &[bad_item], None)
             .expect_err("non-UTF-8 cache_dir must fail closed");
         assert!(err.contains("/cache_dir"));
 
@@ -1052,6 +1382,18 @@ mod tests {
         assert!(!miss_ok);
         assert_eq!(v_miss[0].status, "missing");
         assert_eq!(v_miss[1].status, "missing");
+
+        // Post-materialization prune failure returns error without panicking.
+        let prune_fail = finalize_prewarm_output(
+            b"demo",
+            cache_dir.as_os_str().as_bytes(),
+            &results,
+            true,
+            true,
+            || Err(String::from("simulated prune error")),
+        )
+        .expect_err("prune failure must return Err");
+        assert_eq!(prune_fail, "simulated prune error");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

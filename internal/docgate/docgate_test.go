@@ -403,6 +403,14 @@ func TestCodeDocDriftChecks(t *testing.T) {
 			wantRule: "drift-cli-command",
 		},
 		{
+			name: "undocumented_cache_subcommand",
+			mutate: func(t *testing.T, root string) {
+				writeFixtureFile(t, root, "cmd/microfat/cache_subcommands.go",
+					"package main\nvar s = &cobra.Command{Use: \"status\"}\nvar g = &cobra.Command{Use: \"gc\"}\n")
+			},
+			wantRule: "drift-cli-command",
+		},
+		{
 			name: "undocumented_env_var",
 			mutate: func(t *testing.T, root string) {
 				writeFixtureFile(t, root, "docs/cli-reference.md", "# CLI\n\n### `microfat detect`\n")
@@ -548,5 +556,34 @@ func TestDocGateEdgeCasesAndErrors(t *testing.T) {
 		require.NoError(t, os.MkdirAll(rustFmtPath, 0o755))
 		_, err := Check(root)
 		require.Error(t, err)
+	})
+
+	t.Run("cache_subcommands_documented_pass", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "cmd/microfat/cache.go", "package main\nvar c = &cobra.Command{Use: \"cache\"}\n")
+		writeFixtureFile(t, root, "cmd/microfat/cache_subcommands.go", strings.Join([]string{
+			"package main",
+			`var s = &cobra.Command{Use: "status"}`,
+			`var g = &cobra.Command{Use: "gc"}`,
+		}, "\n"))
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			"# CLI",
+			"",
+			"### `microfat detect`",
+			"",
+			"### `microfat prewarm <binary>`",
+			"",
+			"## `cache`",
+			"",
+			"### `microfat cache status`",
+			"",
+			"### `microfat cache gc`",
+			"",
+			"`MICROFAT_EXEC_MODE`",
+		}, "\n"))
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, report.OK(), report.Format())
 	})
 }
