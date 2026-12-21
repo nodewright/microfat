@@ -8,7 +8,7 @@ use microfat_stub_core::lifecycle::{add_prewarm_bytes, admit_prewarm_bytes};
 use microfat_stub_core::microarch::{parse_normalized_level_rank, TargetArch};
 use microfat_stub_core::policy::{encode_hex_sha256, format_u64_decimal};
 use microfat_stub_runtime::cache::{
-    inspect_cache_entry_at_fd, materialize_and_open_in_dir_fd,
+    inspect_cache_entry_at_fd, materialize_nonexec_in_dir_fd,
     resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path_checked,
     validate_cache_entry_at_fd, CacheVerifyStatus,
 };
@@ -120,13 +120,28 @@ pub fn parse_prewarm_args(
                 "--microfat:prewarm= requires a non-empty variant level or directive",
             ));
         }
+    } else if arg1 != b"--microfat:prewarm" {
+        return Err(crate::join_strs(&[
+            "unrecognized --microfat:prewarm invocation \"",
+            &crate::lossy(arg1),
+            "\"",
+        ]));
     }
 
-    if crate::info::has_json_flag(rest_args) {
-        json_output = true;
-    }
-    if has_verify_flag(rest_args) {
-        verify_only = true;
+    for &arg in rest_args {
+        if arg == b"--json" || arg == b"-json" {
+            json_output = true;
+        } else if arg == b"--verify" || arg == b"-verify" {
+            verify_only = true;
+        } else if crate::is_ignored_lifecycle_flag(arg) {
+            continue;
+        } else {
+            return Err(crate::join_strs(&[
+                "unexpected argument \"",
+                &crate::lossy(arg),
+                "\" for --microfat:prewarm",
+            ]));
+        }
     }
 
     if target_indices.is_empty() {
@@ -282,6 +297,213 @@ fn log_json_requested() -> bool {
     getenv_bytes(b"MICROFAT_LOG\0").is_some_and(|v| v.eq_ignore_ascii_case(b"json"))
 }
 
+struct SeenVerifyOutcome {
+    sha256: [u8; 32],
+    uncompressed_size: u64,
+    already_cached: bool,
+    valid: bool,
+    status: &'static str,
+    error: &'static str,
+}
+
+struct MaterializeTargetsCtx<'a> {
+    dir_fd: libc::c_int,
+    cache_dir: &'a [u8],
+    src_fd: libc::c_int,
+    mapped: Option<&'a MappedFile>,
+    euid: libc::uid_t,
+    cgroup_limits: Option<CgroupLimits>,
+}
+
+fn verify_targets_in_dir_fd<'a>(
+    dir_fd: libc::c_int,
+    cache_dir: &[u8],
+    index: &'a ParsedFullIndex<'a>,
+    targets: &[usize],
+    euid: libc::uid_t,
+) -> (Vec<PrewarmResultItem<'a>>, bool) {
+    let mut results = Vec::with_capacity(targets.len());
+    let mut all_valid = true;
+    let mut seen_verify: Vec<SeenVerifyOutcome> = Vec::with_capacity(targets.len());
+    for &idx in targets {
+        let s = index.variant_summary(idx);
+        let sha_hex = encode_hex_sha256(&s.sha256);
+        let cached_path = join_cache_path(cache_dir, &sha_hex);
+        let (already_cached, valid, status, error) = if let Some(prev) =
+            seen_verify.iter().find(|entry| {
+                entry.sha256 == s.sha256 && entry.uncompressed_size == s.uncompressed_size
+            }) {
+            if !prev.valid {
+                all_valid = false;
+            }
+            (prev.already_cached, prev.valid, prev.status, prev.error)
+        } else {
+            let outcome =
+                match inspect_cache_entry_at_fd(dir_fd, &s.sha256, s.uncompressed_size, euid) {
+                    CacheVerifyStatus::Valid => (true, true, "valid", ""),
+                    CacheVerifyStatus::Missing(msg) => {
+                        all_valid = false;
+                        (false, false, "missing", msg)
+                    }
+                    CacheVerifyStatus::Corrupted {
+                        already_cached,
+                        msg,
+                    } => {
+                        all_valid = false;
+                        (already_cached, false, "corrupted", msg)
+                    }
+                };
+            seen_verify.push(SeenVerifyOutcome {
+                sha256: s.sha256,
+                uncompressed_size: s.uncompressed_size,
+                already_cached: outcome.0,
+                valid: outcome.1,
+                status: outcome.2,
+                error: outcome.3,
+            });
+            outcome
+        };
+        results.push(PrewarmResultItem {
+            level: s.level,
+            sha256_hex: sha_hex,
+            uncompressed_size: s.uncompressed_size,
+            cached_path,
+            already_cached,
+            decompression_us: 0,
+            valid,
+            status,
+            error,
+        });
+    }
+    (results, all_valid)
+}
+
+fn materialize_targets_in_dir_fd<'a>(
+    ctx: &MaterializeTargetsCtx<'_>,
+    index: &'a ParsedFullIndex<'a>,
+    targets: &[usize],
+) -> Result<Vec<PrewarmResultItem<'a>>, String> {
+    let dir_fd = ctx.dir_fd;
+    let cache_dir = ctx.cache_dir;
+    let src_fd = ctx.src_fd;
+    let mapped = ctx.mapped;
+    let euid = ctx.euid;
+    let cgroup_limits = ctx.cgroup_limits;
+    let mut results = Vec::with_capacity(targets.len());
+    let mut seen_digests: Vec<([u8; 32], u64)> = Vec::with_capacity(targets.len());
+    for &idx in targets {
+        let s = index.variant_summary(idx);
+        let sha_hex = encode_hex_sha256(&s.sha256);
+        let cached_path = join_cache_path(cache_dir, &sha_hex);
+        if seen_digests
+            .iter()
+            .any(|&(sha, sz)| sha == s.sha256 && sz == s.uncompressed_size)
+        {
+            results.push(PrewarmResultItem {
+                level: s.level,
+                sha256_hex: sha_hex,
+                uncompressed_size: s.uncompressed_size,
+                cached_path,
+                already_cached: true,
+                decompression_us: 0,
+                valid: true,
+                status: "already_cached",
+                error: "",
+            });
+            continue;
+        }
+        let already = validate_cache_entry_at_fd(dir_fd, &s.sha256, s.uncompressed_size, euid)
+            .map_err(|err| {
+                crate::join_strs(&[
+                    "refusal to prewarm over symlink or non-regular file at ",
+                    &crate::lossy(&cached_path),
+                    ": ",
+                    err.msg(),
+                ])
+            })?;
+        if already.is_some() {
+            seen_digests.push((s.sha256, s.uncompressed_size));
+            results.push(PrewarmResultItem {
+                level: s.level,
+                sha256_hex: sha_hex,
+                uncompressed_size: s.uncompressed_size,
+                cached_path,
+                already_cached: true,
+                decompression_us: 0,
+                valid: true,
+                status: "already_cached",
+                error: "",
+            });
+            continue;
+        }
+
+        let summary = DispatchVariant {
+            level: s.level,
+            sha256: s.sha256,
+            uncompressed_size: s.uncompressed_size,
+        };
+        let selected_idx = match index.variant_ref(idx) {
+            VariantRef::V2(v) => {
+                let dict = match index {
+                    ParsedFullIndex::V2 { header, .. } => header.dict,
+                    ParsedFullIndex::V3 { .. } => None,
+                };
+                SelectedIndex::V2(ValidatedIndex {
+                    dict,
+                    selected: *v,
+                    variant_count: index.variant_count(),
+                })
+            }
+            VariantRef::V3(parsed, v) => SelectedIndex::V3(parsed.into_validated(*v)),
+        };
+        let (budget, dict_cow) =
+            prepare_prewarm_extraction(&selected_idx, cgroup_limits, src_fd, mapped).map_err(
+                |msg| crate::join_strs(&["prewarming variant ", &crate::lossy(s.level), ": ", msg]),
+            )?;
+        let source = as_extraction_source(
+            &selected_idx,
+            &budget,
+            dict_cow.as_ref().map(ByteCow::as_slice),
+        );
+        let t0 = monotonic_ns();
+        materialize_nonexec_in_dir_fd(dir_fd, euid, src_fd, mapped, &summary, source).map_err(
+            |err| {
+                if err.errno() != 0 {
+                    crate::join_strs(&[
+                        "prewarming variant ",
+                        &crate::lossy(s.level),
+                        ": ",
+                        err.msg(),
+                        ": ",
+                        errno_description(err.errno()),
+                    ])
+                } else {
+                    crate::join_strs(&[
+                        "prewarming variant ",
+                        &crate::lossy(s.level),
+                        ": ",
+                        err.msg(),
+                    ])
+                }
+            },
+        )?;
+        let decomp_us = monotonic_ns().saturating_sub(t0) / 1000;
+        seen_digests.push((s.sha256, s.uncompressed_size));
+        results.push(PrewarmResultItem {
+            level: s.level,
+            sha256_hex: sha_hex,
+            uncompressed_size: s.uncompressed_size,
+            cached_path,
+            already_cached: false,
+            decompression_us: decomp_us,
+            valid: true,
+            status: "extracted",
+            error: "",
+        });
+    }
+    Ok(results)
+}
+
 pub fn run_prewarm(
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
@@ -313,43 +535,8 @@ pub fn run_prewarm(
                 "cannot encode non-UTF-8 path in prewarm JSON output: /cache_dir",
             ));
         }
-        let mut results = Vec::with_capacity(targets.len());
-        let mut all_valid = true;
-        for &idx in &targets {
-            let s = index.variant_summary(idx);
-            let sha_hex = encode_hex_sha256(&s.sha256);
-            let cached_path = join_cache_path(&cache_dir, &sha_hex);
-            let (already_cached, valid, status, error) = match inspect_cache_entry_at_fd(
-                dir_fd.as_raw_fd(),
-                &s.sha256,
-                s.uncompressed_size,
-                euid,
-            ) {
-                CacheVerifyStatus::Valid => (true, true, "valid", ""),
-                CacheVerifyStatus::Missing(msg) => {
-                    all_valid = false;
-                    (false, false, "missing", msg)
-                }
-                CacheVerifyStatus::Corrupted {
-                    already_cached,
-                    msg,
-                } => {
-                    all_valid = false;
-                    (already_cached, false, "corrupted", msg)
-                }
-            };
-            results.push(PrewarmResultItem {
-                level: s.level,
-                sha256_hex: sha_hex,
-                uncompressed_size: s.uncompressed_size,
-                cached_path,
-                already_cached,
-                decompression_us: 0,
-                valid,
-                status,
-                error,
-            });
-        }
+        let (results, all_valid) =
+            verify_targets_in_dir_fd(dir_fd.as_raw_fd(), &cache_dir, index, &targets, euid);
         if emit_json {
             emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
         } else {
@@ -412,98 +599,15 @@ pub fn run_prewarm(
     }
 
     let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
-    let mut results = Vec::with_capacity(targets.len());
-    for &idx in &targets {
-        let s = index.variant_summary(idx);
-        let sha_hex = encode_hex_sha256(&s.sha256);
-        let cached_path = join_cache_path(&cache_dir, &sha_hex);
-        let already =
-            validate_cache_entry_at_fd(dir_fd.as_raw_fd(), &s.sha256, s.uncompressed_size, euid)
-                .map_err(|err| {
-                    crate::join_strs(&[
-                        "refusal to prewarm over symlink or non-regular file at ",
-                        &crate::lossy(&cached_path),
-                        ": ",
-                        err.msg(),
-                    ])
-                })?;
-        if already.is_some() {
-            results.push(PrewarmResultItem {
-                level: s.level,
-                sha256_hex: sha_hex,
-                uncompressed_size: s.uncompressed_size,
-                cached_path,
-                already_cached: true,
-                decompression_us: 0,
-                valid: true,
-                status: "already_cached",
-                error: "",
-            });
-            continue;
-        }
-
-        let summary = DispatchVariant {
-            level: s.level,
-            sha256: s.sha256,
-            uncompressed_size: s.uncompressed_size,
-        };
-        let selected_idx = match index.variant_ref(idx) {
-            VariantRef::V2(v) => {
-                let dict = match index {
-                    ParsedFullIndex::V2 { header, .. } => header.dict,
-                    ParsedFullIndex::V3 { .. } => None,
-                };
-                SelectedIndex::V2(ValidatedIndex {
-                    dict,
-                    selected: *v,
-                    variant_count: index.variant_count(),
-                })
-            }
-            VariantRef::V3(parsed, v) => SelectedIndex::V3(parsed.into_validated(*v)),
-        };
-        let (budget, dict_cow) =
-            prepare_prewarm_extraction(&selected_idx, cgroup_limits, src_fd, mapped).map_err(
-                |msg| crate::join_strs(&["prewarming variant ", &crate::lossy(s.level), ": ", msg]),
-            )?;
-        let source = as_extraction_source(
-            &selected_idx,
-            &budget,
-            dict_cow.as_ref().map(ByteCow::as_slice),
-        );
-        let t0 = monotonic_ns();
-        materialize_and_open_in_dir_fd(dir_fd.as_raw_fd(), euid, src_fd, mapped, &summary, source)
-            .map_err(|err| {
-                if err.errno() != 0 {
-                    crate::join_strs(&[
-                        "prewarming variant ",
-                        &crate::lossy(s.level),
-                        ": ",
-                        err.msg(),
-                        ": ",
-                        errno_description(err.errno()),
-                    ])
-                } else {
-                    crate::join_strs(&[
-                        "prewarming variant ",
-                        &crate::lossy(s.level),
-                        ": ",
-                        err.msg(),
-                    ])
-                }
-            })?;
-        let decomp_us = monotonic_ns().saturating_sub(t0) / 1000;
-        results.push(PrewarmResultItem {
-            level: s.level,
-            sha256_hex: sha_hex,
-            uncompressed_size: s.uncompressed_size,
-            cached_path,
-            already_cached: false,
-            decompression_us: decomp_us,
-            valid: true,
-            status: "extracted",
-            error: "",
-        });
-    }
+    let mat_ctx = MaterializeTargetsCtx {
+        dir_fd: dir_fd.as_raw_fd(),
+        cache_dir: &cache_dir,
+        src_fd,
+        mapped,
+        euid,
+        cgroup_limits,
+    };
+    let results = materialize_targets_in_dir_fd(&mat_ctx, index, &targets)?;
 
     if emit_json {
         emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
@@ -613,6 +717,51 @@ mod tests {
             parse_prewarm_args(b"--microfat:prewarm", &[], &index, None, false, false)
                 .expect_err("no compatible selected variant");
         assert!(no_default_err.contains("requires all or an explicit variant level"));
+
+        // Ignored lifecycle flags must be accepted cleanly.
+        assert!(parse_prewarm_args(
+            b"--microfat:prewarm=all",
+            &[
+                b"--microfat:break-hardlinks",
+                b"--microfat:metadata-policy=invalid",
+                b"--microfat:metadata-policy",
+            ],
+            &index,
+            None,
+            false,
+            false,
+        )
+        .is_ok());
+
+        // Unknown flags, `--`, and stray positional args must fail closed.
+        for bad in [b"--bogus".as_slice(), b"--", b"extra-pos", b"-x"] {
+            assert!(
+                parse_prewarm_args(
+                    b"--microfat:prewarm=all",
+                    &[bad],
+                    &index,
+                    None,
+                    false,
+                    false
+                )
+                .is_err(),
+                "expected prewarm to reject {:?}",
+                core::str::from_utf8(bad)
+            );
+            assert!(
+                parse_prewarm_args(
+                    b"--microfat:prewarm",
+                    &[bad],
+                    &index,
+                    Some(b"v1"),
+                    false,
+                    false
+                )
+                .is_err(),
+                "expected prewarm (default level) to reject {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
     }
 
     #[test]
@@ -753,5 +902,123 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn prewarm_and_verify_deduplicate_aliased_digests() {
+        use microfat_stub_core::format::{Compression, SelectedVariant, V2Header};
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly, OwnedFd};
+        use microfat_stub_runtime::sha256_hw::FastSha256;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-prewarm-dedup-{}-{nanos}",
+            std::process::id()
+        ));
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let payload = b"#!/bin/sh\necho aliased-tier-payload\n";
+        let sha = FastSha256::digest(payload);
+        let src_path = dir.join("src.bin");
+        std::fs::write(&src_path, payload).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        let cache_c = bytes_to_cstr(cache_dir.as_os_str().as_bytes()).unwrap();
+        let dir_raw = unsafe {
+            libc::open(
+                cache_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_raw >= 0);
+        let dir_fd = OwnedFd::from_raw(dir_raw);
+        let euid = unsafe { libc::geteuid() };
+
+        let index = ParsedFullIndex::V2 {
+            header: V2Header {
+                version: 2,
+                app_name: b"demo",
+                target_os: b"linux",
+                target_arch: b"amd64",
+                created_unix: 0,
+                dict: None,
+                variant_count: 2,
+            },
+            variants: alloc::vec![
+                SelectedVariant {
+                    level: b"v1",
+                    offset: 0,
+                    compressed_size: payload.len() as u64,
+                    uncompressed_size: payload.len() as u64,
+                    sha256: sha,
+                    compression: Compression::None,
+                    rank: 1,
+                },
+                SelectedVariant {
+                    level: b"v2",
+                    offset: 0,
+                    compressed_size: payload.len() as u64,
+                    uncompressed_size: payload.len() as u64,
+                    sha256: sha,
+                    compression: Compression::None,
+                    rank: 2,
+                },
+            ],
+        };
+
+        let mat_ctx = MaterializeTargetsCtx {
+            dir_fd: dir_fd.as_raw_fd(),
+            cache_dir: cache_dir.as_os_str().as_bytes(),
+            src_fd: src_fd.as_raw_fd(),
+            mapped: None,
+            euid,
+            cgroup_limits: None,
+        };
+        let results =
+            materialize_targets_in_dir_fd(&mat_ctx, &index, &[0, 1]).expect("aliased materialize");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].status, "extracted");
+        assert!(!results[0].already_cached);
+        assert_eq!(results[1].status, "already_cached");
+        assert!(results[1].already_cached);
+        assert_eq!(results[1].decompression_us, 0);
+
+        let (v_res, all_ok) = verify_targets_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            cache_dir.as_os_str().as_bytes(),
+            &index,
+            &[0, 1],
+            euid,
+        );
+        assert!(all_ok);
+        assert_eq!(v_res[0].status, "valid");
+        assert_eq!(v_res[1].status, "valid");
+
+        // Remove cached file -> verify reports missing for both aliased tiers.
+        std::fs::remove_file(std::path::Path::new(
+            core::str::from_utf8(&results[0].cached_path).unwrap(),
+        ))
+        .unwrap();
+        let (v_miss, miss_ok) = verify_targets_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            cache_dir.as_os_str().as_bytes(),
+            &index,
+            &[0, 1],
+            euid,
+        );
+        assert!(!miss_ok);
+        assert_eq!(v_miss[0].status, "missing");
+        assert_eq!(v_miss[1].status, "missing");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -101,6 +101,13 @@ const FLAG_SPECIALIZE_TO: &[u8] = b"--microfat:specialize-to";
 const FLAG_OPTIMIZE: &[u8] = b"--microfat:optimize";
 const FLAG_OPTIMIZE_TO: &[u8] = b"--microfat:optimize-to";
 
+#[inline]
+pub(crate) fn is_ignored_lifecycle_flag(arg: &[u8]) -> bool {
+    arg == b"--microfat:break-hardlinks"
+        || arg == b"--microfat:metadata-policy"
+        || arg.starts_with(b"--microfat:metadata-policy=")
+}
+
 pub struct VariantSummary<'a> {
     pub level: &'a [u8],
     pub offset: u64,
@@ -420,7 +427,10 @@ fn handle_meta_dispatch(
     selection_err: Option<&str>,
 ) -> bool {
     if let Some(sel_err) = selection_err {
-        if arg1 == FLAG_HELP {
+        if lifecycle::is_prefix_or_exact(arg1, FLAG_HELP) {
+            if let Err(e) = info::validate_help_args(arg1, rest_args) {
+                emit_meta_error_and_exit(&e);
+            }
             info::print_help(
                 index,
                 host_caps,
@@ -479,7 +489,10 @@ fn handle_meta_dispatch(
         }
     }
 
-    if arg1 == FLAG_HELP {
+    if lifecycle::is_prefix_or_exact(arg1, FLAG_HELP) {
+        if let Err(e) = info::validate_help_args(arg1, rest_args) {
+            emit_meta_error_and_exit(&e);
+        }
         info::print_help(
             index,
             host_caps,
