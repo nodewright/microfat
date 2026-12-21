@@ -10,7 +10,7 @@
 
 | Release Scope | Status | Maintenance & Update Policy | Notes |
 | :--- | :--- | :--- | :--- |
-| Latest release (`v0.4.1`; `v0.5.0` once released) | :white_check_mark: Best-Effort (Forward Only) | Security fixes land on `main` and ship forward in the next release; users upgrade forward rather than receiving backports | Includes Cosign signatures, SLSA v1.0 provenance (`v0.5.0+`), BSI TR-03183-2 SBOMs, and OpenVEX v0.2.0 advisories |
+| Latest published release (currently `v0.6.0`) | :white_check_mark: Best-Effort (Forward Only) | Security fixes land on `main` and ship forward in the next release; users upgrade forward rather than receiving backports | Includes Cosign signatures, SLSA v1.0 provenance (`v0.5.0+`), BSI TR-03183-2 SBOMs, and OpenVEX v0.2.0 advisories |
 | Older `v0.x` releases (`<` latest) | :x: Unsupported / EOL | No security fixes or cherry-picked backports | Historical release artifacts remain immutable for verification; upgrade to the latest release |
 
 ### Target `v1.0.0+` Lifecycle (Goal Upon Adoption)
