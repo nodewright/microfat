@@ -793,19 +793,20 @@ fn preallocate_temp_cache_fd(fd: libc::c_int, size_off: libc::off_t) -> Result<b
     )
 }
 
-pub fn materialize_and_open_in_dir_fd(
+fn stage_and_rename_in_dir_fd(
     dir_fd: libc::c_int,
     euid: libc::uid_t,
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
     variant: &DispatchVariant<'_>,
     source: ExtractionSource<'_>,
-) -> Result<OwnedFd, CacheMaterializeError> {
+    name_buf: &mut [u8; 65],
+) -> Result<Option<libc::stat>, CacheMaterializeError> {
     let hex_name = encode_hex_sha256(&variant.sha256);
-    let mut name_buf = [0u8; 65];
     name_buf[..64].copy_from_slice(&hex_name);
+    name_buf[64] = 0;
 
-    validate_cache_replacement_at(dir_fd, &name_buf, euid).map_err(|e| {
+    validate_cache_replacement_at(dir_fd, name_buf, euid).map_err(|e| {
         CacheMaterializeError::CreateTemp {
             msg: e.msg(),
             errno: e.errno(),
@@ -918,6 +919,7 @@ pub fn materialize_and_open_in_dir_fd(
             }
         });
     }
+    let staged_st = fstat_fd(tmp_fd.as_raw_fd());
     drop(tmp_fd);
 
     if let Err(err) = retry_eintr(|| {
@@ -949,6 +951,20 @@ pub fn materialize_and_open_in_dir_fd(
         });
     }
     guard.armed = false;
+    Ok(staged_st)
+}
+
+pub fn materialize_and_open_in_dir_fd(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    variant: &DispatchVariant<'_>,
+    source: ExtractionSource<'_>,
+) -> Result<OwnedFd, CacheMaterializeError> {
+    let mut name_buf = [0u8; 65];
+    let _staged_st =
+        stage_and_rename_in_dir_fd(dir_fd, euid, src_fd, mapped, variant, source, &mut name_buf)?;
 
     match validate_cache_entry_at_fd(dir_fd, &variant.sha256, variant.uncompressed_size, euid) {
         Ok(Some(fd)) => Ok(fd),
@@ -967,6 +983,131 @@ pub fn materialize_and_open_in_dir_fd(
             errno: e.errno(),
         }),
     }
+}
+
+pub fn materialize_nonexec_in_dir_fd(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    variant: &DispatchVariant<'_>,
+    source: ExtractionSource<'_>,
+) -> Result<(), CacheMaterializeError> {
+    let mut name_buf = [0u8; 65];
+    let staged_st =
+        stage_and_rename_in_dir_fd(dir_fd, euid, src_fd, mapped, variant, source, &mut name_buf)?;
+
+    verify_nonexec_published_entry(
+        dir_fd,
+        &name_buf,
+        &variant.sha256,
+        variant.uncompressed_size,
+        euid,
+        staged_st,
+    )
+}
+
+fn verify_nonexec_published_entry(
+    dir_fd: libc::c_int,
+    name_buf: &[u8; 65],
+    expected_sha256: &[u8; 32],
+    expected_size: u64,
+    euid: libc::uid_t,
+    staged_st: Option<libc::stat>,
+) -> Result<(), CacheMaterializeError> {
+    let Ok(expected_size_i64) = i64::try_from(expected_size) else {
+        return Err(CacheMaterializeError::Extract {
+            msg: "post-publish cache verification failed",
+            errno: 0,
+        });
+    };
+    let name_ptr = name_buf.as_ptr().cast::<libc::c_char>();
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let raw_fd = match retry_eintr(|| {
+        // SAFETY: `dir_fd` is a validated open directory fd and `name_ptr` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, name_ptr, flags) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(last_errno())
+        }
+    }) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            if errno == libc::ELOOP {
+                return Err(CacheMaterializeError::CreateTemp {
+                    msg: "refusal to verify symlink at cache entry",
+                    errno,
+                });
+            }
+            // SAFETY: `libc::stat` is POD populated on success by `libc::fstatat`.
+            let mut st_link: libc::stat = unsafe { core::mem::zeroed() };
+            // SAFETY: `dir_fd` is valid and `name_ptr` is NUL-terminated.
+            if unsafe { libc::fstatat(dir_fd, name_ptr, &mut st_link, libc::AT_SYMLINK_NOFOLLOW) }
+                != 0
+            {
+                return Err(CacheMaterializeError::CreateTemp {
+                    msg: "cannot inspect cache entry after open failure",
+                    errno,
+                });
+            }
+            validate_stat_metadata(&st_link, euid, false).map_err(|e| {
+                CacheMaterializeError::CreateTemp {
+                    msg: e.msg(),
+                    errno: e.errno(),
+                }
+            })?;
+            return Err(CacheMaterializeError::CreateTemp {
+                msg: "cannot open published cache entry",
+                errno,
+            });
+        }
+    };
+
+    let entry_fd = OwnedFd::from_raw(raw_fd);
+    let st = fstat_fd(entry_fd.as_raw_fd()).ok_or(CacheMaterializeError::CreateTemp {
+        msg: "unable to fstat cache entry",
+        errno: 0,
+    })?;
+    validate_stat_metadata(&st, euid, false).map_err(|e| CacheMaterializeError::CreateTemp {
+        msg: e.msg(),
+        errno: e.errno(),
+    })?;
+
+    let owner_exec_set = (st.st_mode & libc::S_IXUSR) != 0;
+    let size_matches = st.st_size == expected_size_i64;
+    if !owner_exec_set || !size_matches {
+        // SAFETY: remove freshly published own-UID safe regular target whose metadata/size check failed.
+        unsafe {
+            let _ = libc::unlinkat(dir_fd, name_ptr, 0);
+        }
+        return Err(CacheMaterializeError::Extract {
+            msg: "post-publish cache verification failed",
+            errno: 0,
+        });
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    let same_inode = staged_st.is_some_and(|ss| {
+        (ss.st_dev as u64) == (st.st_dev as u64) && (ss.st_ino as u64) == (st.st_ino as u64)
+    });
+    if same_inode {
+        return Ok(());
+    }
+
+    let hash_ok = hash_fd_stream(entry_fd.as_raw_fd(), expected_size)
+        .is_ok_and(|actual| actual == *expected_sha256);
+    if !hash_ok {
+        // SAFETY: remove own-UID safe regular target whose fallback checksum verification failed.
+        unsafe {
+            let _ = libc::unlinkat(dir_fd, name_ptr, 0);
+        }
+        return Err(CacheMaterializeError::Extract {
+            msg: "post-publish cache verification failed",
+            errno: 0,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1390,5 +1531,116 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nonexec_materialize_skips_rehash_on_same_inode_and_preserves_fail_closed_rules() {
+        let euid = unsafe { libc::geteuid() };
+        let payload = b"#!/bin/sh\necho nonexec-prewarm-ok\n";
+        let sha = FastSha256::digest(payload);
+
+        let dir = make_temp_dir("nonexec");
+        let dir_c = bytes_to_cstr(dir.as_os_str().as_bytes()).unwrap();
+        let src_path = dir.join("source.bin");
+        fs::write(&src_path, payload).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let dir_raw = unsafe {
+            libc::open(
+                dir_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_raw >= 0);
+        let dir_fd = OwnedFd::from_raw(dir_raw);
+
+        let variant = SelectedVariant {
+            level: b"v3",
+            offset: 0,
+            compressed_size: payload.len() as u64,
+            uncompressed_size: payload.len() as u64,
+            sha256: sha,
+            compression: Compression::None,
+            rank: 3,
+        };
+        let summary = DispatchVariant::from(&variant);
+        let source = ExtractionSource::V2 {
+            variant: &variant,
+            dict_bytes: None,
+            zstd_max_window: microfat_stub_core::codec_bounds::MAX_ZSTD_WINDOW,
+        };
+
+        materialize_nonexec_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            euid,
+            src_fd.as_raw_fd(),
+            None,
+            &summary,
+            source,
+        )
+        .expect("nonexec materialize should succeed");
+
+        let hex_name = String::from_utf8(encode_hex_sha256(&sha).to_vec()).unwrap();
+        let entry_path = dir.join(&hex_name);
+        assert_eq!(fs::read(&entry_path).unwrap(), payload);
+
+        // Concurrent replacement (mismatching inode) falls back to hash_fd_stream and unlinks corrupt own-UID regular file.
+        let mut name_buf = [0u8; 65];
+        name_buf[..64].copy_from_slice(hex_name.as_bytes());
+        let corrupt = b"#!/bin/sh\necho CORRUPT_PREWARM_!!\n";
+        assert_eq!(corrupt.len(), payload.len());
+        fs::write(&entry_path, corrupt).unwrap();
+        fs::set_permissions(&entry_path, Permissions::from_mode(0o700)).unwrap();
+        let stale_staged = fstat_fd(src_fd.as_raw_fd()); // different inode
+        let err = verify_nonexec_published_entry(
+            dir_fd.as_raw_fd(),
+            &name_buf,
+            &sha,
+            payload.len() as u64,
+            euid,
+            stale_staged,
+        )
+        .expect_err("corrupt replacement with mismatched inode must fail closed");
+        assert_eq!(err.msg(), "post-publish cache verification failed");
+        assert!(
+            !entry_path.exists(),
+            "own-UID corrupt regular target should be unlinked"
+        );
+
+        // Unsafe symlink or group-writable target must fail closed WITHOUT unlinking.
+        symlink(&src_path, &entry_path).unwrap();
+        let sym_err = verify_nonexec_published_entry(
+            dir_fd.as_raw_fd(),
+            &name_buf,
+            &sha,
+            payload.len() as u64,
+            euid,
+            None,
+        )
+        .expect_err("symlink target must fail closed");
+        assert_eq!(sym_err.errno(), libc::ELOOP);
+        assert!(
+            fs::symlink_metadata(&entry_path).is_ok(),
+            "symlink must not be unlinked"
+        );
+        fs::remove_file(&entry_path).unwrap();
+
+        fs::write(&entry_path, payload).unwrap();
+        fs::set_permissions(&entry_path, Permissions::from_mode(0o770)).unwrap();
+        assert!(verify_nonexec_published_entry(
+            dir_fd.as_raw_fd(),
+            &name_buf,
+            &sha,
+            payload.len() as u64,
+            euid,
+            None,
+        )
+        .is_err());
+        assert!(
+            entry_path.exists(),
+            "unsafe mode target must not be unlinked"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

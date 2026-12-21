@@ -849,3 +849,217 @@ func BenchmarkInspectBuildInfoUncompressedV2(b *testing.B) {
 		}
 	}
 }
+
+type poolReadSpy struct {
+	base       []byte
+	stubEnd    int64
+	bodyHashed bool
+	postReads  []int64
+}
+
+func (s *poolReadSpy) ReadAt(p []byte, off int64) (int, error) {
+	if off >= int64(len(s.base)) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.base[off:])
+	if s.bodyHashed {
+		s.postReads = append(s.postReads, off)
+	} else if off >= s.stubEnd && off+int64(n) == int64(len(s.base)) {
+		s.bodyHashed = true
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (s *poolReadSpy) readsInRange(start, end int64) int {
+	count := 0
+	for _, off := range s.postReads {
+		if off >= start && off < end {
+			count++
+		}
+	}
+	return count
+}
+
+func TestInspectBuildInfoV3BlockCacheAndAliasedOrigSHA256Dedup(t *testing.T) {
+	work := t.TempDir()
+	_, tinyA := testutil.WriteTinyGoBinary(t, work, "tiny-a")
+	// Construct a distinct Go ELF payload B sharing the prefix (and most blocks) with tinyA.
+	tinyB := append(bytes.Clone(tinyA), bytes.Repeat([]byte("variant-b-tail-0123456789abcdef"), 4096)...)
+	pathA := filepath.Join(work, "a")
+	pathB := filepath.Join(work, "b")
+	require.NoError(t, os.WriteFile(pathA, tinyA, 0o755))
+	require.NoError(t, os.WriteFile(pathB, tinyB, 0o755))
+
+	stubPath := filepath.Join(work, "rust-stub")
+	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+	// Pack Format v3 with uncompressed blocks (none) so each block decode is a single ReadAt at blk.Offset,
+	// and two pairs of aliased variants: v1==v2 (tinyA) and v3==v4 (tinyB) sharing common blocks.
+	outPath := filepath.Join(work, "fat-v3-cache-dedup")
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = outPath
+	opts.AppName = "v3-buildinfo-cache"
+	opts.TargetOS = testOSLinux
+	opts.TargetArch = testArchAMD64
+	opts.FormatVersion = format.FormatVersion3
+	opts.Compression = codec.AlgorithmNone
+	opts.SkipELFValidation = true
+	opts.V3DisableELFFilter = true
+	opts.Variants = map[string]string{
+		"v1": pathA,
+		"v2": pathA,
+		"v3": pathB,
+		"v4": pathB,
+	}
+	idx, err := Pack(opts)
+	require.NoError(t, err)
+	require.NotNil(t, idx.V3)
+	require.Equal(t, idx.V3.Variants[0].OrigSHA256, idx.V3.Variants[1].OrigSHA256)
+	require.Equal(t, idx.V3.Variants[2].OrigSHA256, idx.V3.Variants[3].OrigSHA256)
+
+	fatBytes, err := os.ReadFile(outPath)
+	require.NoError(t, err)
+	stubEnd, err := idx.StubEndOffset(int64(len(fatBytes)))
+	require.NoError(t, err)
+
+	spy := &poolReadSpy{base: fatBytes, stubEnd: stubEnd}
+	bi, err := InspectBuildInfoWithIndex(spy, int64(len(fatBytes)), idx)
+	require.NoError(t, err)
+	require.Len(t, bi.Variants, 4)
+	for i, wantLvl := range []string{"v1", "v2", "v3", "v4"} {
+		assert.Equal(t, wantLvl, bi.Variants[i].Level)
+		assert.True(t, bi.Variants[i].HasBuildInfo)
+		assert.NotEmpty(t, bi.Variants[i].GoVersion)
+	}
+	assert.Equal(t, bi.Variants[0].SHA256, bi.Variants[1].SHA256)
+	assert.Equal(t, bi.Variants[2].SHA256, bi.Variants[3].SHA256)
+	assert.Equal(t, bi.Variants[0].Deps, bi.Variants[1].Deps)
+
+	// Mutating cloned Settings/Deps on v1 must not alias v2.
+	if len(bi.Variants[0].Settings) > 0 {
+		bi.Variants[0].Settings["__mutated__"] = "1"
+		assert.NotContains(t, bi.Variants[1].Settings, "__mutated__")
+	}
+	if len(bi.Variants[0].Deps) > 0 {
+		origPath := bi.Variants[1].Deps[0].Path
+		bi.Variants[0].Deps[0].Path = "mutated.example/pkg"
+		assert.Equal(t, origPath, bi.Variants[1].Deps[0].Path)
+	}
+
+	// Every unique block in the pool must be read at most once across all 4 variants
+	// (shared blocks cached by V3VariantCache, aliased variants skipped via OrigSHA256 dedup).
+	for i, blk := range idx.V3.Blocks {
+		start := int64(blk.Offset)
+		end := start + int64(blk.CompressedSize)
+		reads := spy.readsInRange(start, end)
+		assert.LessOrEqual(t, reads, 1, "block %d (offset=%d, size=%d) read %d times (>1)", i, start, blk.CompressedSize, reads)
+	}
+
+	// Test spooled (>4 MiB) Format v3 path with shared/aliased variants + clean temp cleanup.
+	spoolTmp := filepath.Join(work, "v3-spool-tmp")
+	require.NoError(t, os.MkdirAll(spoolTmp, 0o700))
+	t.Setenv("TMPDIR", spoolTmp)
+
+	const extraLargePad = 5 * 1024 * 1024
+	largeA := append(bytes.Clone(tinyA), make([]byte, extraLargePad)...)
+	largeB := append(bytes.Clone(largeA), []byte("tail-diff")...)
+	largeAPath := filepath.Join(work, "large-a")
+	largeBPath := filepath.Join(work, "large-b")
+	require.NoError(t, os.WriteFile(largeAPath, largeA, 0o755))
+	require.NoError(t, os.WriteFile(largeBPath, largeB, 0o755))
+
+	largeOpts := opts
+	largeOpts.OutputPath = filepath.Join(work, "fat-v3-large")
+	largeOpts.Compression = codec.AlgorithmZstd
+	largeOpts.CompressionLevel = "fastest"
+	largeOpts.EnableDict = true
+	largeOpts.DictSize = 8192
+	largeOpts.V3DisableELFFilter = false
+	largeOpts.Variants = map[string]string{
+		"v1": largeAPath,
+		"v2": largeAPath,
+		"v3": largeBPath,
+	}
+	largeIdx, err := Pack(largeOpts)
+	require.NoError(t, err)
+	largeBytes, err := os.ReadFile(largeOpts.OutputPath)
+	require.NoError(t, err)
+
+	largeBI, err := InspectBuildInfoWithIndex(bytes.NewReader(largeBytes), int64(len(largeBytes)), largeIdx)
+	require.NoError(t, err)
+	require.Len(t, largeBI.Variants, 3)
+	for i := range 3 {
+		assert.True(t, largeBI.Variants[i].HasBuildInfo)
+	}
+	leftovers, err := os.ReadDir(spoolTmp)
+	require.NoError(t, err)
+	assert.Empty(t, leftovers)
+
+	// Negative Format v3 checks in inspectBuildInfoFromIndex:
+	// 1. Corrupted block triggers ErrPayloadCorrupted.
+	corruptBlk := bytes.Clone(fatBytes)
+	corruptBlk[idx.V3.Blocks[0].Offset] ^= 0xff
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(corruptBlk), int64(len(corruptBlk)), idx)
+	require.ErrorIs(t, err, format.ErrPayloadCorrupted)
+
+	// 2. Entry SHA256 mismatch with V3 OrigSHA256 triggers ErrChecksumMismatch.
+	mismatchHashIdx := *idx
+	mismatchHashIdx.Variants = slicesCloneVariants(idx.Variants)
+	mismatchHashIdx.Variants[0].SHA256 = hex.EncodeToString(make([]byte, format.HashLen))
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)), &mismatchHashIdx)
+	require.ErrorIs(t, err, ErrChecksumMismatch)
+
+	// 3. Entry UncompressedSize mismatch with V3 variant triggers ErrSizeMismatch.
+	mismatchSizeIdx := *idx
+	mismatchSizeIdx.Variants = slicesCloneVariants(idx.Variants)
+	mismatchSizeIdx.Variants[0].UncompressedSize++
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)), &mismatchSizeIdx)
+	require.ErrorIs(t, err, ErrSizeMismatch)
+
+	// 4. Missing V3 variant fails with ErrInvalidVariant.
+	missingV3Idx := *idx
+	missingV3Idx.Variants = slicesCloneVariants(idx.Variants)
+	missingV3Idx.Variants[0].Level = "v4"
+	v3Copy := *idx.V3
+	v3Copy.Variants = append([]format.V3VariantMeta(nil), idx.V3.Variants[:2]...)
+	missingV3Idx.V3 = &v3Copy
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)), &missingV3Idx)
+	require.ErrorIs(t, err, format.ErrInvalidVariant)
+
+	// 5. Invalid checksum and zero uncompressed size fail closed.
+	badHexIdx := *idx
+	badHexIdx.Variants = slicesCloneVariants(idx.Variants)
+	badHexIdx.Variants[0].SHA256 = "bad"
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)), &badHexIdx)
+	require.ErrorIs(t, err, format.ErrInvalidChecksum)
+
+	zeroSizeIdx := *idx
+	zeroSizeIdx.Variants = slicesCloneVariants(idx.Variants)
+	zeroSizeIdx.Variants[0].UncompressedSize = 0
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)), &zeroSizeIdx)
+	require.ErrorIs(t, err, format.ErrPayloadTooLarge)
+
+	// 6. Spooled >4 MiB corrupt block fails cleanly and cleans up spool file.
+	corruptLarge := bytes.Clone(largeBytes)
+	corruptLarge[largeIdx.V3.Blocks[0].Offset] ^= 0xff
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(corruptLarge), int64(len(corruptLarge)), largeIdx)
+	require.Error(t, err)
+	leftovers, err = os.ReadDir(spoolTmp)
+	require.NoError(t, err)
+	assert.Empty(t, leftovers)
+
+	// 7. os.CreateTemp failure in inspectSpooledV3VariantBuildInfo when TMPDIR does not exist.
+	t.Setenv("TMPDIR", filepath.Join(work, "missing-v3-spool-dir"))
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(largeBytes), int64(len(largeBytes)), largeIdx)
+	require.ErrorContains(t, err, "creating buildinfo spool file")
+}
+
+func slicesCloneVariants(in []format.VariantEntry) []format.VariantEntry {
+	out := make([]format.VariantEntry, len(in))
+	copy(out, in)
+	return out
+}

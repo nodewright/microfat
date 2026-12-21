@@ -25,29 +25,63 @@ const FLAG_INFO: &[u8] = b"--microfat:info";
 const FLAG_INFO_JSON: &[u8] = b"--microfat:info=json";
 const FLAG_INFO_PREFIX: &[u8] = b"--microfat:info=";
 
+pub fn validate_help_args(arg1: &[u8], rest_args: &[&[u8]]) -> Result<(), alloc::string::String> {
+    if arg1 != b"--microfat:help" {
+        return Err(crate::join_strs(&[
+            "unrecognized --microfat:help invocation \"",
+            &crate::lossy(arg1),
+            "\"",
+        ]));
+    }
+    for &arg in rest_args {
+        if crate::is_ignored_lifecycle_flag(arg) {
+            continue;
+        }
+        return Err(crate::join_strs(&[
+            "unexpected argument \"",
+            &crate::lossy(arg),
+            "\" for --microfat:help",
+        ]));
+    }
+    Ok(())
+}
+
 pub fn has_json_flag(args: &[&[u8]]) -> bool {
     args.iter().any(|&a| a == b"--json" || a == b"-json")
 }
 
 pub fn parse_info_json(arg1: &[u8], rest_args: &[&[u8]]) -> Result<bool, alloc::string::String> {
-    if arg1 == FLAG_INFO {
-        return Ok(has_json_flag(rest_args));
-    }
-    if arg1 == FLAG_INFO_JSON {
-        return Ok(true);
-    }
-    if let Some(val) = arg1.strip_prefix(FLAG_INFO_PREFIX) {
+    let mut json = if arg1 == FLAG_INFO {
+        false
+    } else if arg1 == FLAG_INFO_JSON {
+        true
+    } else if let Some(val) = arg1.strip_prefix(FLAG_INFO_PREFIX) {
         return Err(crate::join_strs(&[
             "invalid --microfat:info format \"",
             &crate::lossy(val),
             "\": expected \"json\"",
         ]));
+    } else {
+        return Err(crate::join_strs(&[
+            "unrecognized --microfat:info invocation \"",
+            &crate::lossy(arg1),
+            "\"",
+        ]));
+    };
+    for &arg in rest_args {
+        if arg == b"--json" || arg == b"-json" {
+            json = true;
+        } else if crate::is_ignored_lifecycle_flag(arg) {
+            continue;
+        } else {
+            return Err(crate::join_strs(&[
+                "unexpected argument \"",
+                &crate::lossy(arg),
+                "\" for --microfat:info",
+            ]));
+        }
     }
-    Err(crate::join_strs(&[
-        "unrecognized --microfat:info invocation \"",
-        &crate::lossy(arg1),
-        "\"",
-    ]))
+    Ok(json)
 }
 
 fn push_u64(out: &mut Vec<u8>, v: u64) {
@@ -992,13 +1026,68 @@ mod tests {
     fn parse_info_json_accepts_valid_and_rejects_unknown_format() {
         assert_eq!(parse_info_json(b"--microfat:info", &[]), Ok(false));
         assert_eq!(parse_info_json(b"--microfat:info", &[b"--json"]), Ok(true));
+        assert_eq!(parse_info_json(b"--microfat:info", &[b"-json"]), Ok(true));
+        assert_eq!(
+            parse_info_json(
+                b"--microfat:info",
+                &[
+                    b"--microfat:break-hardlinks",
+                    b"--microfat:metadata-policy=invalid",
+                    b"--microfat:metadata-policy",
+                    b"--json",
+                ]
+            ),
+            Ok(true)
+        );
         assert_eq!(parse_info_json(b"--microfat:info=json", &[]), Ok(true));
+        assert_eq!(
+            parse_info_json(b"--microfat:info=json", &[b"--microfat:break-hardlinks"]),
+            Ok(true)
+        );
         let err = parse_info_json(b"--microfat:info=bogus", &[])
             .expect_err("unknown info format must fail");
         assert!(err.contains("invalid --microfat:info format"));
         let empty_err =
             parse_info_json(b"--microfat:info=", &[]).expect_err("empty info format must fail");
         assert!(empty_err.contains("invalid --microfat:info format"));
+
+        for bad in [
+            b"--bogus".as_slice(),
+            b"--",
+            b"extra-pos",
+            b"--verify",
+            b"--microfat:help",
+        ] {
+            assert!(
+                parse_info_json(b"--microfat:info", &[bad]).is_err(),
+                "expected --microfat:info to reject {:?}",
+                core::str::from_utf8(bad)
+            );
+            assert!(
+                parse_info_json(b"--microfat:info=json", &[bad]).is_err(),
+                "expected --microfat:info=json to reject {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
+
+        assert!(validate_help_args(b"--microfat:help", &[]).is_ok());
+        assert!(validate_help_args(
+            b"--microfat:help",
+            &[
+                b"--microfat:break-hardlinks",
+                b"--microfat:metadata-policy=strip",
+                b"--microfat:metadata-policy",
+            ]
+        )
+        .is_ok());
+        assert!(validate_help_args(b"--microfat:help=foo", &[]).is_err());
+        for bad in [b"--json".as_slice(), b"--verify", b"--", b"extra-pos"] {
+            assert!(
+                validate_help_args(b"--microfat:help", &[bad]).is_err(),
+                "expected --microfat:help to reject {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
     }
 
     #[test]

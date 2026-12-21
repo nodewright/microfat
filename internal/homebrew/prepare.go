@@ -175,9 +175,13 @@ func requiredAssets(r release, version string) ([]string, error) {
 	for name := range contract.ExpectedPayloadNames {
 		names = append(names, name)
 	}
-	seen := make(map[string]bool)
+	required := make(map[string]bool, len(names))
+	for _, name := range names {
+		required[name] = true
+	}
+	seen := make(map[string]bool, len(r.Assets))
 	for _, asset := range r.Assets {
-		if asset.Name == "" || seen[asset.Name] || asset.Size <= 0 || asset.Size > assetLimit {
+		if asset.Name == "" || seen[asset.Name] || (required[asset.Name] && (asset.Size <= 0 || asset.Size > assetLimit)) {
 			return nil, errors.New("invalid, empty, duplicate or oversized release asset")
 		}
 		seen[asset.Name] = true

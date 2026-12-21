@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::cmp;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use microfat_stub_core::cgroup::{
     admit_v3_decode_workers, compute_v3_worker_cpu_cap, parse_v3_workers_override,
@@ -23,12 +23,12 @@ use microfat_stub_core::format_v3::{
     V3BlockCodec, V3BlockMeta, V3DictMeta, V3Extent, V3ValidatedIndex, V3_MACHINE_AARCH64,
     V3_MACHINE_X86_64, V3_MAX_BLOCK_RAW_SIZE,
 };
-use zrip_decode::push::PushDecoder as ZstdPushDecoder;
+use zrip_decode::DecompressContext as ZstdDecompressContext;
 
 use crate::cgroup_linux::CgroupLimits;
 use crate::extract::{
-    decompress_lz4_slice, decompress_zstd_slice_with_decoder, extract_variant_to_fd_with_mmap,
-    hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_push_decoder,
+    decompress_lz4_slice, decompress_zstd_slice_with_context, extract_variant_to_fd_with_mmap,
+    hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_decompress_context,
     try_load_verified_dict, verify_variant_integrity,
 };
 use crate::io::{
@@ -38,6 +38,7 @@ use crate::io::{
 use crate::sha256_hw::FastSha256;
 
 const V3_COPY_BUFFER_ALLOWANCE: i64 = 32 * 1024;
+const V3_L1_COPY_CHUNK_SIZE: usize = 64 * 1024;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct V3ExtractionPlan {
@@ -90,7 +91,7 @@ pub fn verify_v3_variant_integrity(
     let mapped_slice = mapped.map(MappedFile::as_slice);
     let mut raw_buf: Vec<u8> = vec![0u8; plan.max_block_raw_size];
     let mut comp_buf: Vec<u8> = Vec::new();
-    let mut zstd_dec: Option<ZstdPushDecoder> = None;
+    let mut zstd_ctx: Option<ZstdDecompressContext> = None;
     let mut orig_hasher = FastSha256::new();
     let mut emitted = 0u64;
 
@@ -109,9 +110,8 @@ pub fn verify_v3_variant_integrity(
             src_slice,
             &mut raw_buf[..raw_len],
             dict_bytes,
-            plan.max_block_raw_size,
             plan.zstd_max_window,
-            &mut zstd_dec,
+            &mut zstd_ctx,
         )?;
         if ext.filtered {
             unfilter_block_slice_in_place(
@@ -485,6 +485,62 @@ struct V3WorkerShared<'a> {
     extents: &'a [V3IndexedExtent],
     next_job: AtomicUsize,
     failed: AtomicBool,
+    frontier_notify: AtomicU32,
+    frontier_waiting: AtomicBool,
+    active_helpers: AtomicUsize,
+}
+
+impl V3WorkerShared<'_> {
+    #[inline]
+    fn notify_frontier(&self) {
+        self.frontier_notify.fetch_add(1, Ordering::SeqCst);
+        if self.frontier_waiting.load(Ordering::SeqCst) {
+            futex_wake_one(&self.frontier_notify);
+        }
+    }
+}
+
+#[inline]
+fn futex_wait_u32(atom: &AtomicU32, expected: u32) {
+    // SAFETY: `atom` is a valid aligned 32-bit atomic in process memory; `FUTEX_WAIT_PRIVATE`
+    // compares `*atom == expected` atomically and sleeps until woken when equal.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            ptr::from_ref(atom).cast::<u32>(),
+            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+            expected,
+            ptr::null::<libc::timespec>(),
+            ptr::null::<u32>(),
+            0u32,
+        )
+    };
+    if rc != 0 {
+        let err = crate::io::last_errno();
+        if err != libc::EAGAIN && err != libc::EINTR {
+            // SAFETY: fallback yield if `futex` is filtered by an external seccomp sandbox.
+            unsafe {
+                let _ = libc::sched_yield();
+            }
+        }
+    }
+}
+
+#[inline]
+fn futex_wake_one(atom: &AtomicU32) {
+    // SAFETY: `atom` is a valid aligned 32-bit atomic in process memory; `FUTEX_WAKE_PRIVATE`
+    // wakes at most one waiting thread.
+    unsafe {
+        let _ = libc::syscall(
+            libc::SYS_futex,
+            ptr::from_ref(atom).cast::<u32>(),
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            1i32,
+            ptr::null::<libc::timespec>(),
+            ptr::null::<u32>(),
+            0u32,
+        );
+    }
 }
 
 struct WorkerSlot {
@@ -544,6 +600,47 @@ fn heapsort_v3_jobs(jobs: &mut [V3BlockJob], grouped_extents: &[V3IndexedExtent]
     }
 }
 
+fn sift_down_grouped_extents(extents: &mut [V3IndexedExtent], mut root: usize, end: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut swap_idx = root;
+        let key = |idx: usize| (extents[idx].ext.block_idx, extents[idx].ext.variant_offset);
+        if key(swap_idx) < key(left) {
+            swap_idx = left;
+        }
+        let right = left + 1;
+        if right < end && key(swap_idx) < key(right) {
+            swap_idx = right;
+        }
+        if swap_idx == root {
+            break;
+        }
+        extents.swap(root, swap_idx);
+        root = swap_idx;
+    }
+}
+
+fn heapsort_grouped_extents(extents: &mut [V3IndexedExtent]) {
+    let n = extents.len();
+    if n < 2 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down_grouped_extents(extents, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        extents.swap(0, end);
+        sift_down_grouped_extents(extents, 0, end);
+    }
+}
+
 fn build_v3_block_jobs(index: &V3ValidatedIndex<'_>) -> Result<V3BlockSchedule, &'static str> {
     let ext_cap = index.selected.extent_count as usize;
     let mut orig_extents = Vec::with_capacity(ext_cap);
@@ -568,7 +665,7 @@ fn build_v3_block_jobs(index: &V3ValidatedIndex<'_>) -> Result<V3BlockSchedule, 
         return Err("incomplete Format v3 extent coverage");
     }
 
-    grouped_extents.sort_unstable_by_key(|e| (e.ext.block_idx, e.ext.variant_offset));
+    heapsort_grouped_extents(&mut grouped_extents);
 
     let mut jobs = Vec::new();
     let mut pos = 0usize;
@@ -645,9 +742,8 @@ fn decode_verified_block(
     src_slice: &[u8],
     raw_dst: &mut [u8],
     dict_bytes: Option<&[u8]>,
-    max_block_raw_size: usize,
     zstd_max_window: u64,
-    zstd_dec: &mut Option<ZstdPushDecoder>,
+    zstd_ctx: &mut Option<ZstdDecompressContext>,
 ) -> Result<(), &'static str> {
     let raw_len = raw_dst.len();
     let mut blk_hasher = FastSha256::new();
@@ -656,25 +752,60 @@ fn decode_verified_block(
             if src_slice.len() != raw_len {
                 return Err("uncompressed Format v3 block size mismatch");
             }
-            raw_dst.copy_from_slice(src_slice);
-            blk_hasher.update(src_slice);
+            for (in_chunk, out_chunk) in src_slice
+                .chunks(V3_L1_COPY_CHUNK_SIZE)
+                .zip(raw_dst.chunks_mut(V3_L1_COPY_CHUNK_SIZE))
+            {
+                out_chunk.copy_from_slice(in_chunk);
+                blk_hasher.update(in_chunk);
+            }
             raw_len
         }
         V3BlockCodec::Zstd => {
-            let dec = if let Some(existing) = zstd_dec.as_mut() {
+            let ctx = if let Some(existing) = zstd_ctx.as_mut() {
                 existing
             } else {
-                let created =
-                    make_zstd_push_decoder(dict_bytes, max_block_raw_size, zstd_max_window)?;
-                zstd_dec.insert(created)
+                let created = make_zstd_decompress_context(dict_bytes)?;
+                zstd_ctx.insert(created)
             };
-            decompress_zstd_slice_with_decoder(dec, src_slice, raw_dst, &mut blk_hasher)?
+            decompress_zstd_slice_with_context(
+                ctx,
+                src_slice,
+                raw_dst,
+                zstd_max_window,
+                &mut blk_hasher,
+            )?
         }
         V3BlockCodec::Lz4 => decompress_lz4_slice(src_slice, raw_dst, &mut blk_hasher)?,
     };
 
     if produced != raw_len {
         return Err("decompressed Format v3 block length mismatch");
+    }
+    if blk_hasher.finalize() != meta.sha256 {
+        return Err("decompressed Format v3 block SHA-256 mismatch");
+    }
+    Ok(())
+}
+
+#[inline]
+fn copy_and_fuse_none_block(
+    meta: &V3BlockMeta,
+    src_slice: &[u8],
+    dst_slice: &mut [u8],
+    orig_hasher: &mut FastSha256,
+) -> Result<(), &'static str> {
+    if src_slice.len() != dst_slice.len() {
+        return Err("uncompressed Format v3 block size mismatch");
+    }
+    let mut blk_hasher = FastSha256::new();
+    for (in_chunk, out_chunk) in src_slice
+        .chunks(V3_L1_COPY_CHUNK_SIZE)
+        .zip(dst_slice.chunks_mut(V3_L1_COPY_CHUNK_SIZE))
+    {
+        out_chunk.copy_from_slice(in_chunk);
+        blk_hasher.update(in_chunk);
+        orig_hasher.update(in_chunk);
     }
     if blk_hasher.finalize() != meta.sha256 {
         return Err("decompressed Format v3 block SHA-256 mismatch");
@@ -715,9 +846,45 @@ fn drain_ready_extents(
     Ok(())
 }
 
+fn run_v3_frontier_hasher(
+    shared: &V3WorkerShared<'_>,
+    orig_extents: &[V3Extent],
+    orig_hasher: &mut FastSha256,
+    hashed_ext: &mut usize,
+) -> Result<(), &'static str> {
+    while *hashed_ext < orig_extents.len() {
+        if shared.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        drain_ready_extents(shared, orig_extents, orig_hasher, hashed_ext)?;
+        if *hashed_ext >= orig_extents.len() || shared.failed.load(Ordering::Acquire) {
+            break;
+        }
+        let seq = shared.frontier_notify.load(Ordering::SeqCst);
+        shared.frontier_waiting.store(true, Ordering::SeqCst);
+        let ready_now = shared.extent_ready[*hashed_ext].load(Ordering::Acquire);
+        let failed_now = shared.failed.load(Ordering::Acquire);
+        let helpers_left = shared.active_helpers.load(Ordering::Acquire);
+        if !ready_now
+            && !failed_now
+            && helpers_left > 0
+            && shared.frontier_notify.load(Ordering::SeqCst) == seq
+        {
+            futex_wait_u32(&shared.frontier_notify, seq);
+        }
+        shared.frontier_waiting.store(false, Ordering::Release);
+        if helpers_left == 0 {
+            drain_ready_extents(shared, orig_extents, orig_hasher, hashed_ext)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn run_v3_worker_inner(
     shared: &V3WorkerShared<'_>,
     mut frontier: Option<(&[V3Extent], &mut FastSha256, &mut usize)>,
+    notify_waiters: bool,
 ) -> Result<(), &'static str> {
     let use_mmap = !shared.dst_ptr.is_null();
     let mut raw_buf: Vec<u8> = if use_mmap {
@@ -727,7 +894,7 @@ fn run_v3_worker_inner(
     };
     let mut comp_buf: Vec<u8> = Vec::new();
     let mut unfilt_buf: Vec<u8> = Vec::new();
-    let mut zstd_dec: Option<ZstdPushDecoder> = None;
+    let mut zstd_ctx: Option<ZstdDecompressContext> = None;
 
     while !shared.failed.load(Ordering::Acquire) {
         if let Some((orig_extents, hasher, hashed_ext)) = frontier.as_mut() {
@@ -752,7 +919,23 @@ fn run_v3_worker_inner(
             if first_len != raw_len {
                 return Err("Format v3 extent length mismatches block raw size");
             }
-            {
+
+            let fused_first = job.meta.codec == V3BlockCodec::None
+                && !first.ext.filtered
+                && frontier
+                    .as_ref()
+                    .is_some_and(|(_, _, hashed_ext)| first.seq_idx == **hashed_ext);
+
+            if fused_first {
+                // SAFETY: `[first_start, first_start + raw_len)` lies inside `dst_ptr[..dst_len]`,
+                // is strictly disjoint from every other extent in `orig_extents`, is owned
+                // exclusively by this claimed job, and has not yet published `extent_ready`.
+                let first_dst = unsafe {
+                    core::slice::from_raw_parts_mut(shared.dst_ptr.add(first_start), raw_len)
+                };
+                let (_, orig_hasher, _) = frontier.as_mut().expect("fused_first requires frontier");
+                copy_and_fuse_none_block(&job.meta, src_slice, first_dst, orig_hasher)?;
+            } else {
                 // SAFETY: `[first_start, first_start + raw_len)` lies inside `dst_ptr[..dst_len]`,
                 // is strictly disjoint from every other extent in `orig_extents`, is owned
                 // exclusively by this claimed job, and has not yet published `extent_ready`.
@@ -764,16 +947,18 @@ fn run_v3_worker_inner(
                     src_slice,
                     first_dst,
                     shared.dict_bytes,
-                    shared.max_block_raw_size,
                     shared.zstd_max_window,
-                    &mut zstd_dec,
+                    &mut zstd_ctx,
                 )?;
             }
+
             if job_exts.len() > 1 {
-                // SAFETY: `first_dst` mutable borrow above ended and `extent_ready[first.seq_idx]`
-                // is still `false`, so no concurrent reader accesses this disjoint range yet.
-                let first_src = unsafe {
-                    core::slice::from_raw_parts(shared.dst_ptr.add(first_start), raw_len)
+                let first_src = if job.meta.codec == V3BlockCodec::None {
+                    src_slice
+                } else {
+                    // SAFETY: `first_dst` mutable borrow above ended and `extent_ready[first.seq_idx]`
+                    // is still `false`, so no concurrent reader accesses this disjoint range yet.
+                    unsafe { core::slice::from_raw_parts(shared.dst_ptr.add(first_start), raw_len) }
                 };
                 for other in &job_exts[1..] {
                     let (other_start, other_len) = extent_byte_range(&other.ext, shared.dst_len)?;
@@ -799,6 +984,9 @@ fn run_v3_worker_inner(
                         }
                     }
                     shared.extent_ready[other.seq_idx].store(true, Ordering::Release);
+                    if notify_waiters {
+                        shared.notify_frontier();
+                    }
                 }
             }
             if first.ext.filtered {
@@ -814,15 +1002,24 @@ fn run_v3_worker_inner(
                 )?;
             }
             shared.extent_ready[first.seq_idx].store(true, Ordering::Release);
+            if fused_first {
+                if let Some((_, _, hashed_ext)) = frontier.as_mut() {
+                    if first.seq_idx == **hashed_ext {
+                        **hashed_ext += 1;
+                    }
+                }
+            }
+            if notify_waiters {
+                shared.notify_frontier();
+            }
         } else {
             decode_verified_block(
                 &job.meta,
                 src_slice,
                 &mut raw_buf[..raw_len],
                 shared.dict_bytes,
-                shared.max_block_raw_size,
                 shared.zstd_max_window,
-                &mut zstd_dec,
+                &mut zstd_ctx,
             )?;
             if job_exts.len() == 1 {
                 let ext = &job_exts[0].ext;
@@ -862,12 +1059,24 @@ fn run_v3_worker_inner(
     Ok(())
 }
 
+struct HelperExitGuard<'a> {
+    shared: &'a V3WorkerShared<'a>,
+}
+
+impl Drop for HelperExitGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.active_helpers.fetch_sub(1, Ordering::AcqRel);
+        self.shared.notify_frontier();
+    }
+}
+
 extern "C" fn v3_worker_trampoline(arg: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: Caller passes a valid pointer to a live `WorkerSlot` joined before leaving scope.
     let slot = unsafe { &*arg.cast::<WorkerSlot>() };
     // SAFETY: `slot.shared` points to immutable `V3WorkerShared` alive until all threads join.
     let shared = unsafe { &*slot.shared };
-    if let Err(msg) = run_v3_worker_inner(shared, None) {
+    let _exit_guard = HelperExitGuard { shared };
+    if let Err(msg) = run_v3_worker_inner(shared, None, !shared.dst_ptr.is_null()) {
         shared.failed.store(true, Ordering::Release);
         // SAFETY: Each helper thread owns exclusively its own `WorkerSlot::err` until `pthread_join`.
         unsafe {
@@ -967,6 +1176,7 @@ where
     } else {
         None
     };
+
     let use_mmap = dst_map.is_some();
     let extent_ready = if use_mmap {
         let mut flags = Vec::with_capacity(orig_extents.len());
@@ -999,6 +1209,9 @@ where
             extents: &grouped_extents,
             next_job: AtomicUsize::new(0),
             failed: AtomicBool::new(false),
+            frontier_notify: AtomicU32::new(0),
+            frontier_waiting: AtomicBool::new(false),
+            active_helpers: AtomicUsize::new(0),
         };
 
         let helper_count = cmp::min(plan.workers, jobs.len()).saturating_sub(1);
@@ -1016,18 +1229,24 @@ where
             });
         }
         for slot in &mut slots {
+            shared.active_helpers.fetch_add(1, Ordering::Release);
             let Some(tid) = spawner(slot) else {
+                shared.active_helpers.fetch_sub(1, Ordering::AcqRel);
                 break;
             };
             threads.push(tid);
         }
 
-        let frontier = if use_mmap {
-            Some((orig_extents.as_slice(), &mut orig_hasher, &mut hashed_ext))
+        let main_res = if use_mmap && !threads.is_empty() {
+            run_v3_frontier_hasher(&shared, &orig_extents, &mut orig_hasher, &mut hashed_ext)
         } else {
-            None
+            let frontier = if use_mmap {
+                Some((orig_extents.as_slice(), &mut orig_hasher, &mut hashed_ext))
+            } else {
+                None
+            };
+            run_v3_worker_inner(&shared, frontier, false)
         };
-        let main_res = run_v3_worker_inner(&shared, frontier);
         if main_res.is_err() {
             shared.failed.store(true, Ordering::Release);
         }
@@ -2014,6 +2233,460 @@ mod tests {
                 "rev8 output mismatch for allow_mmap_dst={allow_mmap_dst}"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pure_none_and_dedicated_frontier_worker_abort_and_aliased_unfilter() {
+        const BLOCK_COUNT: usize = 6;
+        let dir = make_temp_dir("v3-none-frontier");
+
+        let mut raw_blocks = Vec::with_capacity(BLOCK_COUNT);
+        let mut base_positions = Vec::with_capacity(BLOCK_COUNT);
+        let mut orig = Vec::new();
+        for i in 0..BLOCK_COUNT {
+            let mut blk = vec![0x90u8; 128];
+            blk[0] = 0xE8;
+            blk[1..5].copy_from_slice(&((i as u32) * 0x20 + 0x10).to_le_bytes());
+            blk[16] = b'a' + (i as u8);
+            raw_blocks.push(blk);
+            base_positions.push(0x2000u32 + (i as u32) * 0x100);
+        }
+        // Build 7 extents: block 0 appears twice (aliased, first unfiltered, second filtered? No,
+        // both filtered with same base_pos or unfiltered; test block 0 unfiltered twice + blocks 1..5).
+        let mut orig_ext_indices = Vec::new();
+        for (i, blk) in raw_blocks.iter().enumerate() {
+            orig.extend_from_slice(blk);
+            orig_ext_indices.push((i, i.is_multiple_of(2)));
+        }
+        // Append an alias of block 1 (unfiltered) at the end.
+        orig.extend_from_slice(&raw_blocks[1]);
+        orig_ext_indices.push((1, false));
+        let orig_sha = FastSha256::digest(&orig);
+
+        let mut container = b"STUBHDR!".to_vec();
+        let mut pool_entries = Vec::with_capacity(BLOCK_COUNT);
+        for (i, orig_blk) in raw_blocks.iter().enumerate() {
+            let mut stored = orig_blk.clone();
+            if i.is_multiple_of(2) {
+                transform_x86_64(&mut stored, base_positions[i], true);
+            }
+            let sha = FastSha256::digest(&stored);
+            let off = container.len() as u64;
+            container.extend_from_slice(&stored);
+            pool_entries.push((off, stored.len(), orig_blk.len(), 0u8, sha));
+        }
+
+        let index_off = container.len() as u64;
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"\x00\xFAM3");
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(b"app");
+        idx.push(5);
+        idx.extend_from_slice(b"linux");
+        idx.push(5);
+        idx.extend_from_slice(b"amd64");
+        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        idx.push(0);
+        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
+        for (off, csz, rsz, codec, sha) in &pool_entries {
+            idx.extend_from_slice(&off.to_le_bytes());
+            idx.extend_from_slice(&(*csz as u32).to_le_bytes());
+            idx.extend_from_slice(&(*rsz as u32).to_le_bytes());
+            idx.push(*codec);
+            idx.extend_from_slice(sha);
+        }
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.push(2);
+        idx.extend_from_slice(b"v1");
+        idx.push(V3_VARIANT_FLAG_FILTERED);
+        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
+        idx.extend_from_slice(&orig_sha);
+        idx.extend_from_slice(&0u32.to_le_bytes());
+        idx.extend_from_slice(&(orig_ext_indices.len() as u32).to_le_bytes());
+        let mut var_off = 0u64;
+        for &(blk_i, filtered) in &orig_ext_indices {
+            idx.extend_from_slice(&(blk_i as u32).to_le_bytes());
+            idx.extend_from_slice(&var_off.to_le_bytes());
+            idx.extend_from_slice(&(raw_blocks[blk_i].len() as u32).to_le_bytes());
+            if filtered {
+                idx.push(V3_EXTENT_FLAG_FILTERED);
+                idx.extend_from_slice(&base_positions[blk_i].to_le_bytes());
+            } else {
+                idx.push(0);
+            }
+            var_off += raw_blocks[blk_i].len() as u64;
+        }
+        let idx_len = idx.len();
+        let idx_sha = FastSha256::digest(&idx);
+        container.extend_from_slice(&idx);
+
+        let src_path = dir.join("none6.fat");
+        fs::write(&src_path, &container).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        use std::os::fd::AsRawFd;
+        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
+
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: index_off,
+            index_size: idx_len,
+            expected_index_sha256: idx_sha,
+        };
+        let validated = verify_and_select_v3(
+            &tr,
+            &container[index_off as usize..index_off as usize + idx_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+
+        let plan = V3ExtractionPlan {
+            zstd_max_window: MAX_ZSTD_WINDOW,
+            max_block_raw_size: 128,
+            workers: 4,
+            unique_blocks: BLOCK_COUNT,
+        };
+
+        for allow_mmap_dst in [true, false] {
+            let out_path = dir.join(format!("none6-{allow_mmap_dst}.out"));
+            let out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&out_path)
+                .unwrap();
+            out_file.set_len(orig.len() as u64).unwrap();
+            extract_v3_variant_to_fd_with_spawner(
+                src_fd.as_raw_fd(),
+                mapped.as_ref(),
+                &validated,
+                None,
+                &plan,
+                out_file.as_raw_fd(),
+                allow_mmap_dst,
+                spawn_pthread_worker,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), orig);
+
+            // Tampered orig_sha256 must fail closed on parallel None path too.
+            let mut tampered = validated;
+            tampered.selected.orig_sha256[0] ^= 0xFF;
+            assert!(extract_v3_variant_to_fd_with_spawner(
+                src_fd.as_raw_fd(),
+                mapped.as_ref(),
+                &tampered,
+                None,
+                &plan,
+                out_file.as_raw_fd(),
+                allow_mmap_dst,
+                spawn_pthread_worker,
+            )
+            .is_err());
+        }
+
+        // Single-worker (`workers == 1`) and seccomp EPERM fallback (`|_| None`) must also verify
+        // filtered + unfiltered + aliased `V3BlockCodec::None` blocks via `copy_and_fuse_none_block`.
+        for (tag, workers, fail_spawn) in [("w1", 1usize, false), ("eperm", 4usize, true)] {
+            let out_path = dir.join(format!("none6-{tag}.out"));
+            let out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&out_path)
+                .unwrap();
+            out_file.set_len(orig.len() as u64).unwrap();
+            let single_plan = V3ExtractionPlan { workers, ..plan };
+            extract_v3_variant_to_fd_with_spawner(
+                src_fd.as_raw_fd(),
+                mapped.as_ref(),
+                &validated,
+                None,
+                &single_plan,
+                out_file.as_raw_fd(),
+                true,
+                |slot| {
+                    if fail_spawn {
+                        None
+                    } else {
+                        spawn_pthread_worker(slot)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), orig);
+        }
+
+        // Dedicated frontier hasher abort on worker error (Zstd/LZ4 mixed container, workers = 2).
+        let mixed = build_synthetic_v3_container(V3_MACHINE_X86_64, false);
+        let mut bad_mixed = mixed.bytes.clone();
+        // Flip a byte inside block 1 (LZ4 block) while keeping block 0 intact, so worker fails mid-run.
+        let dict_len = b"mock-dict-ignored-for-none-blocks".len();
+        bad_mixed[8 + dict_len + 8 + 10] ^= 0x77;
+        let bad_path = dir.join("mixed-worker-abort.fat");
+        fs::write(&bad_path, &bad_mixed).unwrap();
+        let bad_c = bytes_to_cstr(bad_path.as_os_str().as_bytes()).unwrap();
+        let bad_fd = open_nul_readonly(&bad_c).unwrap();
+        let mixed_tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: mixed.index_offset,
+            index_size: mixed.index_len,
+            expected_index_sha256: mixed.index_sha,
+        };
+        let m_start = mixed.index_offset as usize;
+        let mixed_val = verify_and_select_v3(
+            &mixed_tr,
+            &mixed.bytes[m_start..m_start + mixed.index_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        let mixed_out_path = dir.join("mixed-abort.out");
+        let mixed_out = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&mixed_out_path)
+            .unwrap();
+        mixed_out.set_len(mixed.orig.len() as u64).unwrap();
+        let mixed_plan = V3ExtractionPlan {
+            zstd_max_window: MAX_ZSTD_WINDOW,
+            max_block_raw_size: 128,
+            workers: 2,
+            unique_blocks: 3,
+        };
+        assert!(extract_v3_variant_to_fd_with_mmap(
+            bad_fd.as_raw_fd(),
+            None,
+            &mixed_val,
+            None,
+            &mixed_plan,
+            mixed_out.as_raw_fd(),
+            true,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_zstd_raw_frame_for_v3(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        out.push(0xA0);
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let take = core::cmp::min(64 * 1024, raw.len() - pos);
+            let is_last = pos + take == raw.len();
+            let hdr = ((take as u32) << 3) | u32::from(is_last);
+            out.push((hdr & 0xFF) as u8);
+            out.push(((hdr >> 8) & 0xFF) as u8);
+            out.push(((hdr >> 16) & 0xFF) as u8);
+            out.extend_from_slice(&raw[pos..pos + take]);
+            pos += take;
+        }
+        if raw.is_empty() {
+            out.extend_from_slice(&[0x01, 0x00, 0x00]);
+        }
+        out
+    }
+
+    #[test]
+    fn zstd_v3_dict_decode_and_multiframe_window_rejection() {
+        let dir = make_temp_dir("zstd-v3-dict");
+        let b0_orig = b"format-v3-zstd-block-zero-0123456789abcdef".repeat(32);
+        let b1_orig = b"format-v3-zstd-block-one-fedcba9876543210".repeat(24);
+        let b0_zstd = build_zstd_raw_frame_for_v3(&b0_orig);
+        let b1_zstd = build_zstd_raw_frame_for_v3(&b1_orig);
+
+        let mut orig = Vec::new();
+        orig.extend_from_slice(&b0_orig);
+        orig.extend_from_slice(&b1_orig);
+        let orig_sha = FastSha256::digest(&orig);
+        let b0_sha = FastSha256::digest(&b0_orig);
+        let b1_sha = FastSha256::digest(&b1_orig);
+
+        let mut container = b"STUBHDR!".to_vec();
+        let b0_off = container.len() as u64;
+        container.extend_from_slice(&b0_zstd);
+        let b1_off = container.len() as u64;
+        container.extend_from_slice(&b1_zstd);
+        let index_off = container.len() as u64;
+
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"\x00\xFAM3");
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(b"app");
+        idx.push(5);
+        idx.extend_from_slice(b"linux");
+        idx.push(5);
+        idx.extend_from_slice(b"amd64");
+        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
+        idx.push(0); // no dictionary in synthetic unit test (real trained dicts covered by Go E2E)
+
+        idx.extend_from_slice(&2u32.to_le_bytes());
+        for (off, csz, rsz, sha) in [
+            (b0_off, b0_zstd.len(), b0_orig.len(), b0_sha),
+            (b1_off, b1_zstd.len(), b1_orig.len(), b1_sha),
+        ] {
+            idx.extend_from_slice(&off.to_le_bytes());
+            idx.extend_from_slice(&(csz as u32).to_le_bytes());
+            idx.extend_from_slice(&(rsz as u32).to_le_bytes());
+            idx.push(1u8); // V3BlockCodec::Zstd
+            idx.extend_from_slice(&sha);
+        }
+
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.push(2);
+        idx.extend_from_slice(b"v1");
+        idx.push(0);
+        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
+        idx.extend_from_slice(&orig_sha);
+        idx.extend_from_slice(&0u32.to_le_bytes());
+
+        idx.extend_from_slice(&2u32.to_le_bytes());
+        for (bi, voff, len) in [
+            (0u32, 0u64, b0_orig.len()),
+            (1u32, b0_orig.len() as u64, b1_orig.len()),
+        ] {
+            idx.extend_from_slice(&bi.to_le_bytes());
+            idx.extend_from_slice(&voff.to_le_bytes());
+            idx.extend_from_slice(&(len as u32).to_le_bytes());
+            idx.push(0);
+        }
+
+        let idx_len = idx.len();
+        let idx_sha = FastSha256::digest(&idx);
+        container.extend_from_slice(&idx);
+        let fat_path = dir.join("v3-zstd.fat");
+        fs::write(&fat_path, &container).unwrap();
+        let fat_c = bytes_to_cstr(fat_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&fat_c).unwrap();
+        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
+
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: index_off,
+            index_size: idx_len,
+            expected_index_sha256: idx_sha,
+        };
+        let validated = verify_and_select_v3(
+            &tr,
+            &container[index_off as usize..index_off as usize + idx_len],
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        assert!(
+            try_load_verified_v3_dict(src_fd.as_raw_fd(), mapped.as_ref(), validated.dict)
+                .unwrap()
+                .is_none()
+        );
+
+        let plan = V3ExtractionPlan {
+            zstd_max_window: MAX_ZSTD_WINDOW,
+            max_block_raw_size: core::cmp::max(b0_orig.len(), b1_orig.len()),
+            workers: 2,
+            unique_blocks: 2,
+        };
+        verify_v3_variant_integrity(src_fd.as_raw_fd(), mapped.as_ref(), &validated, None, &plan)
+            .unwrap();
+
+        for (use_map, allow_mmap_dst) in [(true, true), (false, false)] {
+            use std::os::unix::io::AsRawFd;
+            let out_path = dir.join(format!("v3-zstd-{use_map}-{allow_mmap_dst}.out"));
+            let out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&out_path)
+                .unwrap();
+            out_file.set_len(orig.len() as u64).unwrap();
+            extract_v3_variant_to_fd_with_mmap(
+                src_fd.as_raw_fd(),
+                if use_map { mapped.as_ref() } else { None },
+                &validated,
+                None,
+                &plan,
+                out_file.as_raw_fd(),
+                allow_mmap_dst,
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), orig);
+        }
+
+        // Malformed Zstd dictionary must fail closed during lazy DecompressContext init.
+        let mut bad_dict_ctx: Option<ZstdDecompressContext> = None;
+        let mut dst = vec![0u8; b0_orig.len()];
+        let good_meta = V3BlockMeta {
+            offset: 0,
+            compressed_size: b0_zstd.len() as u32,
+            raw_size: b0_orig.len() as u32,
+            codec: V3BlockCodec::Zstd,
+            sha256: b0_sha,
+        };
+        assert_eq!(
+            decode_verified_block(
+                &good_meta,
+                &b0_zstd,
+                &mut dst,
+                Some(b"not-a-valid-zstd-dictionary"),
+                MAX_ZSTD_WINDOW,
+                &mut bad_dict_ctx,
+            )
+            .unwrap_err(),
+            "invalid zstd dictionary"
+        );
+
+        // Frame 2 with oversized 256 MiB Window_Descriptor (0xE0) inside a Zstd block must fail LAW-KANI-06.
+        let mut two_frame = b0_zstd.clone();
+        two_frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xE0, 0x01, 0x00, 0x00]);
+        let mut zctx: Option<ZstdDecompressContext> = None;
+        let bad_meta = V3BlockMeta {
+            offset: 0,
+            compressed_size: two_frame.len() as u32,
+            raw_size: b0_orig.len() as u32,
+            codec: V3BlockCodec::Zstd,
+            sha256: b0_sha,
+        };
+        assert_eq!(
+            decode_verified_block(
+                &bad_meta,
+                &two_frame,
+                &mut dst,
+                None,
+                MAX_ZSTD_WINDOW,
+                &mut zctx,
+            )
+            .unwrap_err(),
+            "zstd frame requires window larger than 128MiB security limit"
+        );
+        // Frame 2 with 4 MiB Window_Descriptor (0x60) under a 1 MiB plan cap must also fail LAW-KANI-06.
+        let mut capped_two_frame = b0_zstd.clone();
+        capped_two_frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x60, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            decode_verified_block(
+                &V3BlockMeta {
+                    compressed_size: capped_two_frame.len() as u32,
+                    ..bad_meta
+                },
+                &capped_two_frame,
+                &mut dst,
+                None,
+                1024 * 1024,
+                &mut zctx,
+            )
+            .unwrap_err(),
+            "zstd frame window exceeds maximum allowed size"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

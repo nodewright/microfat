@@ -760,3 +760,59 @@ func TestMergeCompressionOverrides(t *testing.T) {
 	require.Equal(t, "lz4:standard", a)
 	require.Equal(t, "standard", l)
 }
+
+type failAfterNCallsWriter struct {
+	failAt int
+	calls  int
+	buf    bytes.Buffer
+}
+
+func (f *failAfterNCallsWriter) Write(p []byte) (int, error) {
+	f.calls++
+	if f.calls >= f.failAt {
+		return 0, errors.New("simulated delayed write error")
+	}
+	return f.buf.Write(p)
+}
+
+func TestLZ4BlockEncoder_ReuseAndErrorRecovery(t *testing.T) {
+	t.Parallel()
+
+	var nilEnc *codec.LZ4BlockEncoder
+	require.Error(t, nilEnc.Encode(&bytes.Buffer{}, []byte("abc")))
+	require.Error(t, (&codec.LZ4BlockEncoder{}).Encode(&bytes.Buffer{}, []byte("abc")))
+
+	_, err := codec.NewLZ4BlockEncoder("not-a-valid-lz4-level")
+	require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+	lz4Codec := codec.NewLZ4Codec()
+	for _, lvl := range []string{testLevelFastest, "default", benchLevelBetter, testLevelBest} {
+		t.Run("level="+lvl, func(t *testing.T) {
+			t.Parallel()
+			enc, err := codec.NewLZ4BlockEncoder(lvl)
+			require.NoError(t, err)
+			require.Error(t, enc.Encode(nil, []byte("abc")))
+
+			payloadA := generateTestData(testPayloadSizeSmall)
+			payloadB := generateTestData(testPayloadSizeTiny)
+
+			// Inject a write error to move underlying writer into errorState, then verify Reset recovers cleanly.
+			require.Error(t, enc.Encode(&errWriter{}, payloadA))
+			// Also fail during Close (after header write succeeds) to verify Close error propagation and recovery.
+			require.Error(t, enc.Encode(&failAfterNCallsWriter{failAt: 2}, payloadB))
+
+			var bufA, bufB, expectedA bytes.Buffer
+			require.NoError(t, enc.Encode(&bufA, payloadA))
+			require.NoError(t, enc.Encode(&bufB, payloadB))
+			require.NoError(t, lz4Codec.Compress(&expectedA, payloadA, lvl))
+			require.Equal(t, expectedA.Bytes(), bufA.Bytes())
+
+			dec := codec.NewLZ4BlockDecoder()
+			var outA, outB bytes.Buffer
+			require.NoError(t, dec.Decode(&outA, bytes.NewReader(bufA.Bytes()), int64(len(payloadA))))
+			require.NoError(t, dec.Decode(&outB, bytes.NewReader(bufB.Bytes()), int64(len(payloadB))))
+			require.Equal(t, payloadA, outA.Bytes())
+			require.Equal(t, payloadB, outB.Bytes())
+		})
+	}
+}
