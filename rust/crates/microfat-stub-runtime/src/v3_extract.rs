@@ -1150,104 +1150,6 @@ pub fn extract_v3_variant_to_fd_with_mmap(
     )
 }
 
-fn extract_v3_none_sequential_mmap(
-    src_fd: libc::c_int,
-    mapped_slice: Option<&[u8]>,
-    index: &V3ValidatedIndex<'_>,
-    plan: &V3ExtractionPlan,
-    dst_map: MappedWritableFile,
-) -> Result<(), &'static str> {
-    let mut dst_map = dst_map;
-    let dst = dst_map.as_mut_slice();
-    let mut comp_buf: Vec<u8> = Vec::new();
-    let mut verified_blocks = vec![0u64; (index.block_count as usize).div_ceil(64)];
-    let mut orig_hasher = FastSha256::new();
-    let mut expected_off = 0u64;
-
-    for ext_res in index.selected.extents(index.header.machine) {
-        let ext = ext_res.map_err(|_| "invalid Format v3 extent descriptor")?;
-        let blk = index
-            .block_meta(ext.block_idx)
-            .ok_or("invalid Format v3 block metadata")?;
-        let raw_len = blk.raw_size as usize;
-        if ext.length == 0
-            || ext.length != blk.raw_size
-            || raw_len > plan.max_block_raw_size
-            || ext.variant_offset != expected_off
-        {
-            return Err("invalid Format v3 extent layout");
-        }
-        expected_off = expected_off
-            .checked_add(u64::from(ext.length))
-            .ok_or("Format v3 extent offset overflow")?;
-
-        let (start, len) = extent_byte_range(&ext, dst.len())?;
-        if len != raw_len {
-            return Err("Format v3 extent length mismatches block raw size");
-        }
-        let src_slice = read_compressed_block(src_fd, mapped_slice, &blk, &mut comp_buf)?;
-        if src_slice.len() != raw_len {
-            return Err("uncompressed Format v3 block size mismatch");
-        }
-
-        let blk_idx = ext.block_idx as usize;
-        let word = blk_idx / 64;
-        let bit = 1u64 << (blk_idx % 64);
-        let needs_blk_verify = verified_blocks
-            .get(word)
-            .is_none_or(|slot| (*slot & bit) == 0);
-
-        let dst_slice = &mut dst[start..start + raw_len];
-        if !ext.filtered {
-            if needs_blk_verify {
-                copy_and_fuse_none_block(&blk, src_slice, dst_slice, &mut orig_hasher)?;
-                if let Some(slot) = verified_blocks.get_mut(word) {
-                    *slot |= bit;
-                }
-            } else {
-                for (in_chunk, out_chunk) in src_slice
-                    .chunks(V3_L1_COPY_CHUNK_SIZE)
-                    .zip(dst_slice.chunks_mut(V3_L1_COPY_CHUNK_SIZE))
-                {
-                    out_chunk.copy_from_slice(in_chunk);
-                    orig_hasher.update(in_chunk);
-                }
-            }
-        } else {
-            if needs_blk_verify {
-                let mut blk_hasher = FastSha256::new();
-                for (in_chunk, out_chunk) in src_slice
-                    .chunks(V3_L1_COPY_CHUNK_SIZE)
-                    .zip(dst_slice.chunks_mut(V3_L1_COPY_CHUNK_SIZE))
-                {
-                    out_chunk.copy_from_slice(in_chunk);
-                    blk_hasher.update(in_chunk);
-                }
-                if blk_hasher.finalize() != blk.sha256 {
-                    return Err("decompressed Format v3 block SHA-256 mismatch");
-                }
-                if let Some(slot) = verified_blocks.get_mut(word) {
-                    *slot |= bit;
-                }
-            } else {
-                dst_slice.copy_from_slice(src_slice);
-            }
-            unfilter_block_slice_in_place(index.header.machine, dst_slice, ext.filter_base_pos)?;
-            orig_hasher.update(dst_slice);
-        }
-    }
-
-    if expected_off != index.selected.uncompressed_size {
-        return Err("incomplete Format v3 extent coverage");
-    }
-    // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE` (`LAW-VERUS-05`).
-    drop(dst_map);
-    if orig_hasher.finalize() != index.selected.orig_sha256 {
-        return Err("decompressed payload SHA-256 checksum mismatch");
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn extract_v3_variant_to_fd_with_spawner<F>(
     src_fd: libc::c_int,
@@ -1274,18 +1176,6 @@ where
     } else {
         None
     };
-
-    if cfg!(target_arch = "x86_64") && jobs.iter().all(|j| j.meta.codec == V3BlockCodec::None) {
-        if let Some(map) = dst_map.take() {
-            return extract_v3_none_sequential_mmap(
-                src_fd,
-                mapped.map(MappedFile::as_slice),
-                index,
-                plan,
-                map,
-            );
-        }
-    }
 
     let use_mmap = dst_map.is_some();
     let extent_ready = if use_mmap {
@@ -2471,7 +2361,7 @@ mod tests {
                 .open(&out_path)
                 .unwrap();
             out_file.set_len(orig.len() as u64).unwrap();
-            extract_v3_variant_to_fd_with_mmap(
+            extract_v3_variant_to_fd_with_spawner(
                 src_fd.as_raw_fd(),
                 mapped.as_ref(),
                 &validated,
@@ -2479,14 +2369,15 @@ mod tests {
                 &plan,
                 out_file.as_raw_fd(),
                 allow_mmap_dst,
+                spawn_pthread_worker,
             )
             .unwrap();
             assert_eq!(fs::read(&out_path).unwrap(), orig);
 
-            // Tampered orig_sha256 must fail closed on sequential None path too.
+            // Tampered orig_sha256 must fail closed on parallel None path too.
             let mut tampered = validated;
             tampered.selected.orig_sha256[0] ^= 0xFF;
-            assert!(extract_v3_variant_to_fd_with_mmap(
+            assert!(extract_v3_variant_to_fd_with_spawner(
                 src_fd.as_raw_fd(),
                 mapped.as_ref(),
                 &tampered,
@@ -2494,8 +2385,42 @@ mod tests {
                 &plan,
                 out_file.as_raw_fd(),
                 allow_mmap_dst,
+                spawn_pthread_worker,
             )
             .is_err());
+        }
+
+        // Single-worker (`workers == 1`) and seccomp EPERM fallback (`|_| None`) must also verify
+        // filtered + unfiltered + aliased `V3BlockCodec::None` blocks via `copy_and_fuse_none_block`.
+        for (tag, workers, fail_spawn) in [("w1", 1usize, false), ("eperm", 4usize, true)] {
+            let out_path = dir.join(format!("none6-{tag}.out"));
+            let out_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&out_path)
+                .unwrap();
+            out_file.set_len(orig.len() as u64).unwrap();
+            let single_plan = V3ExtractionPlan { workers, ..plan };
+            extract_v3_variant_to_fd_with_spawner(
+                src_fd.as_raw_fd(),
+                mapped.as_ref(),
+                &validated,
+                None,
+                &single_plan,
+                out_file.as_raw_fd(),
+                true,
+                |slot| {
+                    if fail_spawn {
+                        None
+                    } else {
+                        spawn_pthread_worker(slot)
+                    }
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), orig);
         }
 
         // Dedicated frontier hasher abort on worker error (Zstd/LZ4 mixed container, workers = 2).
