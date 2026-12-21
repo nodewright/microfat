@@ -59,6 +59,7 @@ const (
 	EnvHostArch                  = "MICROFAT_HOST_ARCH"
 	EnvHostLevel                 = "MICROFAT_HOST_LEVEL"
 	EnvExecMode                  = "MICROFAT_EXEC_MODE"
+	EnvExportMeta                = "MICROFAT_EXPORT_META"
 	EnvDispatchMode              = "MICROFAT_DISPATCH_MODE"
 	EnvSelectedSHA256            = "MICROFAT_SELECTED_SHA256"
 	EnvSelectedSize              = "MICROFAT_SELECTED_SIZE"

@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/nodewright/microfat/internal/codec"
+	"github.com/nodewright/microfat/runtimeinfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2987,4 +2988,100 @@ func TestValidateBoundsTrimsTargetArchForVariantRank(t *testing.T) {
 		}},
 	}
 	require.NoError(t, idx.ValidateBounds(200))
+}
+
+func TestLauncherTelemetryEnvContractParity(t *testing.T) {
+	t.Parallel()
+
+	telemetryVars := []string{
+		EnvOriginalExe,
+		EnvSelectedVariant,
+		EnvHostArch,
+		EnvHostLevel,
+		EnvDispatchMode,
+		EnvSelectedSHA256,
+		EnvSelectedSize,
+		EnvPolicyApplied,
+		EnvOverrideReason,
+		EnvCgroupVersion,
+		EnvCgroupLimitBytes,
+		EnvCgroupHighBytes,
+		EnvCgroupEffectiveLimitBytes,
+		EnvCgroupCPUs,
+		EnvCgroupGOMEMLIMIT,
+		EnvCgroupGOMAXPROCS,
+		EnvCgroupGOGC,
+		EnvCgroupGCProfile,
+		EnvCgroupGOGCSkippedReason,
+	}
+	require.Len(t, telemetryVars, 19)
+
+	preservedVars := []struct {
+		key string
+		val string
+	}{
+		{key: EnvExecMode, val: ExecModeMemfd},
+		{key: EnvExportMeta, val: "0"},
+		{key: EnvDebug, val: "1"},
+		{key: EnvLog, val: "json"},
+		{key: EnvAutotune, val: "1"},
+		{key: EnvCPUPolicy, val: "static"},
+		{key: EnvV3Workers, val: "2"},
+		{key: EnvDryRun, val: "0"},
+		{key: EnvMemRatio, val: "0.85"},
+		{key: EnvGCProfile, val: "memory_constrained"},
+		{key: EnvLiveHeapEstimate, val: "128MiB"},
+		{key: EnvForceLevel, val: "v3"},
+		{key: EnvMaxLevel, val: "v4"},
+		{key: EnvDisableVariants, val: "v2"},
+		{key: EnvPolicy, val: "safe_avx512"},
+		{key: EnvAVX512DownclockProtection, val: "1"},
+		{key: EnvCacheDir, val: "/tmp/microfat-cache"},
+		{key: EnvVerifyCache, val: "1"},
+		{key: "GOMEMLIMIT", val: "173895680B"},
+		{key: "GOMAXPROCS", val: "2"},
+		{key: "GOGC", val: "40"},
+		{key: "UNRELATED_USER_VAR", val: "keep"},
+	}
+
+	seen := make(map[string]struct{}, len(telemetryVars)+len(preservedVars))
+	env := make([]string, 0, len(telemetryVars)+len(preservedVars))
+	for _, k := range telemetryVars {
+		require.NotEmpty(t, k)
+		_, dup := seen[k]
+		require.False(t, dup, "duplicate telemetry constant %s", k)
+		seen[k] = struct{}{}
+		switch k {
+		case EnvCgroupGOMEMLIMIT:
+			env = append(env, k+"=173895680B")
+		case EnvCgroupGOMAXPROCS:
+			env = append(env, k+"=2")
+		case EnvCgroupGOGC:
+			env = append(env, k+"=40")
+		default:
+			env = append(env, k+"=sample")
+		}
+	}
+
+	expectedDefault := make([]string, 0, len(preservedVars))
+	for _, kv := range preservedVars {
+		_, dup := seen[kv.key]
+		require.False(t, dup, "preserved key %s overlaps telemetry set", kv.key)
+		seen[kv.key] = struct{}{}
+		entry := kv.key + "=" + kv.val
+		env = append(env, entry)
+		expectedDefault = append(expectedDefault, entry)
+	}
+
+	cleaned := runtimeinfo.CleanChildEnv(env)
+	require.Equal(t, expectedDefault, cleaned)
+
+	// With StripAutoTunedGoEnv, launcher-matched GOMEMLIMIT/GOMAXPROCS/GOGC are stripped
+	// while EnvExecMode, EnvExportMeta, and operator controls remain intact.
+	stripped := runtimeinfo.CleanChildEnvWithOptions(env, runtimeinfo.CleanChildEnvOptions{
+		StripAutoTunedGoEnv: true,
+	})
+	expectedStripped := expectedDefault[:len(expectedDefault)-4]
+	expectedStripped = append(expectedStripped, "UNRELATED_USER_VAR=keep")
+	require.Equal(t, expectedStripped, stripped)
 }

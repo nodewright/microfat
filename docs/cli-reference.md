@@ -880,6 +880,7 @@ use each candidate's `effective_environment` to inspect its inherited or injecte
 | `MICROFAT_POLICY` | `string` | *(unset)* | Preset dispatch policy name (`safe_avx512`, `no_downclock`). |
 | `MICROFAT_AVX512_DOWNCLOCK_PROTECTION` | `bool` | `0` | Enable Intel Skylake-X/Cascade Lake Xeon downclocking mitigation. |
 | `MICROFAT_EXEC_MODE` | `string` | *(unset: auto)* | Caller execution policy: `auto` checks an existing verified cache entry, then sealed memfd on a miss (cold memfd denial can materialize cache). Explicit `memfd` bypasses cache and fails closed; `cache` materializes verified disk entries. Preserved untouched across `execve` for child processes. |
+| `MICROFAT_EXPORT_META` | `bool` (`1`/`0`, `true`/`false`, `yes`/`no`, `off`) | `1` | Export the 19 `MICROFAT_*` launcher telemetry variables into the child process environment. Setting `0`, `false`, `no`, or `off` (ASCII-trimmed, case-insensitive) suppresses telemetry export while still scrubbing inherited telemetry on entry and retaining `MICROFAT_EXEC_MODE`, `MICROFAT_EXPORT_META`, and cgroup auto-tuning (unless `MICROFAT_AUTOTUNE=0` or `MICROFAT_DRY_RUN=1`). |
 | `MICROFAT_CACHE_DIR` | `string` | *(unset)* | Custom node cache directory path (defaults to `$XDG_CACHE_HOME/microfat`). |
 | `MICROFAT_VERIFY_CACHE` | *(ignored)* | *(ignored)* | Cache size, owner, permissions and SHA-256 checks are mandatory on every hit; this variable cannot disable them. |
 | `MICROFAT_LOG` | `string` | `text` | Logging mode: `text` or `json` (structured JSON telemetry on stderr). |
@@ -901,7 +902,7 @@ Extraction corruption is terminal. See the [complete dispatch and trust contract
 
 ### Exported Downstream Runtime Telemetry Variables
 
-Whenever the launcher stub executes a payload variant, it exports runtime metadata variables to child processes in `os.Environ()` (`MICROFAT_EXEC_MODE` stays preserved untouched as caller input policy):
+Whenever the launcher stub executes a payload variant, it exports runtime metadata variables to child processes in `os.Environ()` (`MICROFAT_EXEC_MODE` and `MICROFAT_EXPORT_META` stay preserved untouched as caller input policy). Setting `MICROFAT_EXPORT_META=0` (or `false`, `no`, `off`) suppresses exporting all 19 telemetry variables below while retaining cgroup auto-tuning (`GOMEMLIMIT` / `GOMAXPROCS` / `GOGC`, unless `MICROFAT_AUTOTUNE=0` or `MICROFAT_DRY_RUN=1`) and scrubbing inherited telemetry on entry. Go applications spawning unrelated subprocesses can also strip exported telemetry (and optionally launcher-injected Go runtime variables) using [`runtimeinfo.CleanChildEnv`](runtimeinfo.md#cleaning-child-environments-cleanchildenv):
 
 | Environment Variable | Type | Example Value | Description |
 | :--- | :--- | :--- | :--- |

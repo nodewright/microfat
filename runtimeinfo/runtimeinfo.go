@@ -106,6 +106,42 @@ const (
 	metricMemoryLimit = "/gc/gomemlimit:bytes"
 	metricMaxProcs    = "/sched/gomaxprocs:threads"
 	metricGCPercent   = "/gc/gogc:percent"
+
+	// Authoritative launcher telemetry keys (19 keys, matching
+	// rust/crates/microfat-stub-core/src/policy.rs::is_microfat_internal_env).
+	envOriginalExe               = "MICROFAT_ORIGINAL_EXE"
+	envSelectedVariant           = "MICROFAT_SELECTED_VARIANT"
+	envHostArch                  = "MICROFAT_HOST_ARCH"
+	envHostLevel                 = "MICROFAT_HOST_LEVEL"
+	envDispatchMode              = "MICROFAT_DISPATCH_MODE"
+	envSelectedSHA256            = "MICROFAT_SELECTED_SHA256"
+	envSelectedSize              = "MICROFAT_SELECTED_SIZE"
+	envPolicyApplied             = "MICROFAT_POLICY_APPLIED"
+	envOverrideReason            = "MICROFAT_OVERRIDE_REASON"
+	envCgroupVersion             = "MICROFAT_CGROUP_VERSION"
+	envCgroupLimitBytes          = "MICROFAT_CGROUP_LIMIT_BYTES"
+	envCgroupHighBytes           = "MICROFAT_CGROUP_HIGH_BYTES"
+	envCgroupEffectiveLimitBytes = "MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES"
+	envCgroupCPUs                = "MICROFAT_CGROUP_CPUS"
+	envCgroupGOMEMLIMIT          = "MICROFAT_CGROUP_GOMEMLIMIT"
+	envCgroupGOMAXPROCS          = "MICROFAT_CGROUP_GOMAXPROCS"
+	envCgroupGOGC                = "MICROFAT_CGROUP_GOGC"
+	envCgroupGCProfile           = "MICROFAT_CGROUP_GC_PROFILE"
+	envCgroupGOGCSkippedReason   = "MICROFAT_CGROUP_GOGC_SKIPPED_REASON"
+
+	// Caller/operator configuration keys that MUST NOT be stripped by CleanChildEnv.
+	envExecMode         = "MICROFAT_EXEC_MODE"
+	envCPUPolicy        = "MICROFAT_CPU_POLICY"
+	envGCProfile        = "MICROFAT_GC_PROFILE"
+	envAutotune         = "MICROFAT_AUTOTUNE"
+	envDryRun           = "MICROFAT_DRY_RUN"
+	envMemRatio         = "MICROFAT_MEM_RATIO"
+	envLiveHeapEstimate = "MICROFAT_LIVE_HEAP_ESTIMATE"
+
+	// Go runtime variables that may be auto-tuned by the launcher.
+	envGOMEMLIMIT = "GOMEMLIMIT"
+	envGOMAXPROCS = "GOMAXPROCS"
+	envGOGC       = "GOGC"
 )
 
 // Read returns current environment metadata and runtime observations. It does not
@@ -140,51 +176,51 @@ type lookupEnv func(string) (string, bool)
 
 func readLauncher(lookup lookupEnv) LauncherHints {
 	return LauncherHints{
-		SelectedVariant:    textField(lookup, "MICROFAT_SELECTED_VARIANT"),
-		HostArch:           enumField(lookup, "MICROFAT_HOST_ARCH", "amd64", "arm64"),
-		HostLevel:          textField(lookup, "MICROFAT_HOST_LEVEL"),
-		ExecMode:           enumField(lookup, "MICROFAT_EXEC_MODE", "auto", "memfd", "cache"),
-		DispatchMode:       enumField(lookup, "MICROFAT_DISPATCH_MODE", "memfd", "cache"),
-		SelectedSHA256:     digestField(lookup, "MICROFAT_SELECTED_SHA256"),
-		SelectedSizeBytes:  integerField(lookup, "MICROFAT_SELECTED_SIZE", 1),
-		OriginalExecutable: textField(lookup, "MICROFAT_ORIGINAL_EXE"),
-		PolicyApplied:      textField(lookup, "MICROFAT_POLICY_APPLIED"),
-		OverrideReason:     textField(lookup, "MICROFAT_OVERRIDE_REASON"),
+		SelectedVariant:    textField(lookup, envSelectedVariant),
+		HostArch:           enumField(lookup, envHostArch, "amd64", "arm64"),
+		HostLevel:          textField(lookup, envHostLevel),
+		ExecMode:           enumField(lookup, envExecMode, "auto", "memfd", "cache"),
+		DispatchMode:       enumField(lookup, envDispatchMode, "memfd", "cache"),
+		SelectedSHA256:     digestField(lookup, envSelectedSHA256),
+		SelectedSizeBytes:  integerField(lookup, envSelectedSize, 1),
+		OriginalExecutable: textField(lookup, envOriginalExe),
+		PolicyApplied:      textField(lookup, envPolicyApplied),
+		OverrideReason:     textField(lookup, envOverrideReason),
 		Cgroup:             readCgroup(lookup),
 	}
 }
 
 func readCgroup(lookup lookupEnv) CgroupHints {
-	version := integerField(lookup, "MICROFAT_CGROUP_VERSION", 0)
+	version := integerField(lookup, envCgroupVersion, 0)
 	if version.Status == StatusPresent && version.Value != 1 && version.Value != 2 {
 		version.Value, version.Status = 0, StatusUnsupported
 	}
 	return CgroupHints{
 		Version:                   version,
-		MemoryLimitBytes:          integerField(lookup, "MICROFAT_CGROUP_LIMIT_BYTES", 0),
-		MemoryHighBytes:           integerField(lookup, "MICROFAT_CGROUP_HIGH_BYTES", 0),
-		EffectiveMemoryLimitBytes: integerField(lookup, "MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES", 0),
-		CPUQuota:                  quotaField(lookup, "MICROFAT_CGROUP_CPUS"),
-		RecommendedGOMEMLIMIT:     textField(lookup, "MICROFAT_CGROUP_GOMEMLIMIT"),
-		RecommendedGOMAXPROCS:     integerField(lookup, "MICROFAT_CGROUP_GOMAXPROCS", 1),
-		RecommendedGOGC:           gcField(lookup, "MICROFAT_CGROUP_GOGC"),
-		GCProfile: enumField(lookup, "MICROFAT_CGROUP_GC_PROFILE",
+		MemoryLimitBytes:          integerField(lookup, envCgroupLimitBytes, 0),
+		MemoryHighBytes:           integerField(lookup, envCgroupHighBytes, 0),
+		EffectiveMemoryLimitBytes: integerField(lookup, envCgroupEffectiveLimitBytes, 0),
+		CPUQuota:                  quotaField(lookup, envCgroupCPUs),
+		RecommendedGOMEMLIMIT:     textField(lookup, envCgroupGOMEMLIMIT),
+		RecommendedGOMAXPROCS:     integerField(lookup, envCgroupGOMAXPROCS, 1),
+		RecommendedGOGC:           gcField(lookup, envCgroupGOGC),
+		GCProfile: enumField(lookup, envCgroupGCProfile,
 			"default", "latency_critical", "memory_constrained", "batch_etl", "adaptive"),
-		GOGCSkippedReason: textField(lookup, "MICROFAT_CGROUP_GOGC_SKIPPED_REASON"),
+		GOGCSkippedReason: textField(lookup, envCgroupGOGCSkippedReason),
 	}
 }
 
 func readConfigured(lookup lookupEnv) ConfiguredEnvironment {
 	return ConfiguredEnvironment{
-		GOMEMLIMIT:       textField(lookup, "GOMEMLIMIT"),
-		GOMAXPROCS:       textField(lookup, "GOMAXPROCS"),
-		GOGC:             textField(lookup, "GOGC"),
-		CPUPolicy:        textField(lookup, "MICROFAT_CPU_POLICY"),
-		GCProfile:        textField(lookup, "MICROFAT_GC_PROFILE"),
-		ExecMode:         textField(lookup, "MICROFAT_EXEC_MODE"),
-		Autotune:         textField(lookup, "MICROFAT_AUTOTUNE"),
-		DryRun:           textField(lookup, "MICROFAT_DRY_RUN"),
-		MemoryRatio:      textField(lookup, "MICROFAT_MEM_RATIO"),
-		LiveHeapEstimate: textField(lookup, "MICROFAT_LIVE_HEAP_ESTIMATE"),
+		GOMEMLIMIT:       textField(lookup, envGOMEMLIMIT),
+		GOMAXPROCS:       textField(lookup, envGOMAXPROCS),
+		GOGC:             textField(lookup, envGOGC),
+		CPUPolicy:        textField(lookup, envCPUPolicy),
+		GCProfile:        textField(lookup, envGCProfile),
+		ExecMode:         textField(lookup, envExecMode),
+		Autotune:         textField(lookup, envAutotune),
+		DryRun:           textField(lookup, envDryRun),
+		MemoryRatio:      textField(lookup, envMemRatio),
+		LiveHeapEstimate: textField(lookup, envLiveHeapEstimate),
 	}
 }

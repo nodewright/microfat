@@ -124,6 +124,40 @@ Call `runtimeinfo.ResolveVerifiedExecutable()` (Go standard library only) when a
 > [!NOTE]
 > **Security boundary**: Matching running payload size and SHA-256 against the outer fat binary's index establishes container-to-payload consistency for discovery. It does **not** authenticate a publisher, verify cryptographic signatures, or authorize privileged operations.
 
+## Cleaning child environments (`CleanChildEnv`)
+
+When a packed Go daemon or orchestrator spawns unrelated child processes (for example, `podman`, `buildah`, `kubectl`, or build helpers), inheriting launcher telemetry (`MICROFAT_ORIGINAL_EXE`, `MICROFAT_CGROUP_*`, etc.) or launcher-tuned `GOMEMLIMIT` / `GOMAXPROCS` / `GOGC` values can confuse subprocess asset resolution or constrain transient child jobs. Use the stdlib-only helpers in `runtimeinfo`:
+
+- `CleanChildEnv(env []string) []string` strips the 19 authoritative launcher telemetry keys while leaving all other variables intact.
+- `CleanChildEnvWithOptions(env []string, opts CleanChildEnvOptions) []string` additionally removes auto-tuned Go runtime variables when `opts.StripAutoTunedGoEnv` is `true`.
+
+Both functions are pure (they never mutate the input slice or `os.Environ()`), always return a non-nil `[]string` (safe to assign directly to `exec.Cmd.Env`), and preserve relative order, malformed entries without `=`, and empty-key entries (`=val`). Key matching is case-sensitive.
+
+### Stripped vs. preserved `MICROFAT_*` keys
+
+`CleanChildEnv` and `CleanChildEnvWithOptions` maintain the exact 19-key launcher telemetry list shared with `readLauncher` / `readCgroup` and `is_microfat_internal_env` in the Rust stub:
+
+- **Stripped (19 launcher telemetry keys)**: `MICROFAT_ORIGINAL_EXE`, `MICROFAT_SELECTED_VARIANT`, `MICROFAT_HOST_ARCH`, `MICROFAT_HOST_LEVEL`, `MICROFAT_DISPATCH_MODE`, `MICROFAT_SELECTED_SHA256`, `MICROFAT_SELECTED_SIZE`, `MICROFAT_POLICY_APPLIED`, `MICROFAT_OVERRIDE_REASON`, `MICROFAT_CGROUP_VERSION`, `MICROFAT_CGROUP_LIMIT_BYTES`, `MICROFAT_CGROUP_HIGH_BYTES`, `MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES`, `MICROFAT_CGROUP_CPUS`, `MICROFAT_CGROUP_GOMEMLIMIT`, `MICROFAT_CGROUP_GOMAXPROCS`, `MICROFAT_CGROUP_GOGC`, `MICROFAT_CGROUP_GC_PROFILE`, and `MICROFAT_CGROUP_GOGC_SKIPPED_REASON`.
+- **Preserved (operator, nested-execution, and user keys)**: `MICROFAT_EXEC_MODE`, `MICROFAT_EXPORT_META`, `MICROFAT_AUTOTUNE`, `MICROFAT_CPU_POLICY`, `MICROFAT_V3_WORKERS`, `MICROFAT_DRY_RUN`, `MICROFAT_MEM_RATIO`, `MICROFAT_GC_PROFILE`, `MICROFAT_LIVE_HEAP_ESTIMATE`, `MICROFAT_FORCE_LEVEL`, `MICROFAT_MAX_LEVEL`, `MICROFAT_DISABLE_VARIANTS`, `MICROFAT_POLICY`, `MICROFAT_AVX512_DOWNCLOCK_PROTECTION`, `MICROFAT_CACHE_DIR`, `MICROFAT_VERIFY_CACHE`, `MICROFAT_LOG`, `MICROFAT_DEBUG`, `MICROFAT_PPROF_*`, `MICROFAT_BENCH_FORTIO`, and any unknown or user-defined `MICROFAT_*` variables.
+
+### `StripAutoTunedGoEnv` semantics
+
+When `CleanChildEnvOptions{StripAutoTunedGoEnv: true}` is passed, `CleanChildEnvWithOptions` inspects `env` using first-occurrence lookup (matching `os.LookupEnv` / `Read()`) for the launcher-recommended pairs:
+
+- `GOMEMLIMIT` <-> `MICROFAT_CGROUP_GOMEMLIMIT`
+- `GOMAXPROCS` <-> `MICROFAT_CGROUP_GOMAXPROCS`
+- `GOGC` <-> `MICROFAT_CGROUP_GOGC`
+
+An entry for `GOMEMLIMIT`, `GOMAXPROCS`, or `GOGC` is removed if and only if its paired `MICROFAT_CGROUP_*` key is present in `env`, has a non-empty value, and matches the entry's value byte-for-byte. Explicit operator overrides that differ from the launcher recommendation (or duplicate overrides appended after an inherited launcher value) are preserved.
+
+### Interaction with `MICROFAT_EXPORT_META=0`
+
+Operators can also suppress launcher telemetry emission at dispatch time by setting `MICROFAT_EXPORT_META=0` (or `false`, `no`, `off`). When `MICROFAT_EXPORT_META=0` is active:
+
+- `Read().Launcher` telemetry hints report `StatusMissing` (`Launcher.ExecMode` still reflects caller `MICROFAT_EXEC_MODE` if set).
+- `ResolveVerifiedExecutable()` returns `ErrInvalidExecutableHint` on dispatched `memfd` / `cache` runs because `MICROFAT_ORIGINAL_EXE` is not exported.
+- `CleanChildEnvWithOptions(..., CleanChildEnvOptions{StripAutoTunedGoEnv: true})` preserves `GOMEMLIMIT`, `GOMAXPROCS`, and `GOGC` because the paired `MICROFAT_CGROUP_*` recommendation variables are absent.
+
 ## Observability recipes
 
 [Prometheus and OpenTelemetry examples](../examples/runtimeinfo/README.md) live in

@@ -18,3 +18,25 @@ func ExampleRead() {
 		fmt.Printf("verified outer executable: %s (%s)\n", verified.Path, verified.Origin)
 	}
 }
+
+func ExampleCleanChildEnv() {
+	env := []string{
+		"PATH=/usr/bin",
+		"MICROFAT_ORIGINAL_EXE=/usr/local/bin/my-daemon",
+		"MICROFAT_DISPATCH_MODE=memfd",
+		"MICROFAT_EXEC_MODE=cache",
+		"MICROFAT_CGROUP_GOMEMLIMIT=173895680B",
+		"GOMEMLIMIT=173895680B",
+	}
+
+	cleaned := runtimeinfo.CleanChildEnv(env)
+	fmt.Println("default:", cleaned)
+
+	stripped := runtimeinfo.CleanChildEnvWithOptions(env, runtimeinfo.CleanChildEnvOptions{
+		StripAutoTunedGoEnv: true,
+	})
+	fmt.Println("strip-autotuned:", stripped)
+	// Output:
+	// default: [PATH=/usr/bin MICROFAT_EXEC_MODE=cache GOMEMLIMIT=173895680B]
+	// strip-autotuned: [PATH=/usr/bin MICROFAT_EXEC_MODE=cache]
+}

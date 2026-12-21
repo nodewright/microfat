@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::cmp;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use microfat_stub_core::cgroup::{parse_gc_profile, GcProfile};
 use microfat_stub_core::microarch::{highest_arm64_level_str, HostCaps};
 use microfat_stub_core::policy::{
     encode_hex_sha256, format_u64_decimal, resolve_diag_mode_from, DiagMode,
@@ -314,7 +315,7 @@ pub fn fatal_pair(prefix: &str, detail: &str) -> ! {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn emit_dispatch_telemetry(
+fn format_dispatch_telemetry(
     diag: DiagMode,
     host: HostCaps,
     variant: &DispatchVariant<'_>,
@@ -326,11 +327,7 @@ pub fn emit_dispatch_telemetry(
     cold_extract: bool,
     decomp_ns: u64,
     total_ns: u64,
-) {
-    if diag == DiagMode::Off {
-        return;
-    }
-
+) -> Vec<u8> {
     let decomp_us: u64 = if cold_extract {
         (decomp_ns / 1000).max(1)
     } else {
@@ -352,7 +349,19 @@ pub fn emit_dispatch_telemetry(
     let mem_limit = env_val_of(env_lines, b"GOMEMLIMIT").unwrap_or(b"");
     let max_procs = env_val_of(env_lines, b"GOMAXPROCS").unwrap_or(b"");
     let gogc_val = env_val_of(env_lines, b"GOGC").unwrap_or(b"");
-    let gc_prof = env_val_of(env_lines, b"MICROFAT_CGROUP_GC_PROFILE").unwrap_or(b"");
+    let gc_prof = env_val_of(env_lines, b"MICROFAT_CGROUP_GC_PROFILE")
+        .or_else(|| {
+            limits?;
+            let raw = env_val_of(env_lines, b"MICROFAT_GC_PROFILE")
+                .or_else(|| getenv_bytes(b"MICROFAT_GC_PROFILE\0"));
+            let profile = parse_gc_profile(raw);
+            if profile == GcProfile::Default {
+                None
+            } else {
+                Some(profile.as_str().as_bytes())
+            }
+        })
+        .unwrap_or(b"");
 
     if diag == DiagMode::Json {
         let mut out = Vec::with_capacity(512);
@@ -424,8 +433,7 @@ pub fn emit_dispatch_telemetry(
         out.extend_from_slice(b",\"total_launcher_us\":");
         out.extend_from_slice(format_u64_decimal(total_us, &mut num_buf));
         out.extend_from_slice(b"}\n");
-        write_stderr(&out);
-        return;
+        return out;
     }
 
     let mut out = Vec::with_capacity(256);
@@ -462,6 +470,39 @@ pub fn emit_dispatch_telemetry(
     out.extend_from_slice(b" total_us=");
     out.extend_from_slice(format_u64_decimal(total_us, &mut num_buf));
     out.push(b'\n');
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_dispatch_telemetry(
+    diag: DiagMode,
+    host: HostCaps,
+    variant: &DispatchVariant<'_>,
+    exec_mode_str: &[u8],
+    policy_applied: Option<&'static str>,
+    override_reason: Option<&[u8]>,
+    limits: Option<CgroupLimits>,
+    env_lines: &[Vec<u8>],
+    cold_extract: bool,
+    decomp_ns: u64,
+    total_ns: u64,
+) {
+    if diag == DiagMode::Off {
+        return;
+    }
+    let out = format_dispatch_telemetry(
+        diag,
+        host,
+        variant,
+        exec_mode_str,
+        policy_applied,
+        override_reason,
+        limits,
+        env_lines,
+        cold_extract,
+        decomp_ns,
+        total_ns,
+    );
     write_stderr(&out);
 }
 
@@ -587,5 +628,80 @@ mod tests {
         out.clear();
         push_json_escaped(&mut out, b"\xff\xfe");
         assert_eq!(core::str::from_utf8(&out).unwrap(), "\\ufffd\\ufffd");
+    }
+
+    #[test]
+    fn dispatch_telemetry_falls_back_to_gc_profile_when_export_meta_disabled() {
+        let variant = DispatchVariant {
+            level: b"v3",
+            sha256: [0x11; 32],
+            uncompressed_size: 8 * 1024 * 1024,
+        };
+        let lim = Some(CgroupLimits {
+            version: 2,
+            memory_limit: Some(256 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(256 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 0,
+            period_us: 0,
+        });
+        let env_lines = vec![
+            b"MICROFAT_EXPORT_META=0\0".to_vec(),
+            b"MICROFAT_GC_PROFILE=batch-etl\0".to_vec(),
+            b"GOMEMLIMIT=201326592B\0".to_vec(),
+            b"GOGC=off\0".to_vec(),
+        ];
+
+        let json_line = format_dispatch_telemetry(
+            DiagMode::Json,
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            lim,
+            &env_lines,
+            false,
+            0,
+            5_000,
+        );
+        let json_str = core::str::from_utf8(&json_line).unwrap();
+        assert!(json_str.contains(r#""gc_profile":"batch_etl""#));
+        assert!(json_str.contains(r#""gomemlimit":"201326592B""#));
+        assert!(json_str.contains(r#""gogc":"off""#));
+
+        let dbg_line = format_dispatch_telemetry(
+            DiagMode::Debug,
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            lim,
+            &env_lines,
+            false,
+            0,
+            5_000,
+        );
+        let dbg_str = core::str::from_utf8(&dbg_line).unwrap();
+        assert!(dbg_str.contains("gc_profile=batch_etl"));
+
+        // When limits is None, fallback does not emit gc_profile.
+        let no_lim_json = format_dispatch_telemetry(
+            DiagMode::Json,
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            None,
+            &env_lines,
+            false,
+            0,
+            5_000,
+        );
+        let no_lim_str = core::str::from_utf8(&no_lim_json).unwrap();
+        assert!(!no_lim_str.contains(r#""gc_profile""#));
     }
 }

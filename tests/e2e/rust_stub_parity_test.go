@@ -1727,3 +1727,180 @@ func readMicrofatELFNotes(t *testing.T, path string) (map[string]string, string)
 	require.True(t, foundDeps, "expected MICROFAT type=2 PT_NOTE in %s", path)
 	return stubKV, depsText
 }
+
+type exportMetaMatrixTarget struct {
+	name    string
+	fatPath string
+}
+
+func buildExportMetaParityTargets(t *testing.T) []exportMetaMatrixTarget {
+	t.Helper()
+	minimalStub := requireRustStubPath(t)
+	fullStub := requireRustFullStubPath(t)
+	dir := t.TempDir()
+	reporter := filepath.Join(dir, "runtimeinfo-reporter")
+	require.NoError(t, compileBinary(runtimeInfoReporterPkg, reporter, []string{envStatic, envBaselineAMD64, runtimeInfoARM64Base}))
+	base := rustStubBaseLevel()
+	variants := map[string]string{base: reporter}
+
+	targets := make([]exportMetaMatrixTarget, 0, 4)
+	for _, profile := range []struct {
+		name string
+		stub string
+	}{
+		{name: launcherMinimalProfile, stub: minimalStub},
+		{name: launcherFullProfile, stub: fullStub},
+	} {
+		for _, version := range []int{format.FormatVersion2, format.FormatVersion3} {
+			name := fmt.Sprintf("%s/v%d", profile.name, version)
+			fatPath := filepath.Join(dir, fmt.Sprintf("export-meta-%s-v%d.fat", profile.name, version))
+			require.NoError(t, packBinaryWithFormat(cliPath, profile.stub, "export-meta", fatPath, version, variants))
+			targets = append(targets, exportMetaMatrixTarget{name: name, fatPath: fatPath})
+		}
+	}
+	return targets
+}
+
+func assertNoTelemetryKeysPresent(t *testing.T, envMap map[string]string, telemetryKeys []string) {
+	t.Helper()
+	for _, key := range telemetryKeys {
+		val, exists := envMap[key]
+		assert.False(t, exists, "expected telemetry key %s to be suppressed/scrubbed, got %q", key, val)
+	}
+}
+
+func appendSpoofedTelemetryEnv(env, telemetryKeys []string) []string {
+	out := slices.Clone(env)
+	for _, key := range telemetryKeys {
+		out = append(out, key+"=spoofed-stale-"+strings.ToLower(key))
+	}
+	return out
+}
+
+func TestRustStubExportMetaOptOutParity(t *testing.T) {
+	t.Parallel()
+	targets := buildExportMetaParityTargets(t)
+	rustTelemetryKeys := parseRustInternalEnvKeys(
+		t, filepath.Join("..", "..", "rust", "crates", "microfat-stub-core", "src", "policy.rs"),
+	)
+	require.Len(t, rustTelemetryKeys, runtimeInfoTelemetryKeys)
+	base := rustStubBaseLevel()
+
+	const (
+		gcProfileVal    = "latency_critical"
+		customKey       = "TEST_CUSTOM_KEY"
+		customVal       = "preserved-export-meta"
+		envExportMetaEq = "MICROFAT_EXPORT_META="
+		envExecModeEq   = "MICROFAT_EXEC_MODE="
+	)
+
+	for _, target := range targets {
+		for _, mode := range []string{execModeMemfd, execModeCache} {
+			scope := target.name + "/" + mode
+			t.Run(scope, func(t *testing.T) {
+				t.Parallel()
+				cacheDir := filepath.Join(t.TempDir(), "cache")
+				basePolicy := []string{
+					envExecModeEq + mode,
+					"MICROFAT_CPU_POLICY=static",
+					"MICROFAT_GC_PROFILE=" + gcProfileVal,
+					"MICROFAT_POLICY=safe_avx512",
+					"MICROFAT_MAX_LEVEL=" + base,
+					customKey + "=" + customVal,
+				}
+
+				// Capture baseline autotune behavior with MICROFAT_EXPORT_META=1.
+				baseEnv := stubInfoProcessEnvironment(cacheDir, append(slices.Clone(basePolicy), envExportMetaEq+"1")...)
+				_, baseDump, _ := runDumpEnvReporter(t, target.fatPath, baseEnv, "-dump-env")
+				require.Equal(t, target.fatPath, baseDump["MICROFAT_ORIGINAL_EXE"])
+				require.Equal(t, base, baseDump["MICROFAT_SELECTED_VARIANT"])
+				require.Equal(t, mode, baseDump["MICROFAT_DISPATCH_MODE"])
+				_, hasCgroup := baseDump["MICROFAT_CGROUP_VERSION"]
+				baseGOMEMLIMIT, hasBaseGOMEMLIMIT := baseDump[runtimeInfoEnvGOMEMLIMIT]
+				baseGOMAXPROCS, hasBaseGOMAXPROCS := baseDump[runtimeInfoEnvGOMAXPROCS]
+				baseGOGC, hasBaseGOGC := baseDump[runtimeInfoEnvGOGC]
+				if hasCgroup {
+					require.True(t, hasBaseGOGC, "expected GOGC under latency_critical profile")
+					require.Equal(t, "75", baseGOGC)
+				}
+
+				for _, optOutVal := range []string{"0", rustStubVerifyFalse, "no", "off", " No "} {
+					t.Run("OptOut="+strings.TrimSpace(optOutVal), func(t *testing.T) {
+						env := stubInfoProcessEnvironment(
+							cacheDir,
+							append(slices.Clone(basePolicy), envExportMetaEq+optOutVal)...,
+						)
+						env = appendSpoofedTelemetryEnv(env, rustTelemetryKeys)
+
+						_, dumped, stderr := runDumpEnvReporter(t, target.fatPath, env, "-dump-env")
+						require.Empty(t, stderr)
+						assertNoTelemetryKeysPresent(t, dumped, rustTelemetryKeys)
+						assert.Equal(t, mode, dumped["MICROFAT_EXEC_MODE"])
+						assert.Equal(t, optOutVal, dumped["MICROFAT_EXPORT_META"])
+						assert.Equal(t, customVal, dumped[customKey])
+
+						if hasBaseGOMEMLIMIT {
+							assert.Equal(t, baseGOMEMLIMIT, dumped[runtimeInfoEnvGOMEMLIMIT])
+						}
+						if hasBaseGOMAXPROCS {
+							assert.Equal(t, baseGOMAXPROCS, dumped[runtimeInfoEnvGOMAXPROCS])
+						}
+						if hasBaseGOGC {
+							assert.Equal(t, baseGOGC, dumped[runtimeInfoEnvGOGC])
+						}
+					})
+				}
+
+				t.Run("AutotuneDisabledSuppressesGoVars", func(t *testing.T) {
+					env := stubInfoProcessEnvironment(
+						cacheDir,
+						append(slices.Clone(basePolicy), envExportMetaEq+"0", "MICROFAT_AUTOTUNE=0")...,
+					)
+					env = appendSpoofedTelemetryEnv(env, rustTelemetryKeys)
+
+					_, dumped, stderr := runDumpEnvReporter(t, target.fatPath, env, "-dump-env")
+					require.Empty(t, stderr)
+					assertNoTelemetryKeysPresent(t, dumped, rustTelemetryKeys)
+					assert.NotContains(t, dumped, runtimeInfoEnvGOMEMLIMIT)
+					assert.NotContains(t, dumped, runtimeInfoEnvGOMAXPROCS)
+					assert.NotContains(t, dumped, runtimeInfoEnvGOGC)
+					assert.Equal(t, mode, dumped["MICROFAT_EXEC_MODE"])
+					assert.Equal(t, "0", dumped["MICROFAT_EXPORT_META"])
+					assert.Equal(t, customVal, dumped[customKey])
+				})
+
+				t.Run("LogJSONEmitsGCProfileWithExportMetaDisabled", func(t *testing.T) {
+					env := stubInfoProcessEnvironment(
+						cacheDir,
+						append(slices.Clone(basePolicy), envExportMetaEq+"0", rustFullEnvLogJSON)...,
+					)
+					env = appendSpoofedTelemetryEnv(env, rustTelemetryKeys)
+
+					_, dumped, stderr := runDumpEnvReporter(t, target.fatPath, env, "-dump-env")
+					assertNoTelemetryKeysPresent(t, dumped, rustTelemetryKeys)
+					assert.Equal(t, mode, dumped["MICROFAT_EXEC_MODE"])
+					assert.Equal(t, "0", dumped["MICROFAT_EXPORT_META"])
+					assert.Equal(t, telemetryJSON, dumped["MICROFAT_LOG"])
+
+					line := strings.TrimSpace(stderr)
+					require.True(t, strings.HasPrefix(line, "[microfat] "), "unexpected JSON telemetry stderr: %s", stderr)
+					var record struct {
+						Event         string `json:"event"`
+						ExecMode      string `json:"exec_mode"`
+						CgroupVersion *int64 `json:"cgroup_version"`
+						GCProfile     string `json:"gc_profile"`
+						GOGC          string `json:"gogc"`
+					}
+					require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "[microfat] ")), &record), stderr)
+					assert.Equal(t, "dispatch", record.Event)
+					assert.Equal(t, mode, record.ExecMode)
+					if hasCgroup {
+						require.NotNil(t, record.CgroupVersion)
+						assert.Equal(t, gcProfileVal, record.GCProfile)
+						assert.Equal(t, "75", record.GOGC)
+					}
+				})
+			})
+		}
+	}
+}
