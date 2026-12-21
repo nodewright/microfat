@@ -10,8 +10,11 @@ import (
 type Object = map[string]any
 
 const (
-	spdxFile    = "software_File"
-	spdxPackage = "software_Package"
+	spdxFile                    = "software_File"
+	spdxPackage                 = "software_Package"
+	spdxTypeTool                = "Tool"
+	spdxTypeLicenseExpression   = "simplelicensing_LicenseExpression"
+	spdxTypeSimpleLicensingText = "simplelicensing_SimpleLicensingText"
 )
 
 // SPDXGraph indexes the SPDX 3.0.1 release document and its local references.
@@ -118,11 +121,37 @@ func (g *SPDXGraph) checkReferences() error {
 	}
 	for _, value := range array(g.Creation["createdUsing"]) {
 		node := g.Nodes[text(value)]
-		if text(node["type"]) != "Tool" {
+		if text(node["type"]) != spdxTypeTool {
 			return fmt.Errorf("SPDX creator tool reference is missing or has the wrong type")
 		}
 	}
 	return nil
+}
+
+func isSPDXAgentType(kind string) bool {
+	switch kind {
+	case "Agent", "Organization", "Person", "SoftwareAgent":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *SPDXGraph) creationMetadataNodes() map[string]bool {
+	meta := map[string]bool{}
+	for _, value := range array(g.Creation["createdUsing"]) {
+		id := text(value)
+		if node := g.Nodes[id]; text(node["type"]) == spdxTypeTool {
+			meta[id] = true
+		}
+	}
+	for _, value := range array(g.Creation["createdBy"]) {
+		id := text(value)
+		if node := g.Nodes[id]; isSPDXAgentType(text(node["type"])) {
+			meta[id] = true
+		}
+	}
+	return meta
 }
 
 func (g *SPDXGraph) checkElements() error {
@@ -134,8 +163,9 @@ func (g *SPDXGraph) checkElements() error {
 		}
 		seen[id] = true
 	}
+	creationMeta := g.creationMetadataNodes()
 	for id, node := range g.Nodes {
-		if text(node["type"]) != "CreationInfo" && text(node["type"]) != "SpdxDocument" && !seen[id] {
+		if text(node["type"]) != "CreationInfo" && text(node["type"]) != "SpdxDocument" && !seen[id] && !creationMeta[id] {
 			return fmt.Errorf("SPDX node %s is absent from document elements", id)
 		}
 	}

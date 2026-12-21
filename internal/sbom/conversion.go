@@ -257,13 +257,58 @@ func (g *SPDXGraph) appendRelationship(kind, from string, targets []string) {
 		"from": from, "to": to, "relationshipType": kind})
 }
 
+func (g *SPDXGraph) removeNodeIDs(ids map[string]bool) {
+	if len(ids) == 0 {
+		return
+	}
+	filteredGraph := make([]any, 0, len(array(g.Raw["@graph"])))
+	for _, raw := range array(g.Raw["@graph"]) {
+		if ids[text(object(raw)["spdxId"])] {
+			continue
+		}
+		filteredGraph = append(filteredGraph, raw)
+	}
+	g.Raw["@graph"] = filteredGraph
+
+	filteredElements := make([]any, 0, len(array(g.Document["element"])))
+	for _, raw := range array(g.Document["element"]) {
+		if ids[text(raw)] {
+			continue
+		}
+		filteredElements = append(filteredElements, raw)
+	}
+	g.Document["element"] = filteredElements
+
+	for id := range ids {
+		delete(g.Nodes, id)
+	}
+}
+
+func (g *SPDXGraph) ensureProfileConformance(profile string) {
+	profiles := array(g.Document["profileConformance"])
+	for _, raw := range profiles {
+		if text(raw) == profile {
+			return
+		}
+	}
+	g.Document["profileConformance"] = append(profiles, profile)
+}
+
 func (g *SPDXGraph) addTools(metadata *cdx.Metadata) {
+	previous := map[string]bool{}
+	for _, raw := range array(g.Creation["createdUsing"]) {
+		if id := text(raw); id != "" {
+			previous[id] = true
+		}
+	}
+	g.removeNodeIDs(previous)
+
 	tools := []any{}
 	if metadata.Tools != nil && metadata.Tools.Components != nil {
 		for _, tool := range *metadata.Tools.Components {
 			id := g.nextID("tool")
-			g.appendNode(Object{"type": "Tool", "spdxId": id, "creationInfo": g.Creation["@id"],
-				"name": tool.Name + " " + tool.Version})
+			g.appendNode(Object{spdxKeyType: spdxTypeTool, spdxKeySPDXID: id, spdxKeyCreationInfo: g.Creation["@id"],
+				spdxKeyName: tool.Name + " " + tool.Version})
 			tools = append(tools, id)
 		}
 	}
@@ -271,22 +316,24 @@ func (g *SPDXGraph) addTools(metadata *cdx.Metadata) {
 }
 
 func (g *SPDXGraph) addLicenses(catalog *Catalog) error {
-	for _, ref := range sortedMapKeys(catalog.Components) {
-		component := catalog.Components[ref]
-		if component.Licenses == nil {
-			continue
-		}
-		for _, choice := range *component.Licenses {
-			node, err := g.licenseNode(choice)
-			if err != nil {
-				return err
+	if len(g.Edges["hasDeclaredLicense"]) == 0 {
+		for _, ref := range sortedMapKeys(catalog.Components) {
+			component := catalog.Components[ref]
+			if component.Licenses == nil {
+				continue
 			}
-			g.appendNode(node)
-			g.appendRelationship("hasDeclaredLicense", text(g.Components[ref]["spdxId"]), []string{text(node["spdxId"])})
+			for _, choice := range *component.Licenses {
+				node, err := g.licenseNode(choice)
+				if err != nil {
+					return err
+				}
+				g.appendNode(node)
+				g.appendRelationship("hasDeclaredLicense", text(g.Components[ref]["spdxId"]), []string{text(node["spdxId"])})
+			}
 		}
 	}
-	profiles := array(g.Document["profileConformance"])
-	g.Document["profileConformance"] = append(profiles, "simpleLicensing")
+	g.ensureProfileConformance("simpleLicensing")
+	g.ensureProfileConformance("extension")
 	return nil
 }
 
@@ -298,14 +345,14 @@ func (g *SPDXGraph) licenseNode(choice cdx.LicenseChoice) (Object, error) {
 		expression = choice.License.ID
 	}
 	if expression != "" {
-		node["type"] = "simplelicensing_LicenseExpression"
+		node["type"] = spdxTypeLicenseExpression
 		node["simplelicensing_licenseExpression"] = expression
 		return node, nil
 	}
 	if choice.License == nil || choice.License.Text == nil || choice.License.Text.Content == "" {
 		return nil, fmt.Errorf("declared license has neither an expression nor license text")
 	}
-	node["type"] = "simplelicensing_SimpleLicensingText"
+	node["type"] = spdxTypeSimpleLicensingText
 	node["name"] = choice.License.Name
 	node["simplelicensing_licenseText"] = choice.License.Text.Content
 	return node, nil

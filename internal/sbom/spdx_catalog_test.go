@@ -100,12 +100,23 @@ func TestSPDXCatalogRejectsContradictions(t *testing.T) {
 
 func TestSPDXRejectsUnattributedNodes(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"Tool", "simplelicensing_LicenseExpression"} {
+	for _, kind := range []string{spdxTypeTool, spdxTypeLicenseExpression, spdxTypeSimpleLicensingText} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			v := jsonObject(t, fixture(t, "archive.spdx.json"))
-			node := maps.Clone(nodeOfType(t, v, kind))
-			node["spdxId"] = "urn:unattributed:extra"
+			var node Object
+			if kind == spdxTypeSimpleLicensingText {
+				node = Object{
+					spdxKeySPDXID:                 "urn:unattributed:extra",
+					spdxKeyType:                   kind,
+					spdxKeyCreationInfo:           nodeOfType(t, v, "CreationInfo")["@id"],
+					spdxKeyName:                   "Custom",
+					"simplelicensing_licenseText": "extra terms",
+				}
+			} else {
+				node = maps.Clone(nodeOfType(t, v, kind))
+				node["spdxId"] = "urn:unattributed:extra"
+			}
 			v["@graph"] = append(array(v["@graph"]), node)
 			doc := nodeOfType(t, v, "SpdxDocument")
 			doc["element"] = append(array(doc["element"]), node["spdxId"])
@@ -116,16 +127,16 @@ func TestSPDXRejectsUnattributedNodes(t *testing.T) {
 			require.ErrorContains(t, graph.ValidateAttribution(catalog), "unattributed")
 		})
 	}
-	for _, kind := range []string{"Agent", "Organization"} {
+	for _, kind := range []string{"Agent", "Organization", "Person", "SoftwareAgent"} {
 		t.Run("unattributed_"+kind, func(t *testing.T) {
 			t.Parallel()
 			v := jsonObject(t, fixture(t, "archive.spdx.json"))
 			creationID := text(nodeOfType(t, v, "CreationInfo")["@id"])
 			node := Object{
-				"spdxId":       "urn:unattributed:" + kind,
-				"type":         kind,
-				"creationInfo": creationID,
-				"name":         "extra",
+				spdxKeySPDXID:       "urn:unattributed:" + kind,
+				spdxKeyType:         kind,
+				spdxKeyCreationInfo: creationID,
+				spdxKeyName:         "extra",
 			}
 			v["@graph"] = append(array(v["@graph"]), node)
 			doc := nodeOfType(t, v, "SpdxDocument")
@@ -174,6 +185,128 @@ func TestSPDXLicenseChoiceOrder(t *testing.T) {
 	require.Error(t, graph.checkLicenses(&cdx.Licenses{{}}, []string{licenseExpressionID}))
 	graph.Nodes[licenseExpressionID]["type"] = "Tool"
 	require.Error(t, graph.checkLicenses(&licenses, []string{licenseExpressionID, licenseTextID, "urn:c"}))
+
+	// LicenseRef-* expression mapped via simplelicensing_customIdToUri resolves to the linked SimpleLicensingText.
+	const (
+		customExprID    = "urn:custom-expr"
+		customTextID    = "urn:custom-text"
+		spdxDictEntryTy = "DictionaryEntry"
+		dictKeyField    = "key"
+		dictValueField  = "value"
+	)
+	customLicenses := cdx.Licenses{{License: &cdx.License{Name: "Custom", Text: &cdx.AttachedText{Content: "custom terms"}}}}
+	customGraph := &SPDXGraph{Nodes: map[string]Object{
+		customTextID: {
+			spdxKeyType: spdxTypeSimpleLicensingText, "simplelicensing_licenseText": "custom terms",
+		},
+		customExprID: {
+			spdxKeyType:                         spdxTypeLicenseExpression,
+			"simplelicensing_licenseExpression": "LicenseRef-Custom",
+			"simplelicensing_customIdToUri": []any{
+				Object{spdxKeyType: spdxDictEntryTy, dictKeyField: "LicenseRef-Custom", dictValueField: customTextID},
+			},
+		},
+	}}
+	require.NoError(t, customGraph.checkLicenses(&customLicenses, []string{customExprID}))
+	customGraph.Nodes[customTextID]["simplelicensing_licenseText"] = "different terms"
+	require.Error(t, customGraph.checkLicenses(&customLicenses, []string{customExprID}))
+	customGraph.Nodes[customTextID][spdxKeyType] = spdxTypeTool
+	require.Error(t, customGraph.checkLicenses(&customLicenses, []string{customExprID}))
+	customGraph.Nodes[customTextID][spdxKeyType] = spdxTypeSimpleLicensingText
+	customGraph.Nodes[customExprID]["simplelicensing_customIdToUri"] = []any{
+		Object{spdxKeyType: spdxDictEntryTy, dictKeyField: "LicenseRef-Other", dictValueField: customTextID},
+	}
+	require.Error(t, customGraph.checkLicenses(&customLicenses, []string{customExprID}))
+}
+
+func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
+	t.Parallel()
+	const (
+		spdxDictEntryTy = "DictionaryEntry"
+		dictKeyField    = "key"
+		dictValueField  = "value"
+	)
+	setupCustomLicenseGraph := func(t *testing.T) (Object, string, string, string) {
+		t.Helper()
+		v := jsonObject(t, fixture(t, "archive.spdx.json"))
+		doc := nodeOfType(t, v, "SpdxDocument")
+		creationID := text(nodeOfType(t, v, "CreationInfo")["@id"])
+		docID := text(doc[spdxKeySPDXID])
+		baseURI := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+		return v, creationID, baseURI, text(nodeOfType(t, v, spdxTypeTool)[spdxKeySPDXID])
+	}
+
+	t.Run("valid_suppliedBy_originatedBy_and_customIdToUri", func(t *testing.T) {
+		t.Parallel()
+		v, creationID, baseURI, _ := setupCustomLicenseGraph(t)
+		doc := nodeOfType(t, v, "SpdxDocument")
+		orgID := baseURI + "#Organization-sup"
+		personID := baseURI + "#Person-orig"
+		agentID := baseURI + "#SoftwareAgent-orig"
+		textID := baseURI + "#SimpleLicensingText-LicenseRef-Custom"
+		exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
+		exprNode["simplelicensing_customIdToUri"] = []any{
+			Object{spdxKeyType: spdxDictEntryTy, dictKeyField: exprNode["simplelicensing_licenseExpression"], dictValueField: textID},
+		}
+		v["@graph"] = append(array(v["@graph"]),
+			Object{spdxKeyType: "Organization", spdxKeySPDXID: orgID, spdxKeyCreationInfo: creationID, spdxKeyName: "Sup"},
+			Object{spdxKeyType: "Person", spdxKeySPDXID: personID, spdxKeyCreationInfo: creationID, spdxKeyName: "Orig"},
+			Object{spdxKeyType: "SoftwareAgent", spdxKeySPDXID: agentID, spdxKeyCreationInfo: creationID, spdxKeyName: "Bot"},
+			Object{
+				spdxKeyType: spdxTypeSimpleLicensingText, spdxKeySPDXID: textID,
+				spdxKeyCreationInfo: creationID, spdxKeyName: "Custom", "simplelicensing_licenseText": "terms",
+			},
+		)
+		doc["element"] = append(array(doc["element"]), orgID, personID, agentID, textID)
+		pkg := nodeOfType(t, v, "software_Package")
+		pkg["suppliedBy"] = orgID
+		pkg["originatedBy"] = []any{personID, agentID}
+
+		graph, err := ReadSPDX(jsonBytes(t, v))
+		require.NoError(t, err)
+		// Verify checkAttributionNodes accepts the valid agent and custom-license references.
+		require.NoError(t, graph.checkAttributionNodes())
+		// Also cover markCustomLicenseTargets returning nil for non-LicenseExpression nodes.
+		require.NoError(t, graph.markCustomLicenseTargets(graph.Nodes[textID], map[string]bool{}))
+	})
+
+	for name, mutate := range map[string]func(Object, string, string, string){
+		"suppliedBy_non_agent": func(v Object, _, _, toolID string) {
+			nodeOfType(t, v, "software_Package")["suppliedBy"] = toolID
+		},
+		"suppliedBy_missing_local": func(v Object, _, baseURI, _ string) {
+			nodeOfType(t, v, "software_Package")["suppliedBy"] = baseURI + "#MissingSupplier"
+		},
+		"originatedBy_non_agent": func(v Object, _, _, toolID string) {
+			nodeOfType(t, v, "software_Package")["originatedBy"] = []any{toolID}
+		},
+		"originatedBy_missing_local": func(v Object, _, baseURI, _ string) {
+			nodeOfType(t, v, "software_Package")["originatedBy"] = []any{baseURI + "#MissingOriginator"}
+		},
+		"customIdToUri_non_text_target": func(v Object, _, _, toolID string) {
+			exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
+			exprNode["simplelicensing_customIdToUri"] = []any{
+				Object{spdxKeyType: spdxDictEntryTy, dictKeyField: "LicenseRef-Custom", dictValueField: toolID},
+			}
+		},
+		"customIdToUri_missing_target": func(v Object, _, baseURI, _ string) {
+			exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
+			exprNode["simplelicensing_customIdToUri"] = []any{
+				Object{spdxKeyType: spdxDictEntryTy, dictKeyField: "LicenseRef-Custom", dictValueField: baseURI + "#MissingLicenseText"},
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			v, creationID, baseURI, toolID := setupCustomLicenseGraph(t)
+			mutate(v, creationID, baseURI, toolID)
+			graph, err := ReadSPDX(jsonBytes(t, v))
+			require.NoError(t, err)
+			catalog, err := graph.Catalog()
+			require.NoError(t, err)
+			require.Error(t, graph.ValidateAttribution(catalog))
+		})
+	}
 }
 
 func TestSPDXCreatorIntegrity(t *testing.T) {
