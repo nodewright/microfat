@@ -1,15 +1,15 @@
 {
-  "package": "linux-image-5.15.0-204-generic",
-  "version": "5.15.0-204.214",
-  "url": "https://security.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-5.15.0-204-generic_5.15.0-204.214_amd64.deb",
-  "sha256": "f64db5a37befdde1ca0bef10a5826614482ee903c3163e57ed776d97a5919c75",
+  "package": "linux-image-5.15.0-208-generic",
+  "version": "5.15.0-208.218",
+  "url": "https://security.ubuntu.com/ubuntu/pool/main/l/linux-signed/linux-image-5.15.0-208-generic_5.15.0-208.218_amd64.deb",
+  "sha256": "4dbcb9e55958b17d9910a0d26288d61f5b08e9857025e297ee0ebf2d93c932cb",
   "suite": "jammy-security",
   "component": "main",
   "architecture": "amd64",
   "modules": {
-    "package": "linux-modules-5.15.0-204-generic",
-    "version": "5.15.0-204.214",
-    "sha256": "e205a3933a1f6551dc04e3975b46df119fe12a0ba4b5ea37bdcd30862ad69a98",
-    "url": "https://security.ubuntu.com/ubuntu/pool/main/l/linux/linux-modules-5.15.0-204-generic_5.15.0-204.214_amd64.deb"
+    "package": "linux-modules-5.15.0-208-generic",
+    "version": "5.15.0-208.218",
+    "url": "https://security.ubuntu.com/ubuntu/pool/main/l/linux/linux-modules-5.15.0-208-generic_5.15.0-208.218_amd64.deb",
+    "sha256": "1afd062d1e68a1fd76c3baf9e2e5b09ff7b87c7f92f6df2e406639537a60d54f"
   }
 }
