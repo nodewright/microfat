@@ -92,6 +92,20 @@ func TestSPDXRejectsReferenceFailures(t *testing.T) {
 		"missing_tool": func(t *testing.T, v Object) {
 			nodeOfType(t, v, "CreationInfo")["createdUsing"] = []string{absentSPDXID}
 		},
+		"unreferenced_tool_absent_from_elements": func(t *testing.T, v Object) {
+			creationID := nodeOfType(t, v, "CreationInfo")["@id"]
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeTool, spdxKeySPDXID: "urn:unreferenced:tool",
+				spdxKeyCreationInfo: creationID, spdxKeyName: "stray",
+			})
+		},
+		"unreferenced_agent_absent_from_elements": func(t *testing.T, v Object) {
+			creationID := nodeOfType(t, v, "CreationInfo")["@id"]
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: "SoftwareAgent", spdxKeySPDXID: "urn:unreferenced:agent",
+				spdxKeyCreationInfo: creationID, spdxKeyName: "stray",
+			})
+		},
 		"bad_context":   func(t *testing.T, v Object) { v["@context"] = "https://untrusted.invalid/context" },
 		"wrong_version": func(t *testing.T, v Object) { nodeOfType(t, v, "CreationInfo")["specVersion"] = "2.3" },
 		"duplicate_extension_key": func(t *testing.T, v Object) {
@@ -161,6 +175,102 @@ func TestConversionRejectsSemanticLoss(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
+	t.Parallel()
+	catalog, err := ReadCycloneDX(fixture(t, "archive.cdx.json"))
+	require.NoError(t, err)
+
+	v := jsonObject(t, fixture(t, "converted.spdx.json"))
+	doc := nodeOfType(t, v, "SpdxDocument")
+	creation := nodeOfType(t, v, "CreationInfo")
+	docID := text(doc["spdxId"])
+	baseURI := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+	creationID := text(creation["@id"])
+
+	toolID := baseURI + "#Tool-cdxgen"
+	softwareAgentID := baseURI + "#SoftwareAgent-cdxgen"
+	personID := baseURI + "#Person-nodewright"
+	orgID := baseURI + "#Organization-nodewright"
+	licExprID := baseURI + "#LicenseExpression-Apache-2.0"
+
+	// cdxgen v13.11.0 emits #Tool-cdxgen and #SoftwareAgent-cdxgen outside SpdxDocument.element,
+	// omits "extension" from profileConformance while including "simpleLicensing", and writes
+	// native hasDeclaredLicense relationships plus suppliedBy/originatedBy agent references.
+	graphNodes := array(v["@graph"])
+	graphNodes = append(graphNodes,
+		Object{
+			spdxKeyType: spdxTypeTool, spdxKeySPDXID: toolID, spdxKeyCreationInfo: creationID,
+			spdxKeyName: "cdxgen", "comment": "Version 13.11.0",
+		},
+		Object{spdxKeyType: "SoftwareAgent", spdxKeySPDXID: softwareAgentID, spdxKeyCreationInfo: creationID, spdxKeyName: "cdxgen"},
+		Object{spdxKeyType: "Person", spdxKeySPDXID: personID, spdxKeyCreationInfo: creationID, spdxKeyName: "nodewright"},
+		Object{spdxKeyType: "Organization", spdxKeySPDXID: orgID, spdxKeyCreationInfo: creationID, spdxKeyName: "nodewright"},
+		Object{
+			spdxKeyType: spdxTypeLicenseExpression, spdxKeySPDXID: licExprID,
+			spdxKeyCreationInfo: creationID, "simplelicensing_licenseExpression": "Apache-2.0",
+		},
+	)
+	elements := append(array(doc["element"]), personID, orgID, licExprID)
+	for _, ref := range sortedMapKeys(catalog.Components) {
+		component := catalog.Components[ref]
+		if component.Licenses == nil {
+			continue
+		}
+		var targetID string
+		for _, raw := range graphNodes {
+			node := object(raw)
+			if text(node["type"]) != spdxFile && text(node["type"]) != spdxPackage {
+				continue
+			}
+			props, propErr := SPDXProperties(node)
+			require.NoError(t, propErr)
+			if props["bomRef"] == ref {
+				targetID = text(node["spdxId"])
+				node["suppliedBy"] = orgID
+				node["originatedBy"] = []any{personID}
+				break
+			}
+		}
+		require.NotEmpty(t, targetID)
+		relID := baseURI + "#Relationship-" + ref + "-hasDeclaredLicense"
+		graphNodes = append(graphNodes, Object{
+			"type": "Relationship", "spdxId": relID, "creationInfo": creationID,
+			"from": targetID, "to": []any{licExprID}, "relationshipType": "hasDeclaredLicense",
+		})
+		elements = append(elements, relID)
+	}
+	v["@graph"] = graphNodes
+	doc["element"] = elements
+	doc["profileConformance"] = []any{"core", "software", "simpleLicensing"}
+	creation["createdBy"] = []any{softwareAgentID, personID}
+	creation["createdUsing"] = []any{toolID}
+
+	data, err := CompleteSPDX(catalog, jsonBytes(t, v))
+	require.NoError(t, err)
+	graph, err := ReadSPDX(data)
+	require.NoError(t, err)
+	recovered, err := graph.Catalog()
+	require.NoError(t, err)
+	require.NoError(t, graph.ValidateAttribution(recovered))
+
+	assert.Nil(t, graph.Nodes[toolID], "converter #Tool-cdxgen must be replaced by canonical tools")
+	assert.NotNil(t, graph.Nodes[softwareAgentID])
+	assert.NotNil(t, graph.Nodes[personID])
+	assert.NotNil(t, graph.Nodes[orgID])
+	assert.Len(t, graph.Edges["contains"], 2)
+	assert.Len(t, graph.Edges["hasDeclaredLicense"], 8)
+	assert.Equal(t, []any{"core", "software", "simpleLicensing", "extension"}, graph.Document["profileConformance"])
+	assert.Len(t, array(graph.Creation["createdUsing"]), 2)
+
+	// Also verify removeNodeIDs drops a pre-existing tool listed in SpdxDocument.element.
+	doc["element"] = append(array(doc["element"]), toolID)
+	dataWithToolElem, err := CompleteSPDX(catalog, jsonBytes(t, v))
+	require.NoError(t, err)
+	graphWithToolElem, err := ReadSPDX(dataWithToolElem)
+	require.NoError(t, err)
+	assert.Nil(t, graphWithToolElem.Nodes[toolID])
 }
 
 func TestSPDXRejectsAttributionMismatch(t *testing.T) {
