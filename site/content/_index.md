@@ -76,7 +76,7 @@ MICROFAT_LOG=debug ./bin/myapp
   >}}
   {{< hextra/feature-card
     title="Benchmarks & Explorer"
-    subtitle="Paired native amd64 & arm64 v0.5.0 vs v0.4.1 results, methodology, and interactive Chart.js Explorer."
+    subtitle="Paired native amd64 & arm64 v0.5.0 / v0.6.0 results, methodology, and interactive Chart.js Explorer."
     icon="chart-bar"
     link="benchmarks/"
   >}}

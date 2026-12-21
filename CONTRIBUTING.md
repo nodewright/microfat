@@ -255,7 +255,7 @@ actionable finding; review the candidate scan after tooling migrations.
 1. **Fork the Repository**: Create a fork of `nodewright/microfat` on GitHub.
 2. **Create a Topic Branch**:
    ```bash
-   git checkout -s -b feat/my-awesome-feature
+   git checkout -b feat/my-awesome-feature
    ```
 3. **Develop & Test Locally**: Implement your changes and verify with `task all`:
    ```bash
