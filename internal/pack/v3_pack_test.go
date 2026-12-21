@@ -3584,6 +3584,48 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 		assert.Equal(t, wantSplit.localBlocks[i].raw, gotSplit.localBlocks[i].raw)
 	}
 
+	// Directly exercise ingestV3AlignedChunks with didSplit=true and mutateRawInPlace=true (reverse-filter path).
+	rawSplitCopy := bytes.Clone(splitELF)
+	var isoSplitProbe, isoSplitChunk, inPlaceSplitChunk []byte
+	isoProbeImg, isoRanges, isoMachine, err := prepareV3VariantFilter(splitELF, false, false, &isoSplitProbe)
+	require.NoError(t, err)
+	inPlaceImg, inPlaceRanges, inPlaceMachine, err := prepareV3VariantFilter(rawSplitCopy, false, true, nil)
+	require.NoError(t, err)
+	forcedRawChunks := []format.V3ExecRange{
+		{Start: 0, End: splitExecOff},
+		{Start: splitExecOff, End: uint64(splitExecOff + splitExecLen)},
+		{Start: uint64(splitExecOff + splitExecLen), End: uint64(len(splitELF))},
+	}
+	alignedChunks, didForceSplit := v3AlignChunksToExecRanges(forcedRawChunks, splitELF, isoRanges, isoMachine)
+	require.True(t, didForceSplit)
+	origSumSplit := sha256.Sum256(splitELF)
+	wantForced, err := ingestV3AlignedChunks(
+		"v1", splitELF, isoProbeImg, origSumSplit, isoRanges, isoMachine,
+		alignedChunks, didForceSplit, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&isoSplitChunk, false, true,
+	)
+	require.NoError(t, err)
+	gotForced, err := ingestV3AlignedChunks(
+		"v1", rawSplitCopy, inPlaceImg, origSumSplit, inPlaceRanges, inPlaceMachine,
+		alignedChunks, didForceSplit, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&inPlaceSplitChunk, true, false,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, wantForced.meta, gotForced.meta)
+	require.Len(t, gotForced.localBlocks, len(wantForced.localBlocks))
+	for i := range wantForced.localBlocks {
+		assert.Equal(t, wantForced.localBlocks[i].sha256, gotForced.localBlocks[i].sha256)
+		assert.Equal(t, wantForced.localBlocks[i].raw, gotForced.localBlocks[i].raw)
+	}
+	// Error branch inside didSplit reverse filter when execRanges exceeds raw length.
+	badSplitRanges := []format.V3ExecRange{{Start: 0, End: uint64(len(rawSplitCopy)) + 1}}
+	_, err = ingestV3AlignedChunks(
+		"v1", rawSplitCopy, inPlaceImg, origSumSplit, badSplitRanges, inPlaceMachine,
+		alignedChunks, true, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&inPlaceSplitChunk, true, false,
+	)
+	require.ErrorIs(t, err, format.ErrInvalidELFRange)
+
 	// 8. ingestV3VariantsParallel propagates merge error on mismatched ELF machines across workers.
 	x86Path := filepath.Join(dir, "x86")
 	armPath := filepath.Join(dir, "arm")
@@ -3599,21 +3641,20 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 
 	// 9. Parallel ingest cancellation paths: worker sees ctx.Err() on queued job and post-ingest firstErr!=nil under mu.
 	bigValidPath := filepath.Join(dir, "big-valid")
-	require.NoError(t, os.WriteFile(bigValidPath, bytes.Repeat([]byte("PAR_CANCEL_"), 512*1024), defaultFileMode))
+	require.NoError(t, os.WriteFile(bigValidPath, bytes.Repeat([]byte("PAR_CANCEL_"), 1024*1024), defaultFileMode))
 	smallValidPath := filepath.Join(dir, "small-valid")
 	require.NoError(t, os.WriteFile(smallValidPath, []byte("SMALL"), defaultFileMode))
 	parCancelOpts := opts
+	parCancelOpts.V3AvgChunkSize = V3MinAvgChunkSize
 	parCancelOpts.Variants = map[string]string{
-		"v1": filepath.Join(dir, "missing-v1"),
-		"v2": bigValidPath,
-		"v3": smallValidPath,
-		"v4": smallValidPath,
+		"v1": bigValidPath,
+		"v2": filepath.Join(dir, "missing-v2"),
 	}
 	parCancelOpts.VariantWorkerLimit = 2
-	for range 2 {
+	for range 3 {
 		_, _, err = ingestV3VariantsParallel(
 			&parCancelOpts,
-			[]string{"v1", "v2", "v3", "v4"},
+			[]string{"v1", "v2"},
 			NewMemoryBudgetWithCeiling(0, false),
 		)
 		require.ErrorIs(t, err, ErrVariantNotFound)

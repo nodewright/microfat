@@ -515,6 +515,27 @@ func ingestV3VariantWithClone(
 		v3ChunkVariantDataWithSpans(raw, probeImg, opts.V3AvgChunkSize, spans),
 		raw, execRanges, vMachine,
 	)
+	return ingestV3AlignedChunks(
+		normLevel, raw, probeImg, origSum, execRanges, vMachine,
+		chunks, didSplit, c, codecByte, resolvedLevel,
+		chunkScratch, mutateRawInPlace, cloneBlocks,
+	)
+}
+
+func ingestV3AlignedChunks(
+	normLevel string,
+	raw, probeImg []byte,
+	origSum [format.HashLen]byte,
+	execRanges []format.V3ExecRange,
+	vMachine uint16,
+	chunks []format.V3ExecRange,
+	didSplit bool,
+	c codec.Codec,
+	codecByte uint8,
+	resolvedLevel string,
+	chunkScratch *[]byte,
+	mutateRawInPlace, cloneBlocks bool,
+) (*v3IngestedVariant, error) {
 	if mutateRawInPlace && didSplit && len(execRanges) > 0 && vMachine != format.V3MachineNone {
 		if err := format.ApplyELFFilter(raw, execRanges, vMachine, false); err != nil {
 			return nil, fmt.Errorf("prepare filter probe for %s: %w", normLevel, err)
