@@ -115,6 +115,13 @@ line2"#;
 		assert.Len(t, toksBang, 1)
 		toksTick := tokenize(LangRust, []byte("`"), intern)
 		assert.Len(t, toksTick, 1)
+		toksShortHash := tokenize(LangRust, []byte("r##\"abc\"#"), intern)
+		assert.Len(t, toksShortHash, 1)
+		toksEscNL := tokenize(LangGo, []byte("\"a\\\nb\"\nlet"), intern)
+		require.Len(t, toksEscNL, 2)
+		assert.Equal(t, 3, toksEscNL[1].line)
+		toksUntermTick := tokenize(LangGo, []byte("var s = `unterminated"), intern)
+		assert.Len(t, toksUntermTick, 4)
 	})
 
 	t.Run("go_comments_raw_backtick_and_operators", func(t *testing.T) {
@@ -228,6 +235,12 @@ func TestCheckDetectsClonesAndRespectsFilters(t *testing.T) {
 	t.Run("empty_root_uses_cwd_and_normalize_and_sort", func(t *testing.T) {
 		t.Parallel()
 		const fileA = "a.rs"
+		cfg, err := normalizeConfig(Config{})
+		require.NoError(t, err)
+		assert.True(t, filepath.IsAbs(cfg.RootDir))
+		assert.Equal(t, DefaultMinLines, cfg.MinLines)
+		assert.Equal(t, DefaultMinTokens, cfg.MinTokens)
+
 		got := normalizeFinding(Finding{
 			Language:   LangRust,
 			FileA:      "b.rs",
@@ -264,5 +277,63 @@ func TestCheckDetectsClonesAndRespectsFilters(t *testing.T) {
 		assert.Equal(t, LangGo, findings[0].Language)
 		assert.Equal(t, fileA, findings[1].FileA)
 		assert.Equal(t, 25, findings[1].StartLineB)
+	})
+
+	t.Run("evaluate_pair_edge_cases", func(t *testing.T) {
+		t.Parallel()
+		const sampleFile = "pair.rs"
+		files := []sourceFile{{relPath: sampleFile, absPath: sampleFile}}
+		tokens := []flatToken{
+			{id: 1, fileIdx: 0, line: 1},
+			{id: 2, fileIdx: 0, line: 1},
+			{id: 3, fileIdx: 0, line: 1},
+			{id: 9, fileIdx: 0, line: 2},
+			{id: 1, fileIdx: 0, line: 3},
+			{id: 2, fileIdx: 0, line: 3},
+			{id: 3, fileIdx: 0, line: 3},
+			{id: 1, fileIdx: 0, line: 4},
+			{id: 2, fileIdx: 0, line: 4},
+			{id: 4, fileIdx: 0, line: 4},
+		}
+
+		// Swapped indices (i > j) still match when minLines is satisfied.
+		f, ok := evaluatePair(LangRust, files, tokens, 4, 0, 1, 3)
+		require.True(t, ok)
+		assert.Equal(t, 1, f.StartLineA)
+		assert.Equal(t, 3, f.StartLineB)
+
+		// Overlapping window rejected.
+		_, ok = evaluatePair(LangRust, files, tokens, 0, 2, 1, 3)
+		assert.False(t, ok)
+
+		// Hash-collision guard rejects mismatched tokens.
+		_, ok = evaluatePair(LangRust, files, tokens, 0, 7, 1, 3)
+		assert.False(t, ok)
+
+		// Enough matching tokens, too few distinct source lines.
+		_, ok = evaluatePair(LangRust, files, tokens, 0, 4, 2, 3)
+		assert.False(t, ok)
+	})
+
+	t.Run("unreadable_dir_and_file_error", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores chmod 0000 permissions")
+		}
+		dirRoot := t.TempDir()
+		unreadableDir := filepath.Join(dirRoot, "locked")
+		require.NoError(t, os.MkdirAll(unreadableDir, 0o700))
+		writeSource(t, dirRoot, "locked/a.rs", "fn a() {}\n")
+		require.NoError(t, os.Chmod(unreadableDir, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(unreadableDir, 0o700) })
+		_, err := Check(Config{RootDir: dirRoot})
+		require.Error(t, err)
+
+		fileRoot := t.TempDir()
+		unreadableFile := filepath.Join(fileRoot, "secret.rs")
+		require.NoError(t, os.WriteFile(unreadableFile, []byte("fn s() {}\n"), 0o000))
+		t.Cleanup(func() { _ = os.Chmod(unreadableFile, testFileMode) })
+		_, err = Check(Config{RootDir: fileRoot})
+		require.Error(t, err)
 	})
 }
