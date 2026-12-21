@@ -3,6 +3,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -34,7 +35,12 @@ func run() error {
 	maxProcs := flags.Int("maxprocs", 0, "set the running Go scheduler parallelism")
 	gcPercent := flags.Int("gc-percent", unsetGCPercent, "set the Go GC percentage (-1 disables its percentage trigger)")
 	resolveExe := flags.Bool("resolve-executable", false, "resolve and print verified outer executable status")
-	spawnChild := flags.String("spawn-child", "", "spawn a native child reporter with inherited environment")
+	dumpEnv := flags.Bool("dump-env", false, "print process environment entries as JSON")
+	snapshot := flags.Bool("snapshot", false, "print runtimeinfo snapshot as JSON")
+	spawnChild := flags.String("spawn-child", "", "spawn a native child reporter with inherited or cleaned environment")
+	cleanChildEnv := flags.Bool("clean-child-env", false, "strip internal MICROFAT_* telemetry via runtimeinfo.CleanChildEnv")
+	stripAutoTunedGoEnv := flags.Bool("strip-autotuned-go-env", false,
+		"with -clean-child-env, strip launcher-matched GOMEMLIMIT/GOMAXPROCS/GOGC")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		return err
 	}
@@ -47,9 +53,21 @@ func run() error {
 			return err
 		}
 	}
+	if (*cleanChildEnv || *stripAutoTunedGoEnv) && *spawnChild == "" {
+		return errors.New("-clean-child-env and -strip-autotuned-go-env require -spawn-child")
+	}
 	if *spawnChild != "" {
+		childArgs := flags.Args()
+		if len(childArgs) == 0 {
+			childArgs = []string{"-resolve-executable"}
+		}
 		// #nosec G204 -- test fixture spawns test-supplied reporter path
-		cmd := exec.Command(*spawnChild, "-resolve-executable")
+		cmd := exec.Command(*spawnChild, childArgs...)
+		if *cleanChildEnv || *stripAutoTunedGoEnv {
+			cmd.Env = runtimeinfo.CleanChildEnvWithOptions(os.Environ(), runtimeinfo.CleanChildEnvOptions{
+				StripAutoTunedGoEnv: *stripAutoTunedGoEnv,
+			})
+		}
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		return cmd.Run()
@@ -65,6 +83,9 @@ func run() error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(resp)
 	}
+	if *dumpEnv {
+		return json.NewEncoder(os.Stdout).Encode(os.Environ())
+	}
 	if *memoryLimit >= 0 {
 		debug.SetMemoryLimit(*memoryLimit)
 	}
@@ -73,6 +94,9 @@ func run() error {
 	}
 	if *gcPercent != unsetGCPercent {
 		debug.SetGCPercent(*gcPercent)
+	}
+	if *snapshot {
+		return json.NewEncoder(os.Stdout).Encode(runtimeinfo.Read())
 	}
 	return json.NewEncoder(os.Stdout).Encode(runtimeinfo.Read())
 }

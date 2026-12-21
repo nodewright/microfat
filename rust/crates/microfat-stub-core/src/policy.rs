@@ -86,6 +86,24 @@ pub fn runtime_autotune_enabled(autotune_raw: Option<&[u8]>, dry_run_raw: Option
     true
 }
 
+/// Resolves whether launcher telemetry metadata (`MICROFAT_*`) is exported into
+/// the payload's environment from `MICROFAT_EXPORT_META` (#728).
+///
+/// Returns `false` iff the ASCII-trimmed value is `"0"` or ASCII case-insensitive
+/// `"false"`, `"no"`, or `"off"`. Defaults to `true` when unset, empty, or any
+/// other value.
+#[inline]
+pub fn export_meta_enabled(export_meta_raw: Option<&[u8]>) -> bool {
+    !matches!(
+        export_meta_raw.map(trim_ascii_bytes),
+        Some(v)
+            if v == b"0"
+                || v.eq_ignore_ascii_case(b"false")
+                || v.eq_ignore_ascii_case(b"no")
+                || v.eq_ignore_ascii_case(b"off")
+    )
+}
+
 #[inline]
 pub fn page_aligned_retained_bytes(uncompressed_size: u64, is_memfd: bool) -> i64 {
     if !is_memfd {
@@ -323,6 +341,7 @@ mod tests {
         assert_eq!(env_key_of(b"A=B=C"), b"A");
         assert_eq!(env_key_of(b"NOEQUALS"), b"NOEQUALS");
         assert!(!is_microfat_internal_env(b"MICROFAT_EXEC_MODE"));
+        assert!(!is_microfat_internal_env(b"MICROFAT_EXPORT_META"));
         assert!(!is_microfat_internal_env(b"MICROFAT_V3_WORKERS"));
         assert!(!is_microfat_internal_env(b"PATH"));
         assert!(is_microfat_internal_env(b"MICROFAT_DISPATCH_MODE"));
@@ -336,6 +355,32 @@ mod tests {
         assert!(!is_noexec_mount_flags(0x1, 0x8));
         assert!(is_unsafe_cache_mode_bits(0o777, 0o022));
         assert!(!is_unsafe_cache_mode_bits(0o700, 0o022));
+    }
+
+    #[test]
+    fn export_meta_enabled_contracts() {
+        assert!(export_meta_enabled(None));
+        assert!(export_meta_enabled(Some(b"")));
+        assert!(export_meta_enabled(Some(b"   \t ")));
+        assert!(export_meta_enabled(Some(b"1")));
+        assert!(export_meta_enabled(Some(b" 1 ")));
+        assert!(export_meta_enabled(Some(b"true")));
+        assert!(export_meta_enabled(Some(b"TRUE")));
+        assert!(export_meta_enabled(Some(b"yes")));
+        assert!(export_meta_enabled(Some(b"on")));
+        assert!(export_meta_enabled(Some(b"other")));
+
+        assert!(!export_meta_enabled(Some(b"0")));
+        assert!(!export_meta_enabled(Some(b" 0\n")));
+        assert!(!export_meta_enabled(Some(b"false")));
+        assert!(!export_meta_enabled(Some(b"FaLsE")));
+        assert!(!export_meta_enabled(Some(b" false ")));
+        assert!(!export_meta_enabled(Some(b"no")));
+        assert!(!export_meta_enabled(Some(b"NO")));
+        assert!(!export_meta_enabled(Some(b"\tno ")));
+        assert!(!export_meta_enabled(Some(b"off")));
+        assert!(!export_meta_enabled(Some(b"Off")));
+        assert!(!export_meta_enabled(Some(b" OFF ")));
     }
 
     #[test]
@@ -483,13 +528,30 @@ mod kani_proofs {
         kani::cover!(diag == DiagMode::Off);
         kani::cover!(diag == DiagMode::Debug);
         kani::cover!(diag == DiagMode::Json);
+
+        let export_meta = export_meta_enabled(opt);
+        kani::cover!(export_meta);
+        kani::cover!(!export_meta);
+        match opt {
+            None => assert!(export_meta),
+            Some(raw) => {
+                let trimmed = trim_ascii_bytes(raw);
+                let expected_false = trimmed == b"0"
+                    || trimmed.eq_ignore_ascii_case(b"false")
+                    || trimmed.eq_ignore_ascii_case(b"no")
+                    || trimmed.eq_ignore_ascii_case(b"off");
+                assert_eq!(export_meta, !expected_false);
+            }
+        }
     }
 
     #[kani::proof]
     #[kani::unwind(26)]
     fn verify_internal_env_scrubber_preserves_exec_mode() {
-        // `#516`: caller MICROFAT_EXEC_MODE must never be classified as an internal stripped key.
+        // `#516` & `#728`: caller MICROFAT_EXEC_MODE and MICROFAT_EXPORT_META must never
+        // be classified as internal stripped keys.
         assert!(!is_microfat_internal_env(b"MICROFAT_EXEC_MODE"));
+        assert!(!is_microfat_internal_env(b"MICROFAT_EXPORT_META"));
         assert!(is_microfat_internal_env(b"MICROFAT_DISPATCH_MODE"));
 
         let buf: [u8; 24] = kani::any();
@@ -500,6 +562,7 @@ mod kani_proofs {
         if is_microfat_internal_env(key) {
             assert!(key.starts_with(b"MICROFAT_"));
             assert!(key != b"MICROFAT_EXEC_MODE");
+            assert!(key != b"MICROFAT_EXPORT_META");
         }
     }
 

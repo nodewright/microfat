@@ -11,8 +11,8 @@ use microfat_stub_core::cgroup::{
 };
 use microfat_stub_core::microarch::{highest_arm64_level_str, HostCaps, SelectionPolicy};
 use microfat_stub_core::policy::{
-    encode_hex_sha256, env_key_of, format_u64_decimal, is_microfat_internal_env,
-    resolve_selection_policy_bounds, runtime_autotune_enabled,
+    encode_hex_sha256, env_key_of, export_meta_enabled, format_u64_decimal,
+    is_microfat_internal_env, resolve_selection_policy_bounds, runtime_autotune_enabled,
 };
 
 use crate::cgroup_linux::CgroupLimits;
@@ -199,34 +199,38 @@ fn build_runtime_exec_env_from(
     let has_gomemlimit = ambient_gomemlimit.is_some();
     let has_gomaxprocs = ambient.iter().any(|e| env_key_of(e) == b"GOMAXPROCS");
     let has_gogc = ambient.iter().any(|e| env_key_of(e) == b"GOGC");
+    let export_meta = export_meta_enabled(lookup_ambient(ambient, b"MICROFAT_EXPORT_META"));
 
-    let sha_hex = encode_hex_sha256(&variant.sha256);
-    let mut size_buf = [0u8; 24];
-    let size_bytes = format_u64_decimal(variant.uncompressed_size, &mut size_buf);
+    let mut owned_vals: Vec<(&[u8], Vec<u8>)> =
+        Vec::with_capacity(if export_meta { 21 } else { 3 });
+    if export_meta {
+        let sha_hex = encode_hex_sha256(&variant.sha256);
+        let mut size_buf = [0u8; 24];
+        let size_bytes = format_u64_decimal(variant.uncompressed_size, &mut size_buf);
 
-    let arch_bytes = host.expected_arch_bytes();
-    let mut host_lvl_buf = [0u8; 8];
-    let host_lvl_bytes: &[u8] = match host {
-        HostCaps::Amd64(r) => {
-            host_lvl_buf[0] = b'v';
-            host_lvl_buf[1] = b'0' + core::cmp::min(r, 9);
-            &host_lvl_buf[..2]
-        }
-        HostCaps::Arm64(mask) => highest_arm64_level_str(mask).as_bytes(),
-    };
+        let arch_bytes = host.expected_arch_bytes();
+        let mut host_lvl_buf = [0u8; 8];
+        let host_lvl_bytes: &[u8] = match host {
+            HostCaps::Amd64(r) => {
+                host_lvl_buf[0] = b'v';
+                host_lvl_buf[1] = b'0' + core::cmp::min(r, 9);
+                &host_lvl_buf[..2]
+            }
+            HostCaps::Arm64(mask) => highest_arm64_level_str(mask).as_bytes(),
+        };
 
-    let mut owned_vals: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(21);
-    owned_vals.push((b"MICROFAT_ORIGINAL_EXE", original_exe.to_vec()));
-    owned_vals.push((b"MICROFAT_SELECTED_VARIANT", variant.level.to_vec()));
-    owned_vals.push((b"MICROFAT_HOST_ARCH", arch_bytes.to_vec()));
-    owned_vals.push((b"MICROFAT_HOST_LEVEL", host_lvl_bytes.to_vec()));
-    owned_vals.push((b"MICROFAT_DISPATCH_MODE", exec_mode_str.to_vec()));
-    owned_vals.push((b"MICROFAT_SELECTED_SHA256", sha_hex.to_vec()));
-    owned_vals.push((b"MICROFAT_SELECTED_SIZE", size_bytes.to_vec()));
-    if let Some(pa) = policy_applied {
-        owned_vals.push((b"MICROFAT_POLICY_APPLIED", pa.as_bytes().to_vec()));
-        if let Some(or_bytes) = override_reason {
-            owned_vals.push((b"MICROFAT_OVERRIDE_REASON", or_bytes.to_vec()));
+        owned_vals.push((b"MICROFAT_ORIGINAL_EXE", original_exe.to_vec()));
+        owned_vals.push((b"MICROFAT_SELECTED_VARIANT", variant.level.to_vec()));
+        owned_vals.push((b"MICROFAT_HOST_ARCH", arch_bytes.to_vec()));
+        owned_vals.push((b"MICROFAT_HOST_LEVEL", host_lvl_bytes.to_vec()));
+        owned_vals.push((b"MICROFAT_DISPATCH_MODE", exec_mode_str.to_vec()));
+        owned_vals.push((b"MICROFAT_SELECTED_SHA256", sha_hex.to_vec()));
+        owned_vals.push((b"MICROFAT_SELECTED_SIZE", size_bytes.to_vec()));
+        if let Some(pa) = policy_applied {
+            owned_vals.push((b"MICROFAT_POLICY_APPLIED", pa.as_bytes().to_vec()));
+            if let Some(or_bytes) = override_reason {
+                owned_vals.push((b"MICROFAT_OVERRIDE_REASON", or_bytes.to_vec()));
+            }
         }
     }
 
@@ -236,14 +240,16 @@ fn build_runtime_exec_env_from(
     );
 
     if let Some(lim) = limits {
-        let mut ver_buf = [0u8; 24];
-        owned_vals.push((
-            b"MICROFAT_CGROUP_VERSION",
-            format_u64_decimal(lim.version as u64, &mut ver_buf).to_vec(),
-        ));
+        if export_meta {
+            let mut ver_buf = [0u8; 24];
+            owned_vals.push((
+                b"MICROFAT_CGROUP_VERSION",
+                format_u64_decimal(lim.version as u64, &mut ver_buf).to_vec(),
+            ));
+        }
 
         let gc_profile = parse_gc_profile(lookup_ambient(ambient, b"MICROFAT_GC_PROFILE"));
-        if gc_profile != GcProfile::Default {
+        if export_meta && gc_profile != GcProfile::Default {
             owned_vals.push((
                 b"MICROFAT_CGROUP_GC_PROFILE",
                 gc_profile.as_str().as_bytes().to_vec(),
@@ -254,33 +260,37 @@ fn build_runtime_exec_env_from(
             .and_then(parse_ratio_bps)
             .unwrap_or_else(|| profile_default_ratio_bps(gc_profile));
 
-        if let Some(mem_max) = lim.memory_limit {
-            if mem_max >= 0 {
-                let mut lim_buf = [0u8; 24];
-                owned_vals.push((
-                    b"MICROFAT_CGROUP_LIMIT_BYTES",
-                    format_u64_decimal(mem_max as u64, &mut lim_buf).to_vec(),
-                ));
+        if export_meta {
+            if let Some(mem_max) = lim.memory_limit {
+                if mem_max >= 0 {
+                    let mut lim_buf = [0u8; 24];
+                    owned_vals.push((
+                        b"MICROFAT_CGROUP_LIMIT_BYTES",
+                        format_u64_decimal(mem_max as u64, &mut lim_buf).to_vec(),
+                    ));
+                }
             }
-        }
-        if let Some(mem_high) = lim.memory_high {
-            if mem_high >= 0 {
-                let mut high_buf = [0u8; 24];
-                owned_vals.push((
-                    b"MICROFAT_CGROUP_HIGH_BYTES",
-                    format_u64_decimal(mem_high as u64, &mut high_buf).to_vec(),
-                ));
+            if let Some(mem_high) = lim.memory_high {
+                if mem_high >= 0 {
+                    let mut high_buf = [0u8; 24];
+                    owned_vals.push((
+                        b"MICROFAT_CGROUP_HIGH_BYTES",
+                        format_u64_decimal(mem_high as u64, &mut high_buf).to_vec(),
+                    ));
+                }
             }
         }
 
         let mut computed_gomemlimit: Option<i64> = None;
         if let Some(ceiling) = lim.effective_memory_limit {
             if ceiling >= 0 {
-                let mut eff_buf = [0u8; 24];
-                owned_vals.push((
-                    b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES",
-                    format_u64_decimal(ceiling as u64, &mut eff_buf).to_vec(),
-                ));
+                if export_meta {
+                    let mut eff_buf = [0u8; 24];
+                    owned_vals.push((
+                        b"MICROFAT_CGROUP_EFFECTIVE_LIMIT_BYTES",
+                        format_u64_decimal(ceiling as u64, &mut eff_buf).to_vec(),
+                    ));
+                }
                 if ceiling < UNLIMITED_CGROUP_V1_THRESHOLD {
                     let retained = page_aligned_retained_bytes(
                         variant.uncompressed_size,
@@ -296,12 +306,16 @@ fn build_runtime_exec_env_from(
                         let mut val = Vec::with_capacity(dec.len() + 1);
                         val.extend_from_slice(dec);
                         val.push(b'B');
-                        owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
+                        if export_meta {
+                            owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", val.clone()));
+                        }
                         if autotune && !has_gomemlimit {
                             owned_vals.push((b"GOMEMLIMIT", val));
                         }
                     } else {
-                        owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", b"0B".to_vec()));
+                        if export_meta {
+                            owned_vals.push((b"MICROFAT_CGROUP_GOMEMLIMIT", b"0B".to_vec()));
+                        }
                         if autotune && !has_gomemlimit {
                             owned_vals.push((b"GOMEMLIMIT", b"0B".to_vec()));
                         }
@@ -310,7 +324,7 @@ fn build_runtime_exec_env_from(
             }
         }
 
-        if lim.quota_us > 0 && lim.period_us > 0 {
+        if export_meta && lim.quota_us > 0 && lim.period_us > 0 {
             owned_vals.push((
                 b"MICROFAT_CGROUP_CPUS",
                 format_quota_2dec(lim.quota_us, lim.period_us),
@@ -322,7 +336,9 @@ fn build_runtime_exec_env_from(
             if let Some(cpus) = compute_gomaxprocs(lim.quota_us, lim.period_us) {
                 let mut cpu_buf = [0u8; 24];
                 let val = format_u64_decimal(cpus as u64, &mut cpu_buf).to_vec();
-                owned_vals.push((b"MICROFAT_CGROUP_GOMAXPROCS", val.clone()));
+                if export_meta {
+                    owned_vals.push((b"MICROFAT_CGROUP_GOMAXPROCS", val.clone()));
+                }
                 if autotune && !has_gomaxprocs {
                     owned_vals.push((b"GOMAXPROCS", val));
                 }
@@ -339,19 +355,23 @@ fn build_runtime_exec_env_from(
             GogcOutcome::Value(g) => {
                 let mut g_buf = [0u8; 24];
                 let g_val = format_u64_decimal(g as u64, &mut g_buf).to_vec();
-                owned_vals.push((b"MICROFAT_CGROUP_GOGC", g_val.clone()));
+                if export_meta {
+                    owned_vals.push((b"MICROFAT_CGROUP_GOGC", g_val.clone()));
+                }
                 if autotune && !has_gogc {
                     owned_vals.push((b"GOGC", g_val));
                 }
             }
             GogcOutcome::Off => {
-                owned_vals.push((b"MICROFAT_CGROUP_GOGC", b"off".to_vec()));
+                if export_meta {
+                    owned_vals.push((b"MICROFAT_CGROUP_GOGC", b"off".to_vec()));
+                }
                 if autotune && !has_gogc {
                     owned_vals.push((b"GOGC", b"off".to_vec()));
                 }
             }
             GogcOutcome::SkippedBatchNoLimit => {
-                if !has_gogc {
+                if export_meta && !has_gogc {
                     owned_vals.push((
                         b"MICROFAT_CGROUP_GOGC_SKIPPED_REASON",
                         b"batch_etl GOGC tuning skipped (no finite effective memory ceiling)"
@@ -772,6 +792,157 @@ mod tests {
         assert_eq!(
             env_val_of(&threshold_memfd_env, b"MICROFAT_CGROUP_GOMEMLIMIT"),
             None
+        );
+    }
+
+    #[test]
+    fn export_meta_opt_out_suppresses_telemetry_scrubs_stale_and_retains_autotune() {
+        let variant = DispatchVariant {
+            level: b"v3",
+            sha256: [0xbb; 32],
+            uncompressed_size: 16 * 1024 * 1024,
+        };
+        let lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: Some(256 * 1024 * 1024),
+            effective_memory_limit: Some(256 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+
+        for opt_out in [
+            b"MICROFAT_EXPORT_META=0".as_slice(),
+            b"MICROFAT_EXPORT_META=false",
+            b"MICROFAT_EXPORT_META=NO",
+            b"MICROFAT_EXPORT_META= off ",
+        ] {
+            let ambient: &[&[u8]] = &[
+                b"PATH=/usr/bin",
+                opt_out,
+                b"MICROFAT_EXEC_MODE=cache",
+                b"MICROFAT_CPU_POLICY=static",
+                b"MICROFAT_GC_PROFILE=batch_etl",
+                b"MICROFAT_ORIGINAL_EXE=/stale/parent",
+                b"MICROFAT_SELECTED_VARIANT=v1",
+                b"MICROFAT_DISPATCH_MODE=memfd",
+                b"MICROFAT_POLICY_APPLIED=spoofed",
+                b"MICROFAT_OVERRIDE_REASON=spoofed",
+                b"MICROFAT_CGROUP_GOMEMLIMIT=1B",
+                b"MICROFAT_CGROUP_GOGC=999",
+                b"MICROFAT_CGROUP_GC_PROFILE=adaptive",
+            ];
+            let env = build_runtime_exec_env_from(
+                ambient,
+                b"/app.fat",
+                HostCaps::Amd64(3),
+                &variant,
+                b"cache",
+                Some("max_level"),
+                Some(b"MICROFAT_MAX_LEVEL=v3"),
+                Some(lim),
+            );
+
+            for line in &env {
+                let raw = line.strip_suffix(b"\0").unwrap_or(line.as_slice());
+                let key = env_key_of(raw);
+                assert!(
+                    !is_microfat_internal_env(key),
+                    "internal telemetry key leaked under {}: {:?}",
+                    core::str::from_utf8(opt_out).unwrap_or(""),
+                    core::str::from_utf8(raw)
+                );
+            }
+            assert_eq!(env_val_of(&env, b"PATH"), Some(b"/usr/bin".as_slice()));
+            assert_eq!(
+                env_val_of(&env, b"MICROFAT_EXEC_MODE"),
+                Some(b"cache".as_slice())
+            );
+            assert!(env_val_of(&env, b"MICROFAT_EXPORT_META").is_some());
+            assert_eq!(
+                env_val_of(&env, b"MICROFAT_CPU_POLICY"),
+                Some(b"static".as_slice())
+            );
+            assert_eq!(
+                env_val_of(&env, b"MICROFAT_GC_PROFILE"),
+                Some(b"batch_etl".as_slice())
+            );
+            assert_eq!(
+                env_val_of(&env, b"GOMEMLIMIT"),
+                Some(b"201326592B".as_slice())
+            );
+            assert_eq!(env_val_of(&env, b"GOMAXPROCS"), Some(b"2".as_slice()));
+            assert_eq!(env_val_of(&env, b"GOGC"), Some(b"off".as_slice()));
+        }
+
+        // Combined MICROFAT_EXPORT_META=0 + MICROFAT_AUTOTUNE=0 suppresses both telemetry and Go autotune.
+        let both_off = build_runtime_exec_env_from(
+            &[
+                b"MICROFAT_EXPORT_META=0",
+                b"MICROFAT_AUTOTUNE=0",
+                b"MICROFAT_CPU_POLICY=static",
+                b"MICROFAT_GC_PROFILE=batch_etl",
+            ],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim),
+        );
+        assert_eq!(env_val_of(&both_off, b"MICROFAT_ORIGINAL_EXE"), None);
+        assert_eq!(env_val_of(&both_off, b"GOMEMLIMIT"), None);
+        assert_eq!(env_val_of(&both_off, b"GOMAXPROCS"), None);
+        assert_eq!(env_val_of(&both_off, b"GOGC"), None);
+
+        // Skipped batch_etl reason is also suppressed when MICROFAT_EXPORT_META=0.
+        let skipped_off = build_runtime_exec_env_from(
+            &[b"MICROFAT_EXPORT_META=0", b"MICROFAT_GC_PROFILE=batch_etl"],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(CgroupLimits {
+                version: 2,
+                memory_limit: None,
+                memory_high: None,
+                effective_memory_limit: None,
+                live_memfd_ceiling: None,
+                quota_us: 0,
+                period_us: 0,
+            }),
+        );
+        assert_eq!(
+            env_val_of(&skipped_off, b"MICROFAT_CGROUP_GOGC_SKIPPED_REASON"),
+            None
+        );
+
+        // MICROFAT_EXPORT_META=1 exports telemetry identically to default.
+        let opt_in = build_runtime_exec_env_from(
+            &[b"MICROFAT_EXPORT_META=1", b"MICROFAT_GC_PROFILE=batch_etl"],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim),
+        );
+        assert_eq!(
+            env_val_of(&opt_in, b"MICROFAT_ORIGINAL_EXE"),
+            Some(b"/app.fat".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&opt_in, b"MICROFAT_CGROUP_GC_PROFILE"),
+            Some(b"batch_etl".as_slice())
+        );
+        assert_eq!(
+            env_val_of(&opt_in, b"MICROFAT_EXPORT_META"),
+            Some(b"1".as_slice())
         );
     }
 }

@@ -12,6 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,13 +24,18 @@ import (
 )
 
 const (
-	runtimeInfoReporterPkg = "../../runtimeinfo/testdata/reporter"
-	runtimeInfoARM64Base   = "GOARM64=v8.0"
-	runtimeInfoMemory      = uint64(384 << 20)
-	runtimeInfoMaxProcs    = uint64(2)
-	runtimeInfoGCPercent   = uint64(75)
-	runtimeInfoNewMemory   = uint64(128 << 20)
-	runtimeInfoNewMaxProcs = uint64(3)
+	runtimeInfoReporterPkg   = "../../runtimeinfo/testdata/reporter"
+	runtimeInfoARM64Base     = "GOARM64=v8.0"
+	runtimeInfoMemory        = uint64(384 << 20)
+	runtimeInfoMaxProcs      = uint64(2)
+	runtimeInfoGCPercent     = uint64(75)
+	runtimeInfoNewMemory     = uint64(128 << 20)
+	runtimeInfoNewMaxProcs   = uint64(3)
+	runtimeInfoTelemetryKeys = 19
+	runtimeInfoTimeout       = 10 * time.Second
+	runtimeInfoEnvGOMEMLIMIT = "GOMEMLIMIT"
+	runtimeInfoEnvGOMAXPROCS = "GOMAXPROCS"
+	runtimeInfoEnvGOGC       = "GOGC"
 )
 
 func runtimeInfoProducts(t *testing.T) (string, map[string]string) {
@@ -447,5 +455,343 @@ func TestRuntimeInfoCgroupHighAndMaxTelemetry(t *testing.T) {
 				assert.NotEqual(t, int64(99999), snap.Launcher.Cgroup.MemoryHighBytes.Value)
 			}
 		})
+	}
+}
+
+func runReporterRaw(t *testing.T, path string, env []string, args ...string) (string, string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), runtimeInfoTimeout)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	err := runFixtureCommand(func() *exec.Cmd {
+		cmd := exec.CommandContext(ctx, path, args...)
+		cmd.Env = env
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		return cmd
+	})
+	require.NoError(t, ctx.Err(), "reporter blocked: %s", stderr.String())
+	require.NoError(t, err, "reporter failed: %s", stderr.String())
+	return stdout.String(), stderr.String()
+}
+
+func runDumpEnvReporter(t *testing.T, path string, env []string, args ...string) ([]string, map[string]string, string) {
+	t.Helper()
+	stdout, stderr := runReporterRaw(t, path, env, args...)
+	var entries []string
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries), "env dump output: %s", stdout)
+	parsed := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		if _, exists := parsed[key]; !exists {
+			parsed[key] = val
+		}
+	}
+	return entries, parsed, stderr
+}
+
+func parseRustInternalEnvKeys(t *testing.T, policyPath string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(policyPath)
+	require.NoError(t, err, "reading %s", policyPath)
+	src := string(raw)
+	const fnSig = "pub fn is_microfat_internal_env("
+	idx := strings.Index(src, fnSig)
+	require.NotEqual(t, -1, idx, "missing %s in %s", fnSig, policyPath)
+	bodyStart := strings.Index(src[idx:], "{")
+	require.NotEqual(t, -1, bodyStart, "missing opening brace for is_microfat_internal_env")
+	bodyStart += idx
+
+	depth := 0
+	bodyEnd := -1
+	for i := bodyStart; i < len(src); i++ {
+		switch src[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				bodyEnd = i
+			}
+		}
+		if bodyEnd != -1 {
+			break
+		}
+	}
+	require.NotEqual(t, -1, bodyEnd, "unterminated is_microfat_internal_env body")
+	body := src[bodyStart : bodyEnd+1]
+
+	re := regexp.MustCompile(`b"(MICROFAT_[A-Z0-9_]+)"`)
+	matches := re.FindAllStringSubmatch(body, -1)
+	seen := make(map[string]struct{}, len(matches))
+	keys := make([]string, 0, len(matches))
+	for _, m := range matches {
+		key := m[1]
+		if _, dup := seen[key]; dup {
+			t.Fatalf("duplicate key %q in Rust is_microfat_internal_env", key)
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func parseFormatEnvConstants(t *testing.T, formatPath string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(formatPath)
+	require.NoError(t, err, "reading %s", formatPath)
+	re := regexp.MustCompile(`Env[A-Za-z0-9_]+\s*=\s*"(MICROFAT_[A-Z0-9_]+)"`)
+	matches := re.FindAllStringSubmatch(string(raw), -1)
+	seen := make(map[string]struct{}, len(matches))
+	keys := make([]string, 0, len(matches))
+	for _, m := range matches {
+		key := m[1]
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func assertLauncherTelemetryMissing(t *testing.T, launcher runtimeinfo.LauncherHints) {
+	t.Helper()
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.SelectedVariant.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.HostArch.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.HostLevel.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.DispatchMode.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.SelectedSHA256.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.SelectedSizeBytes.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.OriginalExecutable.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.PolicyApplied.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.OverrideReason.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.Version.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.MemoryLimitBytes.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.MemoryHighBytes.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.EffectiveMemoryLimitBytes.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.CPUQuota.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.RecommendedGOMEMLIMIT.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.RecommendedGOMAXPROCS.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.RecommendedGOGC.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.GCProfile.Status)
+	assert.Equal(t, runtimeinfo.StatusMissing, launcher.Cgroup.GOGCSkippedReason.Status)
+}
+
+func TestRuntimeInfoCrossLanguageEnvParity(t *testing.T) {
+	t.Parallel()
+	rustKeys := parseRustInternalEnvKeys(t, filepath.Join("..", "..", "rust", "crates", "microfat-stub-core", "src", "policy.rs"))
+	require.Len(t, rustKeys, runtimeInfoTelemetryKeys)
+
+	formatKeys := parseFormatEnvConstants(t, filepath.Join("..", "..", "internal", "format", "format.go"))
+	require.NotEmpty(t, formatKeys)
+
+	extraPreserved := []string{
+		"MICROFAT_PPROF_CPU",
+		"MICROFAT_BENCH_FORTIO",
+		"MICROFAT_USER_CUSTOM",
+		"PATH",
+		runtimeInfoEnvGOMEMLIMIT,
+		runtimeInfoEnvGOMAXPROCS,
+		runtimeInfoEnvGOGC,
+	}
+
+	seen := make(map[string]struct{}, len(rustKeys)+len(formatKeys)+len(extraPreserved))
+	var inputEnv []string
+	addKey := func(key string) {
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		inputEnv = append(inputEnv, key+"=parity-value")
+	}
+	for _, k := range rustKeys {
+		addKey(k)
+	}
+	for _, k := range formatKeys {
+		addKey(k)
+	}
+	for _, k := range extraPreserved {
+		addKey(k)
+	}
+
+	cleaned := runtimeinfo.CleanChildEnv(inputEnv)
+	keptSet := make(map[string]struct{}, len(cleaned))
+	for _, entry := range cleaned {
+		key, _, ok := strings.Cut(entry, "=")
+		require.True(t, ok)
+		keptSet[key] = struct{}{}
+	}
+
+	var strippedKeys []string
+	for key := range seen {
+		if _, kept := keptSet[key]; !kept {
+			strippedKeys = append(strippedKeys, key)
+		}
+	}
+	slices.Sort(strippedKeys)
+	require.Equal(t, rustKeys, strippedKeys, "runtimeinfo.CleanChildEnv must match Rust is_microfat_internal_env 1-for-1")
+
+	for _, mustKeep := range []string{
+		"MICROFAT_EXEC_MODE",
+		"MICROFAT_EXPORT_META",
+		"MICROFAT_AUTOTUNE",
+		"MICROFAT_CACHE_DIR",
+		"MICROFAT_USER_CUSTOM",
+		runtimeInfoEnvGOMEMLIMIT,
+		runtimeInfoEnvGOMAXPROCS,
+		runtimeInfoEnvGOGC,
+	} {
+		_, ok := keptSet[mustKeep]
+		assert.True(t, ok, "expected %s to be preserved by CleanChildEnv", mustKeep)
+	}
+}
+
+func TestRuntimeInfoCleanChildEnvAndExportMeta(t *testing.T) {
+	t.Parallel()
+	reporter, fat := runtimeInfoProducts(t)
+	rustTelemetryKeys := parseRustInternalEnvKeys(
+		t, filepath.Join("..", "..", "rust", "crates", "microfat-stub-core", "src", "policy.rs"),
+	)
+	require.Len(t, rustTelemetryKeys, runtimeInfoTelemetryKeys)
+
+	const (
+		recMemLimit = "173895680B"
+		opMemLimit  = "512MiB"
+		recMaxProcs = "2"
+		gcProfile   = "latency_critical"
+		gcVal       = "75"
+		customVal   = "keep-me"
+		exportMeta1 = "1"
+	)
+
+	for _, profile := range []string{launcherFullProfile, launcherMinimalProfile} {
+		for _, mode := range []string{execModeMemfd, execModeCache} {
+			prefix := profile + "/" + mode
+
+			t.Run(prefix+"/CleanChildEnvDefault", func(t *testing.T) {
+				t.Parallel()
+				cacheDir := filepath.Join(t.TempDir(), "cache")
+				env := stubInfoProcessEnvironment(cacheDir,
+					"MICROFAT_EXEC_MODE="+mode,
+					"MICROFAT_EXPORT_META="+exportMeta1,
+					"MICROFAT_GC_PROFILE="+gcProfile,
+					"MICROFAT_POLICY=safe_avx512",
+					"MICROFAT_USER_CUSTOM="+customVal,
+				)
+
+				// Confirm baseline parent sees stub-emitted cgroup telemetry when cgroup is active.
+				parentSnap := runRuntimeInfoReporter(t, fat[profile], env)
+				hasCgroupGOGC := parentSnap.Launcher.Cgroup.RecommendedGOGC.Status == runtimeinfo.StatusPresent
+
+				_, childEnv, _ := runDumpEnvReporter(t, fat[profile], env,
+					"-set-env", "MICROFAT_CGROUP_GOMEMLIMIT="+recMemLimit,
+					"-set-env", "GOMEMLIMIT="+recMemLimit,
+					"-set-env", "MICROFAT_CGROUP_GOMAXPROCS="+recMaxProcs,
+					"-set-env", "GOMAXPROCS="+recMaxProcs,
+					"-clean-child-env",
+					"-spawn-child", reporter,
+					"--", "-dump-env",
+				)
+				for _, k := range rustTelemetryKeys {
+					_, exists := childEnv[k]
+					assert.False(t, exists, "CleanChildEnv leaked %s into child env", k)
+				}
+				assert.Equal(t, mode, childEnv["MICROFAT_EXEC_MODE"])
+				assert.Equal(t, exportMeta1, childEnv["MICROFAT_EXPORT_META"])
+				assert.Equal(t, gcProfile, childEnv["MICROFAT_GC_PROFILE"])
+				assert.Equal(t, customVal, childEnv["MICROFAT_USER_CUSTOM"])
+				assert.Equal(t, recMemLimit, childEnv[runtimeInfoEnvGOMEMLIMIT])
+				assert.Equal(t, recMaxProcs, childEnv[runtimeInfoEnvGOMAXPROCS])
+				if hasCgroupGOGC {
+					assert.Equal(t, gcVal, childEnv[runtimeInfoEnvGOGC])
+				}
+
+				snapOut, _ := runReporterRaw(t, fat[profile], env,
+					"-clean-child-env", "-spawn-child", reporter, "--", "-snapshot",
+				)
+				var childSnap runtimeinfo.Snapshot
+				require.NoError(t, json.Unmarshal([]byte(snapOut), &childSnap))
+				assertLauncherTelemetryMissing(t, childSnap.Launcher)
+				assertRuntimeInfoField(t, childSnap.Launcher.ExecMode, mode)
+				assertRuntimeInfoField(t, childSnap.Configured.ExecMode, mode)
+			})
+
+			t.Run(prefix+"/StripAutoTunedGoEnv", func(t *testing.T) {
+				t.Parallel()
+				cacheDir := filepath.Join(t.TempDir(), "cache")
+				env := stubInfoProcessEnvironment(cacheDir,
+					"MICROFAT_EXEC_MODE="+mode,
+					"MICROFAT_EXPORT_META="+exportMeta1,
+					"MICROFAT_GC_PROFILE="+gcProfile,
+					"MICROFAT_USER_CUSTOM="+customVal,
+				)
+
+				// Case A: launcher-matched GOMEMLIMIT, GOMAXPROCS, and stub-emitted GOGC are all stripped.
+				_, matchedEnv, _ := runDumpEnvReporter(t, fat[profile], env,
+					"-set-env", "MICROFAT_CGROUP_GOMEMLIMIT="+recMemLimit,
+					"-set-env", "GOMEMLIMIT="+recMemLimit,
+					"-set-env", "MICROFAT_CGROUP_GOMAXPROCS="+recMaxProcs,
+					"-set-env", "GOMAXPROCS="+recMaxProcs,
+					"-clean-child-env",
+					"-strip-autotuned-go-env",
+					"-spawn-child", reporter,
+					"--", "-dump-env",
+				)
+				for _, k := range rustTelemetryKeys {
+					_, exists := matchedEnv[k]
+					assert.False(t, exists, "StripAutoTunedGoEnv leaked %s", k)
+				}
+				assert.NotContains(t, matchedEnv, runtimeInfoEnvGOMEMLIMIT)
+				assert.NotContains(t, matchedEnv, runtimeInfoEnvGOMAXPROCS)
+				assert.NotContains(t, matchedEnv, runtimeInfoEnvGOGC)
+				assert.Equal(t, mode, matchedEnv["MICROFAT_EXEC_MODE"])
+				assert.Equal(t, exportMeta1, matchedEnv["MICROFAT_EXPORT_META"])
+				assert.Equal(t, customVal, matchedEnv["MICROFAT_USER_CUSTOM"])
+
+				// Case B: explicit operator GOMEMLIMIT override survives while matched GOMAXPROCS/GOGC are stripped.
+				overrideEnv := append(slices.Clone(env), "GOMEMLIMIT="+opMemLimit)
+				_, preservedEnv, _ := runDumpEnvReporter(t, fat[profile], overrideEnv,
+					"-set-env", "MICROFAT_CGROUP_GOMEMLIMIT="+recMemLimit,
+					"-set-env", "MICROFAT_CGROUP_GOMAXPROCS="+recMaxProcs,
+					"-set-env", "GOMAXPROCS="+recMaxProcs,
+					"-clean-child-env",
+					"-strip-autotuned-go-env",
+					"-spawn-child", reporter,
+					"--", "-dump-env",
+				)
+				for _, k := range rustTelemetryKeys {
+					_, exists := preservedEnv[k]
+					assert.False(t, exists, "StripAutoTunedGoEnv leaked %s", k)
+				}
+				assert.Equal(t, opMemLimit, preservedEnv[runtimeInfoEnvGOMEMLIMIT])
+				assert.NotContains(t, preservedEnv, runtimeInfoEnvGOMAXPROCS)
+				assert.NotContains(t, preservedEnv, runtimeInfoEnvGOGC)
+				assert.Equal(t, mode, preservedEnv["MICROFAT_EXEC_MODE"])
+				assert.Equal(t, exportMeta1, preservedEnv["MICROFAT_EXPORT_META"])
+			})
+
+			t.Run(prefix+"/ExportMetaDisabled", func(t *testing.T) {
+				t.Parallel()
+				cacheDir := filepath.Join(t.TempDir(), "cache")
+				env := stubInfoProcessEnvironment(cacheDir,
+					"MICROFAT_EXEC_MODE="+mode,
+					"MICROFAT_EXPORT_META=0",
+					"MICROFAT_GC_PROFILE="+gcProfile,
+				)
+				snap := runRuntimeInfoReporter(t, fat[profile], env)
+				assertLauncherTelemetryMissing(t, snap.Launcher)
+				assertRuntimeInfoField(t, snap.Launcher.ExecMode, mode)
+				assertRuntimeInfoField(t, snap.Configured.ExecMode, mode)
+
+				resp := runResolveExecutableReporter(t, fat[profile], env)
+				require.NotEmpty(t, resp.Error)
+				assert.Contains(t, resp.Error, runtimeinfo.ErrInvalidExecutableHint.Error())
+				assert.Empty(t, resp.Verified.Path)
+			})
+		}
 	}
 }
