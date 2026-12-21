@@ -1185,8 +1185,7 @@ jobs:
           targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
       - name: Install user-mode CPU emulator
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user
+          bash scripts/apt-ubuntu.sh install qemu-user
           command -v qemu-x86_64
       - name: Run integration checks
         env:

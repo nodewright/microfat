@@ -80,7 +80,7 @@ jobs:
           bash scripts/benchmark-enter.sh "$MICROFAT_BENCH_CGROUP_ROOT" task test-cpu-quota | tee .work/cpu-quota.log
       - name: Install guest tools
         if: matrix.mode == 'v1-tcg'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static cpio
+        run: bash scripts/apt-ubuntu.sh install qemu-system-x86 busybox-static cpio
       - name: Test guest enforcement
         if: matrix.mode == 'v1-tcg'
         run: |

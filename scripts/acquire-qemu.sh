@@ -3,21 +3,23 @@
 set -euo pipefail
 IFS=$'\n\t'
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+apt_ubuntu="${script_dir}/apt-ubuntu.sh"
 output=${1:?usage: acquire-qemu.sh output-directory}
 mkdir -p -- "${output}"
 output=$(cd -- "${output}" && pwd)
-sudo -n apt-get -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false update
+bash "${apt_ubuntu}" update
 pkg_name="qemu-user-static"
-version=$(apt-cache policy "${pkg_name}" | awk '$1 == "Candidate:" {print $2}')
+version=$(bash "${apt_ubuntu}" apt-cache policy "${pkg_name}" | awk '$1 == "Candidate:" {print $2}')
 if [[ -z "${version}" || "${version}" == '(none)' ]]; then
     pkg_name="qemu-user"
-    version=$(apt-cache policy "${pkg_name}" | awk '$1 == "Candidate:" {print $2}')
+    version=$(bash "${apt_ubuntu}" apt-cache policy "${pkg_name}" | awk '$1 == "Candidate:" {print $2}')
 fi
 if [[ -z "${version}" || "${version}" == '(none)' ]]; then
     printf 'No authenticated qemu-user-static or qemu-user candidate.\n' >&2
     exit 1
 fi
-apt-cache show "${pkg_name}=${version}" > "${output}/package-metadata.txt"
+bash "${apt_ubuntu}" apt-cache show "${pkg_name}=${version}" > "${output}/package-metadata.txt"
 digest=$(awk '$1 == "SHA256:" {print $2; exit}' "${output}/package-metadata.txt")
 if [[ ! "${digest}" =~ ^[a-f0-9]{64}$ ]]; then
     printf 'Missing package SHA-256 in authenticated APT metadata.\n' >&2
@@ -27,7 +29,7 @@ download=$(mktemp -d "${output}/download-XXXXXX")
 trap 'rm -rf -- "${download}"' EXIT
 (
     cd -- "${download}"
-    apt-get -o APT::Get::AllowUnauthenticated=false download "${pkg_name}=${version}"
+    bash "${apt_ubuntu}" download "${pkg_name}=${version}"
     packages=(*.deb)
     if [[ ${#packages[@]} != 1 ]]; then
         printf 'Expected exactly one emulator package.\n' >&2
