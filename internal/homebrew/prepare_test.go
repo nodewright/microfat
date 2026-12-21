@@ -173,6 +173,106 @@ func TestPreparationOrdering(t *testing.T) {
 	}
 }
 
+func TestRequiredAssetsScopesSizeLimitToContractAssets(t *testing.T) {
+	t.Parallel()
+
+	type releaseAsset = struct {
+		Name string `json:"name"`
+		Size int64  `json:"size"`
+	}
+
+	t.Run("ignores oversized and zero-sized extra assets", func(t *testing.T) {
+		t.Parallel()
+		r := populatedRelease(t)
+		r.Assets = append(r.Assets,
+			releaseAsset{Name: "benchmark-evidence.tar.zst", Size: assetLimit + 1},
+			releaseAsset{Name: "release-notes.txt", Size: 0},
+		)
+
+		names, err := requiredAssets(r, "0.3.0")
+		require.NoError(t, err)
+		assert.NotContains(t, names, "benchmark-evidence.tar.zst")
+		assert.NotContains(t, names, "release-notes.txt")
+
+		var downloaded []string
+		c := client{http: &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+			var data []byte
+			switch {
+			case strings.Contains(req.URL.Path, "/releases/tags/"):
+				data, _ = json.Marshal(r)
+			case strings.Contains(req.URL.Path, "/commits/"):
+				data = []byte(`{"sha":"` + strings.Repeat("a", 40) + `"}`)
+			default:
+				downloaded = append(downloaded, filepath.Base(req.URL.Path))
+				data = []byte("fixture bytes")
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(data)), Header: make(http.Header)}, nil
+		})}}
+
+		auth := func(_ context.Context, _ string, version, _ string) (map[string]string, error) {
+			return map[string]string{
+				archiveName(version, "amd64"): strings.Repeat("a", 64),
+				archiveName(version, "arm64"): strings.Repeat("b", 64),
+			}, nil
+		}
+		validate := func(string, string) (map[string]map[string]string, error) {
+			return map[string]map[string]string{}, nil
+		}
+
+		output := filepath.Join(t.TempDir(), "candidate")
+		_, err = c.prepare(context.Background(), r.Tag, output, auth, validate)
+		require.NoError(t, err)
+		assert.NotContains(t, downloaded, "benchmark-evidence.tar.zst")
+		assert.NotContains(t, downloaded, "release-notes.txt")
+		assert.FileExists(t, filepath.Join(output, "microfat.rb"))
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*release)
+	}{
+		{
+			name: "required oversized asset",
+			mutate: func(r *release) {
+				r.Assets[0].Size = assetLimit + 1
+			},
+		},
+		{
+			name: "required zero-sized asset",
+			mutate: func(r *release) {
+				r.Assets[0].Size = 0
+			},
+		},
+		{
+			name: "empty extra asset name",
+			mutate: func(r *release) {
+				r.Assets = append(r.Assets, releaseAsset{Name: "", Size: 1})
+			},
+		},
+		{
+			name: "duplicate extra asset name",
+			mutate: func(r *release) {
+				r.Assets = append(r.Assets,
+					releaseAsset{Name: "extra-evidence.tar.zst", Size: 1},
+					releaseAsset{Name: "extra-evidence.tar.zst", Size: 1},
+				)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := populatedRelease(t)
+			tc.mutate(&r)
+			_, err := requiredAssets(r, "0.3.0")
+			require.Error(t, err)
+
+			output := filepath.Join(t.TempDir(), "candidate")
+			_, err = fixtureClient(t, r).prepare(context.Background(), r.Tag, output, nil, nil)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestDownloadLimitsAndRedirects(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"valid", "status", "length", "stream", "transport", "json", "write"} {

@@ -125,6 +125,60 @@ func TestPrepareAdvisoryEmitsRustManifestAndLockfile(t *testing.T) {
 	})
 	sortAdvisoryManifest(&manifest)
 	require.NoError(t, writeAdvisoryRustLockfile(options.Output, &manifest))
+	updatedLockData, err := os.ReadFile(filepath.Join(options.Output, advisoryRustLockFile))
+	require.NoError(t, err)
+	updatedLock := string(updatedLockData)
+	_, afterDeps, ok := strings.Cut(updatedLock, "dependencies = [\n")
+	require.True(t, ok)
+	depsSection, _, ok := strings.Cut(afterDeps, "]\n")
+	require.True(t, ok)
+	require.Contains(t, depsSection, " \"a-crate 1.0.0\",\n")
+	require.Contains(t, depsSection, " \"a-crate 2.0.0\",\n")
+	require.Contains(t, depsSection, " \"z-crate\",\n")
+	require.NotContains(t, depsSection, " \"a-crate\",\n")
+	require.Contains(t, updatedLock, "name = \"a-crate\"\nversion = \"1.0.0\"")
+	require.Contains(t, updatedLock, "name = \"a-crate\"\nversion = \"2.0.0\"")
+	require.Contains(t, updatedLock, "name = \"z-crate\"\nversion = \"1.0.0\"")
+}
+
+func TestWriteAdvisoryRustLockfileDisambiguatesVersions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty rust binaries produces no lockfile", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		manifest := &AdvisoryManifest{Version: "0.6.0"}
+		require.NoError(t, writeAdvisoryRustLockfile(dir, manifest))
+		require.Empty(t, manifest.RustLockfile)
+		require.NoFileExists(t, filepath.Join(dir, advisoryRustLockFile))
+	})
+
+	t.Run("disambiguates multi-version crates in sorted dependencies", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		manifest := &AdvisoryManifest{
+			Version: "0.6.0",
+			RustBinaries: []AdvisoryRustBinary{
+				{
+					Arch:   releasecheck.ArchAMD64,
+					Name:   "microfat-a",
+					Crates: map[string]string{"z-crate": "1.0.0", "a-crate": "2.0.0"},
+				},
+				{
+					Arch:   releasecheck.ArchARM64,
+					Name:   "microfat-b",
+					Crates: map[string]string{"a-crate": "1.0.0", "b-crate": "0.5.0"},
+				},
+			},
+		}
+		require.NoError(t, writeAdvisoryRustLockfile(dir, manifest))
+		require.Equal(t, advisoryRustLockFile, manifest.RustLockfile)
+		data, err := os.ReadFile(filepath.Join(dir, advisoryRustLockFile))
+		require.NoError(t, err)
+		lockText := string(data)
+		wantDeps := "dependencies = [\n \"a-crate 1.0.0\",\n \"a-crate 2.0.0\",\n \"b-crate\",\n \"z-crate\",\n]\n"
+		require.Contains(t, lockText, wantDeps)
+	})
 }
 
 func buildRustAdvisoryFixture(
