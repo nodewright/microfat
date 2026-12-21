@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nodewright/microfat/internal/cache"
 	"github.com/nodewright/microfat/internal/cgroup"
@@ -1508,7 +1509,7 @@ func TestPackV3ProbeFilterEquivalenceAndDidSplit(t *testing.T) {
 	opts.OutputPath = fatPath
 	opts.Variants = map[string]string{"v1": v1Path}
 	opts.FormatVersion = format.FormatVersion3
-	opts.V3AvgChunkSize = int(format.V3MaxBlockRawSize)
+	opts.V3AvgChunkSize = V3MaxAvgChunkSize
 	opts.SkipELFValidation = true
 	_, err = Pack(opts)
 	require.NoError(t, err)
@@ -2718,7 +2719,7 @@ func TestV3StreamPackerOwnedDirAndErrorBranches(t *testing.T) {
 		// Direct v3EagerCompressor edge cases: nil block, Submit after Close, nil Close.
 		var nilEager *v3EagerCompressor
 		nilEager.Close()
-		ec := newV3EagerCompressor(NewMemoryBudgetWithCeiling(0, false), 1, v3DeterministicBlockWindowTarget(0), true)
+		ec := newV3EagerCompressor(NewMemoryBudgetWithCeiling(0, false), 1, v3DeterministicBlockWindowTarget(0), true, nil)
 		ec.Submit(nil)
 		ec.Submit([]*v3PendingBlock{nil})
 		ec.Close()
@@ -3026,4 +3027,734 @@ func makeSyntheticELFWithPTInterp(t *testing.T, interp string) []byte {
 	binary.LittleEndian.PutUint64(buf[p2+48:p2+56], 1)
 	copy(buf[off:], interpBytes)
 	return buf
+}
+
+func TestV3AvgChunkSizeValidationAndUpperClamp(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stubPath := filepath.Join(dir, "stub")
+	v1Path := filepath.Join(dir, "v1")
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+	require.NoError(t, os.WriteFile(v1Path, []byte("PAYLOAD_V1"), defaultFileMode))
+
+	for _, badChunk := range []int{-1, V3MinAvgChunkSize - 1, V3MaxAvgChunkSize + 1} {
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(dir, "bad.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.Variants = map[string]string{"v1": v1Path}
+		opts.SkipELFValidation = true
+		opts.V3AvgChunkSize = badChunk
+		_, err := NewV3StreamPacker(opts)
+		require.ErrorContains(t, err, "invalid v3 average chunk size")
+	}
+
+	// v3ChunkVariantData must clamp avgSize > V3MaxAvgChunkSize to match V3MaxAvgChunkSize.
+	const syntheticSize = 6 * 1024 * 1024
+	synthetic := make([]byte, syntheticSize)
+	for i := range synthetic {
+		synthetic[i] = byte((i*17 + i/257) & 0xff)
+	}
+	gotOversized := v3ChunkVariantData(synthetic, synthetic, 8*1024*1024)
+	wantClamped := v3ChunkVariantData(synthetic, synthetic, V3MaxAvgChunkSize)
+	assert.Equal(t, wantClamped, gotOversized)
+}
+
+func TestV3StreamPackerEagerSpoolAndContextFixes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("eager_enforces_max_spool_bytes_without_double_counting", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+
+		payloadA := bytes.Repeat([]byte("eager_spool_payload_a_0123456789_"), 1024)
+		payloadB := bytes.Repeat([]byte("eager_spool_payload_b_abcdefghij_"), 1024)
+		v1Path := filepath.Join(work, "v1")
+		v2Path := filepath.Join(work, "v2")
+		require.NoError(t, os.WriteFile(v1Path, payloadA, defaultFileMode))
+		require.NoError(t, os.WriteFile(v2Path, payloadB, defaultFileMode))
+
+		// First measure exact compressed block total via sequential Pack.
+		measureOpts := DefaultOptions()
+		measureOpts.StubPath = stubPath
+		measureOpts.OutputPath = filepath.Join(work, "measure.fat")
+		measureOpts.FormatVersion = format.FormatVersion3
+		measureOpts.SkipELFValidation = true
+		measureOpts.Compression = codec.AlgorithmNone
+		measureOpts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+		idx, err := Pack(measureOpts)
+		require.NoError(t, err)
+		var exactBlockBytes int64
+		for _, blk := range idx.V3.Blocks {
+			exactBlockBytes += int64(blk.CompressedSize)
+		}
+		require.Positive(t, exactBlockBytes)
+
+		// Exact budget succeeds (no double-counting between eager and assembleEagerPool).
+		okOpts := measureOpts
+		okOpts.OutputPath = filepath.Join(work, "ok.fat")
+		okOpts.MaxSpoolBytes = exactBlockBytes
+		spOK, err := NewV3StreamPacker(okOpts)
+		require.NoError(t, err)
+		defer func() { _ = spOK.Close() }()
+		require.NoError(t, spOK.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spOK.AddVariant(t.Context(), "v2", v2Path))
+		_, err = spOK.Finish(t.Context())
+		require.NoError(t, err)
+
+		// Budget 1 byte short rejects with ErrSpoolBudgetExceeded.
+		tooTightOpts := measureOpts
+		tooTightOpts.OutputPath = filepath.Join(work, "tight.fat")
+		tooTightOpts.MaxSpoolBytes = exactBlockBytes - 1
+		spTight, err := NewV3StreamPacker(tooTightOpts)
+		require.NoError(t, err)
+		defer func() { _ = spTight.Close() }()
+		require.NoError(t, spTight.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spTight.AddVariant(t.Context(), "v2", v2Path))
+		_, err = spTight.Finish(t.Context())
+		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+		// Mixed fallback path charges only fallback blocks (not already-charged eager blocks).
+		mixOpts := measureOpts
+		mixOpts.OutputPath = filepath.Join(work, "mix.fat")
+		mixOpts.Variants = map[string]string{"v1": v1Path, "v2": v1Path}
+		mixOpts.VariantCompression = map[string]VariantCompressionOptions{
+			"v1": {Compression: codec.AlgorithmNone},
+			"v2": {Compression: codec.AlgorithmNone},
+		}
+		// Add v2 with different level/codec on v2 vs v1 so assembleEagerPool hits fallback for v1 when v2 runs first.
+		mixOpts.VariantCompression = map[string]VariantCompressionOptions{
+			"v1": {Compression: codec.AlgorithmZstd, Level: testCompressionFastest},
+			"v2": {Compression: codec.AlgorithmZstd, Level: compressionBest},
+		}
+		// Measure exact v1 compressed size (v1 wins canonical merge since v1 < v2).
+		mixMeasure := mixOpts
+		mixMeasure.OutputPath = filepath.Join(work, "mix-measure.fat")
+		mixIdx, err := Pack(mixMeasure)
+		require.NoError(t, err)
+		var mixV1Bytes int64
+		for _, blk := range mixIdx.V3.Blocks {
+			mixV1Bytes += int64(blk.CompressedSize)
+		}
+		// Also measure v2 (eagerly compressed before v1 merges).
+		v2OnlyOpts := measureOpts
+		v2OnlyOpts.OutputPath = filepath.Join(work, "v2-only.fat")
+		v2OnlyOpts.Variants = map[string]string{"v2": v1Path}
+		v2OnlyOpts.VariantCompression = map[string]VariantCompressionOptions{
+			"v2": {Compression: codec.AlgorithmZstd, Level: compressionBest},
+		}
+		v2OnlyIdx, err := Pack(v2OnlyOpts)
+		require.NoError(t, err)
+		var mixV2Bytes int64
+		for _, blk := range v2OnlyIdx.V3.Blocks {
+			mixV2Bytes += int64(blk.CompressedSize)
+		}
+
+		// Total charged across eager(v2) + fallback(v1) is mixV2Bytes + mixV1Bytes (no double-counting of fallback or eager).
+		mixExactOpts := mixOpts
+		mixExactOpts.OutputPath = filepath.Join(work, "mix-exact.fat")
+		mixExactOpts.MaxSpoolBytes = mixV2Bytes + mixV1Bytes
+		spMixOK, err := NewV3StreamPacker(mixExactOpts)
+		require.NoError(t, err)
+		defer func() { _ = spMixOK.Close() }()
+		require.NoError(t, spMixOK.AddVariant(t.Context(), "v2", v1Path))
+		require.NoError(t, spMixOK.eager.Wait())
+		require.NoError(t, spMixOK.AddVariant(t.Context(), "v1", v1Path))
+		_, err = spMixOK.Finish(t.Context())
+		require.NoError(t, err)
+
+		mixShortOpts := mixOpts
+		mixShortOpts.OutputPath = filepath.Join(work, "mix-short.fat")
+		mixShortOpts.MaxSpoolBytes = mixV2Bytes + mixV1Bytes - 1
+		spMixShort, err := NewV3StreamPacker(mixShortOpts)
+		require.NoError(t, err)
+		defer func() { _ = spMixShort.Close() }()
+		require.NoError(t, spMixShort.AddVariant(t.Context(), "v2", v1Path))
+		require.NoError(t, spMixShort.eager.Wait())
+		require.NoError(t, spMixShort.AddVariant(t.Context(), "v1", v1Path))
+		_, err = spMixShort.Finish(t.Context())
+		require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+	})
+
+	t.Run("add_variant_ctx_cancel_after_return_and_finish_ctx_cancel", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "stub")
+		require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+		v1Path := filepath.Join(work, "v1")
+		v2Path := filepath.Join(work, "v2")
+		require.NoError(t, os.WriteFile(v1Path, bytes.Repeat([]byte("V1_CTX_DATA_"), 4096), defaultFileMode))
+		require.NoError(t, os.WriteFile(v2Path, bytes.Repeat([]byte("V2_CTX_DATA_"), 4096), defaultFileMode))
+
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(work, "ctx.fat")
+		opts.FormatVersion = format.FormatVersion3
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1Path, "v2": v2Path}
+
+		// Cancelling v1's per-call ctx after AddVariant returns must NOT abort eager compression or Finish.
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+		v1Ctx, cancelV1 := context.WithCancel(t.Context())
+		require.NoError(t, sp.AddVariant(v1Ctx, "v1", v1Path))
+		cancelV1()
+		require.NoError(t, sp.AddVariant(t.Context(), "v2", v2Path))
+		_, err = sp.Finish(t.Context())
+		require.NoError(t, err)
+
+		// Cancelling Finish(ctx) while eager worker is blocked on MemoryBudget.Acquire returns ctx.Err() promptly.
+		tightBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+		spHold, err := NewV3StreamPackerWithBudget(opts, tightBudget)
+		require.NoError(t, err)
+		defer func() { _ = spHold.Close() }()
+		require.NoError(t, spHold.AddVariant(t.Context(), "v1", v1Path))
+		require.NoError(t, spHold.AddVariant(t.Context(), "v2", v2Path))
+		require.NoError(t, spHold.eager.Wait())
+		holdRel, acqErr := tightBudget.Acquire(t.Context(), testParallelMem128MiB)
+		require.NoError(t, acqErr)
+		defer holdRel()
+
+		var blkSum [format.HashLen]byte
+		blkSum[0] = 0xAA
+		spHold.eager.Submit([]*v3PendingBlock{{
+			sha256:    blkSum,
+			codecByte: format.V3CodecZstd,
+			codecImpl: codec.NewZstdCodec(),
+			compLevel: testCompressionFastest,
+			rawSize:   16,
+			raw:       bytes.Repeat([]byte("Z"), 16),
+		}})
+		// Wait until worker pops the queued block so it is deterministically blocked inside Acquire.
+		require.Eventually(t, func() bool {
+			spHold.eager.mu.Lock()
+			defer spHold.eager.mu.Unlock()
+			return len(spHold.eager.queue) == 0
+		}, 2*time.Second, time.Millisecond)
+
+		finCtx, cancelFin := context.WithCancel(t.Context())
+		go cancelFin()
+		_, finErr := spHold.Finish(finCtx)
+		require.ErrorIs(t, finErr, context.Canceled)
+	})
+
+	t.Run("eager_acquire_error_recorded_in_wait_and_mixed_codec_no_deadlock", func(t *testing.T) {
+		t.Parallel()
+		// 1. Acquire error recorded in firstErr when cancelled while blocked on budget.
+		tightBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+		holdRel, err := tightBudget.Acquire(t.Context(), testParallelMem128MiB)
+		require.NoError(t, err)
+		ec := newV3EagerCompressor(tightBudget, 2, v3DeterministicBlockWindowTarget(0), true, nil)
+		defer ec.Close()
+		var k1 [format.HashLen]byte
+		k1[0] = 1
+		ec.Submit([]*v3PendingBlock{{
+			sha256:    k1,
+			codecByte: format.V3CodecZstd,
+			codecImpl: codec.NewZstdCodec(),
+			compLevel: compressionBest,
+			rawSize:   32,
+			raw:       bytes.Repeat([]byte("Q"), 32),
+		}})
+		require.Eventually(t, func() bool {
+			ec.mu.Lock()
+			defer ec.mu.Unlock()
+			return len(ec.queue) == 0
+		}, 2*time.Second, time.Millisecond)
+		ec.cancel()
+		waitErr := ec.Wait()
+		require.ErrorIs(t, waitErr, context.Canceled)
+		holdRel()
+
+		// 2. Mixed-codec (none + zstd:best) with tight finite budget: no zero-cost bypass, no hold-and-wait deadlock.
+		// Budget ceiling 128 MiB -> WorkerBudgetBytes = (128MiB/20)*17 - 64MiB = ~44.8 MiB.
+		// none block (~4 MiB) + zstd:best block (~64 MiB):
+		// Only one zstd:best block can run at a time, and PeakUsedBytes() must be >= 64 MiB.
+		mixBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+		mixEC := newV3EagerCompressor(mixBudget, 4, v3DeterministicBlockWindowTarget(0), true, nil)
+		defer mixEC.Close()
+
+		noneCodec := codec.NewNoneCodec()
+		zstdCodec := codec.NewZstdCodec()
+		blocks := make([]*v3PendingBlock, 0, 8)
+		for i := range 4 {
+			var kn [format.HashLen]byte
+			kn[0] = byte(i + 1)
+			blocks = append(blocks, &v3PendingBlock{
+				sha256:    kn,
+				codecByte: format.V3CodecNone,
+				codecImpl: noneCodec,
+				rawSize:   1024,
+				raw:       bytes.Repeat([]byte{byte('A' + i)}, 1024),
+			})
+			var kz [format.HashLen]byte
+			kz[0] = byte(i + 100)
+			blocks = append(blocks, &v3PendingBlock{
+				sha256:    kz,
+				codecByte: format.V3CodecZstd,
+				codecImpl: zstdCodec,
+				compLevel: compressionBest,
+				rawSize:   4096,
+				raw:       bytes.Repeat([]byte{byte('a' + i)}, 4096),
+			})
+		}
+		mixEC.Submit(blocks)
+		require.NoError(t, mixEC.Wait())
+		assert.GreaterOrEqual(t, mixBudget.PeakUsedBytes(), v3WorkerWorkspaceZstdBestBytes)
+		assert.Zero(t, mixBudget.InUseBytes())
+	})
+}
+
+func TestV3StratifiedDictSamples_FourMiBCapAndProportionalRetention(t *testing.T) {
+	t.Parallel()
+
+	const (
+		totalCap   = 4 * 1024 * 1024
+		blockBytes = 1024 * 1024
+		numBlocks  = 8
+	)
+	blocks := make([]*v3PendingBlock, numBlocks)
+	for i := range numBlocks {
+		buf := make([]byte, blockBytes)
+		for j := range buf {
+			buf[j] = byte((i*31 + j) & 0xff)
+		}
+		blocks[i] = &v3PendingBlock{
+			codecByte: format.V3CodecZstd,
+			rawSize:   blockBytes,
+			raw:       buf,
+		}
+	}
+
+	samples := v3StratifiedDictSamples(blocks, codec.DefaultDictSize, false)
+	require.GreaterOrEqual(t, len(samples), v3MinDictBlocks)
+
+	var totalEmitted int
+	for _, s := range samples {
+		totalEmitted += len(s)
+	}
+	assert.LessOrEqual(t, totalEmitted, totalCap, "total dict sample bytes must be capped at 4 MiB")
+
+	// Even when first block is 4 MiB and second block is small, both contribute and >= 2 samples are returned.
+	skewed := []*v3PendingBlock{
+		{codecByte: format.V3CodecZstd, rawSize: totalCap, raw: bytes.Repeat([]byte("BIG_"), totalCap/4)},
+		{codecByte: format.V3CodecZstd, rawSize: 4096, raw: bytes.Repeat([]byte("SML_"), 1024)},
+	}
+	skewSamples := v3StratifiedDictSamples(skewed, codec.DefaultDictSize, false)
+	require.GreaterOrEqual(t, len(skewSamples), v3MinDictBlocks)
+	var skewTotal int
+	for _, s := range skewSamples {
+		skewTotal += len(s)
+	}
+	assert.LessOrEqual(t, skewTotal, totalCap)
+}
+
+func TestEncodeV3Block_ZeroCopyNoneAndLZ4BlockEncoder(t *testing.T) {
+	t.Parallel()
+
+	raw := bytes.Repeat([]byte("zero_copy_none_and_lz4_block_payload_"), 256)
+	noneBlk := &v3PendingBlock{
+		codecByte: format.V3CodecNone,
+		codecImpl: codec.NewNoneCodec(),
+		rawSize:   uint32(len(raw)),
+		raw:       raw,
+	}
+	var scratch bytes.Buffer
+	var zstdScratch []byte
+	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
+
+	// releaseRaw=true returns blk.raw without copying through scratch.
+	outZeroCopy, err := encodeV3Block(noneBlk, 0, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true)
+	require.NoError(t, err)
+	require.Equal(t, raw, outZeroCopy)
+	require.Equal(t, &raw[0], &outZeroCopy[0], "expected zero-copy backing slice when releaseRaw=true")
+
+	// releaseRaw=false && reuseOutput=false clones so blk.raw remains independent.
+	outCloned, err := encodeV3Block(noneBlk, 0, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, false)
+	require.NoError(t, err)
+	require.Equal(t, raw, outCloned)
+	require.NotSame(t, &raw[0], &outCloned[0])
+
+	// LZ4 block encoder cached by level produces identical output to LZ4Codec.Compress.
+	lz4Blk := &v3PendingBlock{
+		codecByte: format.V3CodecLZ4,
+		codecImpl: codec.NewLZ4Codec(),
+		compLevel: "better",
+		rawSize:   uint32(len(raw)),
+		raw:       raw,
+	}
+	outLZ4First, err := encodeV3Block(lz4Blk, 0, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true)
+	require.NoError(t, err)
+	require.Contains(t, lz4Encs, "better")
+	outLZ4Second, err := encodeV3Block(lz4Blk, 1, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true)
+	require.NoError(t, err)
+	assert.Equal(t, outLZ4First, outLZ4Second)
+
+	var directBuf bytes.Buffer
+	require.NoError(t, codec.NewLZ4Codec().Compress(&directBuf, raw, "better"))
+	assert.Equal(t, directBuf.Bytes(), outLZ4First)
+}
+
+func TestPackV3ParallelIngest_DeterminismAndErrorCleanup(t *testing.T) {
+	t.Parallel()
+
+	stubPath, variants := netPositiveVariantSet(t)
+	epoch := int64(1787884200)
+	dir := t.TempDir()
+
+	runPack := func(outName string, workerLimit int) []byte {
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(dir, outName)
+		opts.TargetOS = testOSLinux
+		opts.TargetArch = microarch.ArchAMD64
+		opts.Variants = variants
+		opts.FormatVersion = format.FormatVersion3
+		opts.SkipELFValidation = true
+		opts.VariantWorkerLimit = workerLimit
+		opts.CreatedUnix = &epoch
+		_, err := Pack(opts)
+		require.NoError(t, err)
+		b, err := os.ReadFile(opts.OutputPath)
+		require.NoError(t, err)
+		return b
+	}
+
+	seqBytes := runPack("seq.fat", 1)
+	parBytes := runPack("par.fat", 4)
+	assert.Equal(t, seqBytes, parBytes, "parallel packV3 ingest must be bit-identical to sequential")
+
+	// Parallel error handling cancels peers, waits cleanly, and surfaces root error (not context.Canceled).
+	badVariants := map[string]string{
+		"v1": variants["v1"],
+		"v2": variants["v2"],
+		"v3": filepath.Join(dir, "missing-v3"),
+		"v4": variants["v4"],
+	}
+	errOpts := DefaultOptions()
+	errOpts.StubPath = stubPath
+	errOpts.OutputPath = filepath.Join(dir, "err.fat")
+	errOpts.Variants = badVariants
+	errOpts.FormatVersion = format.FormatVersion3
+	errOpts.SkipELFValidation = true
+	errOpts.VariantWorkerLimit = 4
+	_, err := Pack(errOpts)
+	require.ErrorIs(t, err, ErrVariantNotFound)
+	require.NotErrorIs(t, err, context.Canceled)
+}
+
+func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
+	t.Parallel()
+
+	// 1. encodeV3Block rejects invalid LZ4 compression level.
+	var scratch bytes.Buffer
+	var zstdScratch []byte
+	zstdEncs := make(map[string]*codec.ZstdBlockEncoder)
+	lz4Encs := make(map[string]*codec.LZ4BlockEncoder)
+	_, err := encodeV3Block(&v3PendingBlock{
+		codecByte: format.V3CodecLZ4,
+		codecImpl: codec.NewLZ4Codec(),
+		compLevel: "bad-lz4-level",
+		rawSize:   4,
+		raw:       []byte("abcd"),
+	}, 0, nil, 0, zstdEncs, lz4Encs, &scratch, &zstdScratch, false, true)
+	require.ErrorIs(t, err, codec.ErrInvalidCompressionLevel)
+
+	// 2. ingestV3VariantFromFile error branches: missing path, cancelled Acquire, truncated file after open.
+	dir := t.TempDir()
+	stubPath := filepath.Join(dir, "stub")
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), defaultFileMode))
+	v1Path := filepath.Join(dir, "v1")
+	require.NoError(t, os.WriteFile(v1Path, []byte("V1_DATA"), defaultFileMode))
+
+	opts := DefaultOptions()
+	opts.StubPath = stubPath
+	opts.OutputPath = filepath.Join(dir, "out.fat")
+	opts.FormatVersion = format.FormatVersion3
+	opts.SkipELFValidation = true
+	opts.Variants = map[string]string{"v1": v1Path, "v2": filepath.Join(dir, "missing")}
+	opts.VariantWorkerLimit = 1
+	_, _, err = ingestV3VariantsParallel(&opts, []string{"v2", "v1"}, NewMemoryBudgetWithCeiling(0, false))
+	require.ErrorIs(t, err, ErrVariantNotFound)
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var chunkScratch []byte
+	cancelBudget := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+	_, err = ingestV3VariantFromFile(cancelCtx, "v1", v1Path, &opts, cancelBudget, &chunkScratch)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Trigger readBoundedFromFile size mismatch inside ingestV3VariantFromFile by shrinking file while blocked on Acquire.
+	truncPath := filepath.Join(dir, "trunc")
+	require.NoError(t, os.WriteFile(truncPath, bytes.Repeat([]byte("X"), 64), defaultFileMode))
+	tight := NewMemoryBudgetWithCeiling(testParallelMem128MiB, true)
+	holdRel, acqErr := tight.Acquire(t.Context(), testParallelMem128MiB)
+	require.NoError(t, acqErr)
+	truncErrCh := make(chan error, 1)
+	go func() {
+		var cs []byte
+		_, tErr := ingestV3VariantFromFile(t.Context(), "v1", truncPath, &opts, tight, &cs)
+		truncErrCh <- tErr
+	}()
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, os.Truncate(truncPath, 0))
+	holdRel()
+	require.ErrorIs(t, <-truncErrCh, ErrVariantNotFound)
+
+	// 3. packV3 direct error branches: trainV3SharedDictionary error and selectV3ProfitableBlocksWithOptions error.
+	dictFailOpts := opts
+	dictFailOpts.Variants = map[string]string{"v1": v1Path}
+	dictFailOpts.EnableDict = true
+	_, err = packV3(&dictFailOpts, []string{"v1"}, 0, nil)
+	require.ErrorContains(t, err, "training shared dictionary")
+
+	spoolFailOpts := opts
+	spoolFailOpts.Variants = map[string]string{"v1": v1Path}
+	spoolFailOpts.MaxSpoolBytes = 1
+	_, err = packV3(&spoolFailOpts, []string{"v1"}, 0, nil)
+	require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+	// 4. v3EagerCompressor detects pre-exceeded spoolTracker at top of runWorker loop.
+	preExceeded := newSpoolBudgetTracker(10)
+	preExceeded.used.Store(20)
+	ecPre := newV3EagerCompressor(NewMemoryBudgetWithCeiling(0, false), 1, v3DeterministicBlockWindowTarget(0), true, preExceeded)
+	defer ecPre.Close()
+	ecPre.Submit([]*v3PendingBlock{{
+		codecByte: format.V3CodecNone,
+		codecImpl: codec.NewNoneCodec(),
+		rawSize:   4,
+		raw:       []byte("abcd"),
+	}})
+	require.ErrorIs(t, ecPre.Wait(), ErrSpoolBudgetExceeded)
+
+	// 5. V3StreamPacker assembleEagerPool fallback spool budget exceeded.
+	spFallbackSpool, err := NewV3StreamPacker(spoolFailOpts)
+	require.NoError(t, err)
+	defer func() { _ = spFallbackSpool.Close() }()
+	spFallbackSpool.state.blocks = []*v3PendingBlock{{
+		codecByte: format.V3CodecNone,
+		codecImpl: codec.NewNoneCodec(),
+		rawSize:   8,
+		raw:       []byte("12345678"),
+	}}
+	_, err = spFallbackSpool.assembleEagerPool()
+	require.ErrorIs(t, err, ErrSpoolBudgetExceeded)
+
+	// 6. Finish(ctx) cancelled in ABIReportCallback under barrierMode reaches post-compression ctx.Err() check.
+	finBarrierCtx, cancelBarrierFin := context.WithCancel(t.Context())
+	barrierOpts := opts
+	barrierOpts.Variants = map[string]string{"v1": v1Path}
+	barrierOpts.DictProfitable = true
+	barrierOpts.ABIReportCallback = func(_ *ArtifactABIReport) { cancelBarrierFin() }
+	spBarrierFin, err := NewV3StreamPacker(barrierOpts)
+	require.NoError(t, err)
+	defer func() { _ = spBarrierFin.Close() }()
+	require.NoError(t, spBarrierFin.AddVariant(t.Context(), "v1", v1Path))
+	_, err = spBarrierFin.Finish(finBarrierCtx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// 7. In-place ELF filter ingest with oversized (>4 MiB) exec section triggers didSplit reverse+split identically to isolated copy.
+	const (
+		splitExecOff = 4096
+		splitExecLen = int(format.V3MaxBlockRawSize) + 64*1024
+		splitStride  = 13
+	)
+	splitELF := makeSyntheticELFWithExecSections(elf.EM_X86_64, splitExecOff+splitExecLen+512, []struct{ off, size uint64 }{
+		{off: splitExecOff, size: uint64(splitExecLen)},
+	})
+	for i := splitExecOff; i+splitStride < splitExecOff+splitExecLen; i += splitStride {
+		splitELF[i] = 0xE8
+	}
+	splitOpts := opts
+	splitOpts.V3AvgChunkSize = V3MaxAvgChunkSize
+	var isoProbe, isoChunk, inPlaceChunk []byte
+	wantSplit, err := ingestV3VariantIsolated("v1", splitELF, &splitOpts, &isoProbe, &isoChunk)
+	require.NoError(t, err)
+	gotSplit, err := ingestV3VariantWithClone("v1", bytes.Clone(splitELF), &splitOpts, nil, &inPlaceChunk, true, true)
+	require.NoError(t, err)
+	assert.Equal(t, wantSplit.meta, gotSplit.meta)
+	require.Len(t, gotSplit.localBlocks, len(wantSplit.localBlocks))
+	for i := range wantSplit.localBlocks {
+		assert.Equal(t, wantSplit.localBlocks[i].sha256, gotSplit.localBlocks[i].sha256)
+		assert.Equal(t, wantSplit.localBlocks[i].raw, gotSplit.localBlocks[i].raw)
+	}
+
+	// Directly exercise ingestV3AlignedChunks with didSplit=true and mutateRawInPlace=true (reverse-filter path).
+	rawSplitCopy := bytes.Clone(splitELF)
+	var isoSplitProbe, isoSplitChunk, inPlaceSplitChunk []byte
+	isoProbeImg, isoRanges, isoMachine, err := prepareV3VariantFilter(splitELF, false, false, &isoSplitProbe)
+	require.NoError(t, err)
+	inPlaceImg, inPlaceRanges, inPlaceMachine, err := prepareV3VariantFilter(rawSplitCopy, false, true, nil)
+	require.NoError(t, err)
+	forcedRawChunks := []format.V3ExecRange{
+		{Start: 0, End: splitExecOff},
+		{Start: splitExecOff, End: uint64(splitExecOff + splitExecLen)},
+		{Start: uint64(splitExecOff + splitExecLen), End: uint64(len(splitELF))},
+	}
+	alignedChunks, didForceSplit := v3AlignChunksToExecRanges(forcedRawChunks, splitELF, isoRanges, isoMachine)
+	require.True(t, didForceSplit)
+	origSumSplit := sha256.Sum256(splitELF)
+	wantForced, err := ingestV3AlignedChunks(
+		"v1", splitELF, isoProbeImg, origSumSplit, isoRanges, isoMachine,
+		alignedChunks, didForceSplit, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&isoSplitChunk, false, true,
+	)
+	require.NoError(t, err)
+	gotForced, err := ingestV3AlignedChunks(
+		"v1", rawSplitCopy, inPlaceImg, origSumSplit, inPlaceRanges, inPlaceMachine,
+		alignedChunks, didForceSplit, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&inPlaceSplitChunk, true, false,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, wantForced.meta, gotForced.meta)
+	require.Len(t, gotForced.localBlocks, len(wantForced.localBlocks))
+	for i := range wantForced.localBlocks {
+		assert.Equal(t, wantForced.localBlocks[i].sha256, gotForced.localBlocks[i].sha256)
+		assert.Equal(t, wantForced.localBlocks[i].raw, gotForced.localBlocks[i].raw)
+	}
+	// Error branch inside didSplit reverse filter when execRanges exceeds raw length.
+	badSplitRanges := []format.V3ExecRange{{Start: 0, End: uint64(len(rawSplitCopy)) + 1}}
+	_, err = ingestV3AlignedChunks(
+		"v1", rawSplitCopy, inPlaceImg, origSumSplit, badSplitRanges, inPlaceMachine,
+		alignedChunks, true, codec.NewZstdCodec(), format.V3CodecZstd, "better",
+		&inPlaceSplitChunk, true, false,
+	)
+	require.ErrorIs(t, err, format.ErrInvalidELFRange)
+
+	// 8. ingestV3VariantsParallel propagates merge error on mismatched ELF machines across workers.
+	x86Path := filepath.Join(dir, "x86")
+	armPath := filepath.Join(dir, "arm")
+	x86Bytes := makeSyntheticELFWithExecSections(elf.EM_X86_64, 128, []struct{ off, size uint64 }{{64, 32}})
+	armBytes := makeSyntheticELFWithExecSections(elf.EM_AARCH64, 128, []struct{ off, size uint64 }{{64, 32}})
+	require.NoError(t, os.WriteFile(x86Path, x86Bytes, defaultFileMode))
+	require.NoError(t, os.WriteFile(armPath, armBytes, defaultFileMode))
+	mixMachOpts := opts
+	mixMachOpts.Variants = map[string]string{"v1": x86Path, "v2": armPath}
+	mixMachOpts.VariantWorkerLimit = 2
+	_, _, err = ingestV3VariantsParallel(&mixMachOpts, []string{"v1", "v2"}, NewMemoryBudgetWithCeiling(0, false))
+	require.ErrorIs(t, err, format.ErrInvalidV3Index)
+
+	// 9. Parallel ingest cancellation paths: worker sees ctx.Err() on queued job and post-ingest firstErr!=nil under mu.
+	bigValidPath := filepath.Join(dir, "big-valid")
+	require.NoError(t, os.WriteFile(bigValidPath, bytes.Repeat([]byte("PAR_CANCEL_"), 1024*1024), defaultFileMode))
+	smallValidPath := filepath.Join(dir, "small-valid")
+	require.NoError(t, os.WriteFile(smallValidPath, []byte("SMALL"), defaultFileMode))
+	parCancelOpts := opts
+	parCancelOpts.V3AvgChunkSize = V3MinAvgChunkSize
+	parCancelOpts.Variants = map[string]string{
+		"v1": bigValidPath,
+		"v2": filepath.Join(dir, "missing-v2"),
+	}
+	parCancelOpts.VariantWorkerLimit = 2
+	for range 3 {
+		_, _, err = ingestV3VariantsParallel(
+			&parCancelOpts,
+			[]string{"v1", "v2"},
+			NewMemoryBudgetWithCeiling(0, false),
+		)
+		require.ErrorIs(t, err, ErrVariantNotFound)
+	}
+	parCancelOpts.Variants = map[string]string{
+		"v1": smallValidPath,
+		"v2": filepath.Join(dir, "missing-v2"),
+		"v3": smallValidPath,
+		"v4": smallValidPath,
+	}
+	for range 2 {
+		_, _, err = ingestV3VariantsParallel(
+			&parCancelOpts,
+			[]string{"v1", "v2", "v3", "v4"},
+			NewMemoryBudgetWithCeiling(0, false),
+		)
+		require.ErrorIs(t, err, ErrVariantNotFound)
+	}
+}
+
+func BenchmarkPackV3_IngestScale(b *testing.B) {
+	const (
+		benchExecOff     = 4096
+		benchExecSize    = 6 * 1024 * 1024
+		benchTailSize    = 4 * 1024 * 1024
+		benchWordStep    = 8
+		benchE8Stride    = 17
+		benchCallInsnLen = 5
+		benchByteMask    = 0xFF
+		benchDirPerm     = 0o750
+		benchFilePerm    = 0o600
+		benchLCGMult     = uint64(6364136223846793005)
+		benchLCGInc      = uint64(1442695040888963407)
+		benchLineWidth   = 64
+		benchCharMod     = 26
+		benchCallOp      = byte(0xE8)
+		benchVariantMult = uint64(0x9e3779b97f4a7c15)
+	)
+
+	work := b.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	if err := os.WriteFile(stubPath, []byte("STUB"), benchDirPerm); err != nil {
+		b.Fatal(err)
+	}
+
+	sharedCode := make([]byte, benchExecSize)
+	state := uint64(1)
+	for i := 0; i < len(sharedCode); i += benchWordStep {
+		state = state*benchLCGMult + benchLCGInc
+		for k := 0; k < benchWordStep && i+k < len(sharedCode); k++ {
+			sharedCode[i+k] = byte((state >> (uint(k) * 8)) & benchByteMask)
+		}
+	}
+	for i := 0; i+benchCallInsnLen < len(sharedCode); i += benchE8Stride {
+		sharedCode[i] = benchCallOp
+	}
+
+	variants := make(map[string]string, 3)
+	for vIdx, lvl := range []string{"v1", "v2", "v3"} {
+		tail := make([]byte, benchTailSize)
+		vState := uint64(vIdx+1) * benchVariantMult
+		for i := range tail {
+			if i%benchLineWidth == 0 {
+				vState = vState*benchLCGMult + benchLCGInc
+			}
+			tail[i] = byte('a' + (uint(vState)+uint(i))%benchCharMod)
+		}
+		img := makeBenchmarkVariantELF(sharedCode, tail, benchExecOff)
+		vp := filepath.Join(work, lvl)
+		if err := os.WriteFile(vp, img, benchFilePerm); err != nil {
+			b.Fatal(err)
+		}
+		variants[lvl] = vp
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version int
+		workers int
+	}{
+		{name: "v2", version: format.FormatVersion2, workers: 0},
+		{name: "v3_workers=1", version: format.FormatVersion3, workers: 1},
+		{name: "v3_workers=2", version: format.FormatVersion3, workers: 2},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			outPath := filepath.Join(work, "out-"+tc.name+".fat")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				opts := DefaultOptions()
+				opts.StubPath = stubPath
+				opts.OutputPath = outPath
+				opts.Variants = variants
+				opts.FormatVersion = tc.version
+				opts.VariantWorkerLimit = tc.workers
+				opts.SkipELFValidation = true
+				if _, err := Pack(opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

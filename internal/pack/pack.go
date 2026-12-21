@@ -544,6 +544,15 @@ func validateDictionaryAndFormatOptions(opts *Options) error {
 	if opts.FormatVersion == 0 {
 		opts.FormatVersion = format.FormatVersionCurrent
 	}
+	if opts.V3AvgChunkSize != 0 {
+		if opts.FormatVersion != format.FormatVersion3 {
+			return errors.New("--v3-chunk-size is only supported with Format v3 (--format-version 3)")
+		}
+		if opts.V3AvgChunkSize < V3MinAvgChunkSize || opts.V3AvgChunkSize > V3MaxAvgChunkSize {
+			return fmt.Errorf("invalid v3 average chunk size %d: must be between %d and %d bytes",
+				opts.V3AvgChunkSize, V3MinAvgChunkSize, V3MaxAvgChunkSize)
+		}
+	}
 	if opts.V3PruneRedundant && opts.FormatVersion != format.FormatVersion3 {
 		return errors.New("--prune-redundant is only supported with Format v3 (--format-version 3)")
 	}

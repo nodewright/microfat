@@ -40,18 +40,24 @@ func ReadVerifiedV3Dictionary(r io.ReaderAt, v3 *V3Index) ([]byte, error) {
 
 // InspectV3VariantZstdMaxWindow inspects unique Zstd blocks referenced by level and enforces window caps.
 func InspectV3VariantZstdMaxWindow(r io.ReaderAt, v3 *V3Index, level string) (uint64, error) {
+	maxWin, _, err := inspectV3VariantZstdWindows(r, v3, level)
+	return maxWin, err
+}
+
+func inspectV3VariantZstdWindows(r io.ReaderAt, v3 *V3Index, level string) (uint64, map[uint32]uint64, error) {
 	if r == nil || v3 == nil {
-		return 0, ErrInvalidV3Index
+		return 0, nil, ErrInvalidV3Index
 	}
 	variant, found := v3.FindVariant(level)
 	if !found {
-		return 0, fmt.Errorf("%w: variant %q not found", ErrInvalidVariant, level)
+		return 0, nil, fmt.Errorf("%w: variant %q not found", ErrInvalidVariant, level)
 	}
 	var maxWin uint64
+	var wins map[uint32]uint64
 	seen := make(map[uint32]struct{}, len(variant.Extents))
 	for _, ext := range variant.Extents {
 		if int(ext.BlockIdx) >= len(v3.Blocks) {
-			return 0, ErrInvalidV3Extent
+			return 0, nil, ErrInvalidV3Extent
 		}
 		if _, dup := seen[ext.BlockIdx]; dup {
 			continue
@@ -62,18 +68,22 @@ func InspectV3VariantZstdMaxWindow(r io.ReaderAt, v3 *V3Index, level string) (ui
 			continue
 		}
 		if blk.Offset > math.MaxInt64 {
-			return 0, ErrInvalidV3Block
+			return 0, nil, ErrInvalidV3Block
 		}
 		// #nosec G115 -- checked <= math.MaxInt64 above
 		win, err := codec.InspectZstdFrameWindow(r, int64(blk.Offset), int64(blk.CompressedSize))
 		if err != nil {
-			return win, err
+			return win, nil, err
 		}
+		if wins == nil {
+			wins = make(map[uint32]uint64)
+		}
+		wins[ext.BlockIdx] = win
 		if win > maxWin {
 			maxWin = win
 		}
 	}
-	return maxWin, nil
+	return maxWin, wins, nil
 }
 
 // VariantCodecSet returns the distinct codec enums referenced by a Format v3 variant.
@@ -104,17 +114,27 @@ func VariantCodecSet(v3 *V3Index, level string) ([]uint8, error) {
 }
 
 func resolveV3ReconstructionWindow(r io.ReaderAt, v3 *V3Index, level string, maxWindow uint64) (uint64, error) {
-	inspectedWin, err := InspectV3VariantZstdMaxWindow(r, v3, level)
+	resolved, _, err := resolveV3ReconstructionWindowWithWins(r, v3, level, maxWindow)
+	return resolved, err
+}
+
+func resolveV3ReconstructionWindowWithWins(
+	r io.ReaderAt,
+	v3 *V3Index,
+	level string,
+	maxWindow uint64,
+) (uint64, map[uint32]uint64, error) {
+	inspectedWin, wins, err := inspectV3VariantZstdWindows(r, v3, level)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if inspectedWin == 0 {
-		return maxWindow, nil
+		return maxWindow, wins, nil
 	}
 	if maxWindow > 0 && inspectedWin > maxWindow {
-		return 0, fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, inspectedWin, maxWindow)
+		return 0, nil, fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, inspectedWin, maxWindow)
 	}
-	return inspectedWin, nil
+	return inspectedWin, wins, nil
 }
 
 // V3BlockDecoder reuses single-threaded Zstd and LZ4 decoders across Format v3 blocks,
@@ -147,6 +167,10 @@ func (d *V3BlockDecoder) Close() {
 
 // DecodeBlock streams, decompresses, and SHA-256 verifies a single Format v3 block into dst.
 func (d *V3BlockDecoder) DecodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.Buffer) error {
+	return d.decodeBlock(r, blk, dst, 0)
+}
+
+func (d *V3BlockDecoder) decodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.Buffer, prevalidatedWin uint64) error {
 	if d == nil || r == nil || dst == nil {
 		return ErrInvalidV3Index
 	}
@@ -165,10 +189,14 @@ func (d *V3BlockDecoder) DecodeBlock(r io.ReaderAt, blk V3BlockMeta, dst *bytes.
 			return fmt.Errorf("%w: %w", codec.ErrDecompressionFailed, err)
 		}
 	case V3CodecZstd:
-		// #nosec G115 -- blk.Offset checked <= math.MaxInt64 and compressedSize is uint32
-		win, winErr := codec.InspectZstdFrameWindow(r, int64(blk.Offset), int64(blk.CompressedSize))
-		if winErr != nil {
-			return winErr
+		win := prevalidatedWin
+		if win == 0 {
+			var winErr error
+			// #nosec G115 -- blk.Offset checked <= math.MaxInt64 and compressedSize is uint32
+			win, winErr = codec.InspectZstdFrameWindow(r, int64(blk.Offset), int64(blk.CompressedSize))
+			if winErr != nil {
+				return winErr
+			}
 		}
 		if d.maxWindow > 0 && win > d.maxWindow {
 			return fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, win, d.maxWindow)
@@ -226,8 +254,7 @@ func ReconstructV3Variant(
 		return fmt.Errorf("%w: variant %q not found", ErrInvalidVariant, level)
 	}
 
-	var err error
-	maxWindow, err = resolveV3ReconstructionWindow(r, v3, level, maxWindow)
+	maxWindow, blockWins, err := resolveV3ReconstructionWindowWithWins(r, v3, level, maxWindow)
 	if err != nil {
 		return err
 	}
@@ -262,7 +289,7 @@ func ReconstructV3Variant(
 	var emitted uint64
 	for ei, ext := range variant.Extents {
 		blk := v3.Blocks[ext.BlockIdx]
-		if dErr := blockDec.DecodeBlock(r, blk, &blockBuf); dErr != nil {
+		if dErr := blockDec.decodeBlock(r, blk, &blockBuf, blockWins[ext.BlockIdx]); dErr != nil {
 			return fmt.Errorf("decompressing block %d (extent %d): %w", ext.BlockIdx, ei, dErr)
 		}
 		raw := blockBuf.Bytes()
@@ -290,4 +317,248 @@ func ReconstructV3Variant(
 			hex.EncodeToString(origSum))
 	}
 	return nil
+}
+
+const v3VariantCacheMaxBytes int64 = 64 * 1024 * 1024
+
+// V3VariantCache reconstructs multiple Format v3 variants across a container while reusing a single
+// V3BlockDecoder and caching pre-unfiltered shared blocks (up to 64 MiB) with refcount eviction.
+type V3VariantCache struct {
+	r          io.ReaderAt
+	v3         *V3Index
+	maxWindow  uint64
+	blockDec   *V3BlockDecoder
+	remRefs    []int
+	blockWins  []uint64
+	entries    map[uint32][]byte
+	errs       map[uint32]error
+	usedBytes  int64
+	scratchBuf bytes.Buffer
+	workBuf    []byte
+}
+
+// NewV3VariantCache initializes a reusable Format v3 variant reconstruction cache. Callers must call Close.
+func NewV3VariantCache(r io.ReaderAt, v3 *V3Index, dict []byte, maxWindow uint64) (*V3VariantCache, error) {
+	if r == nil || v3 == nil {
+		return nil, ErrInvalidV3Index
+	}
+	if v3.HasDict && len(dict) == 0 {
+		var err error
+		dict, err = ReadVerifiedV3Dictionary(r, v3)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	remRefs := make([]int, len(v3.Blocks))
+	for _, v := range v3.Variants {
+		for _, ext := range v.Extents {
+			if int(ext.BlockIdx) < len(remRefs) {
+				remRefs[ext.BlockIdx]++
+			}
+		}
+	}
+
+	return &V3VariantCache{
+		r:         r,
+		v3:        v3,
+		maxWindow: maxWindow,
+		blockDec:  NewV3BlockDecoder(dict, maxWindow),
+		remRefs:   remRefs,
+		blockWins: make([]uint64, len(v3.Blocks)),
+		entries:   make(map[uint32][]byte),
+		errs:      make(map[uint32]error),
+	}, nil
+}
+
+// Close releases the underlying block decoder and all cached block buffers.
+func (c *V3VariantCache) Close() {
+	if c == nil {
+		return
+	}
+	if c.blockDec != nil {
+		c.blockDec.Close()
+		c.blockDec = nil
+	}
+	clear(c.entries)
+	clear(c.errs)
+	c.usedBytes = 0
+	c.workBuf = nil
+	c.scratchBuf.Reset()
+}
+
+// SkipVariant decrements remaining block reference counts for an already-handled
+// (for example, aliased) variant and immediately evicts blocks whose remaining count hits zero.
+func (c *V3VariantCache) SkipVariant(level string) error {
+	if c == nil || c.v3 == nil {
+		return ErrInvalidV3Index
+	}
+	variant, found := c.v3.FindVariant(level)
+	if !found {
+		return fmt.Errorf("%w: variant %q not found", ErrInvalidVariant, level)
+	}
+	c.releaseRemaining(variant.Extents)
+	return nil
+}
+
+// ReconstructVariant streams, verifies per-block SHA-256 hashes, unfilters using a scratch extent
+// buffer so cached blocks stay immutable, and verifies OrigSHA256 for the named variant.
+func (c *V3VariantCache) ReconstructVariant(level string, w io.Writer) error {
+	if c == nil || c.r == nil || c.v3 == nil || c.blockDec == nil || w == nil {
+		return ErrInvalidV3Index
+	}
+	variant, found := c.v3.FindVariant(level)
+	if !found {
+		return fmt.Errorf("%w: variant %q not found", ErrInvalidVariant, level)
+	}
+
+	maxRaw, preflightErr := c.preflightVariant(variant)
+	if preflightErr != nil {
+		c.releaseRemaining(variant.Extents)
+		return preflightErr
+	}
+
+	c.scratchBuf.Reset()
+	c.scratchBuf.Grow(int(maxRaw))
+	origHasher := sha256.New()
+	out := io.MultiWriter(w, origHasher)
+
+	var emitted uint64
+	nextExtent := 0
+	defer func() {
+		c.releaseRemaining(variant.Extents[nextExtent:])
+	}()
+
+	for ei, ext := range variant.Extents {
+		blk := c.v3.Blocks[ext.BlockIdx]
+		raw, dErr := c.decodeOrHit(ext.BlockIdx, blk)
+		nextExtent = ei + 1
+		if dErr != nil {
+			return fmt.Errorf("decompressing block %d (extent %d): %w", ext.BlockIdx, ei, dErr)
+		}
+		toEmit := raw
+		if ext.Filtered {
+			if cap(c.workBuf) < len(raw) {
+				c.workBuf = make([]byte, len(raw))
+			}
+			work := c.workBuf[:len(raw)]
+			copy(work, raw)
+			if fErr := ApplyExtentFilterInPlace(work, c.v3.Machine, ext.FilterBasePos, false); fErr != nil {
+				return fmt.Errorf("unfiltering extent %d: %w", ei, fErr)
+			}
+			toEmit = work
+		}
+		if _, wErr := out.Write(toEmit); wErr != nil {
+			return wErr
+		}
+		emitted += uint64(len(toEmit))
+	}
+
+	if emitted != variant.UncompressedSize {
+		return fmt.Errorf("%w: emitted %d bytes, expected %d", ErrV3CoverageMismatch, emitted, variant.UncompressedSize)
+	}
+	var sum [HashLen]byte
+	origSum := origHasher.Sum(sum[:0])
+	if !bytes.Equal(origSum, variant.OrigSHA256[:]) {
+		return fmt.Errorf("%w: variant %s expected %s, got %s",
+			ErrPayloadCorrupted,
+			variant.Level,
+			hex.EncodeToString(variant.OrigSHA256[:]),
+			hex.EncodeToString(origSum))
+	}
+	return nil
+}
+
+func (c *V3VariantCache) preflightVariant(variant *V3VariantMeta) (uint32, error) {
+	var maxRaw uint32
+	for _, ext := range variant.Extents {
+		if int(ext.BlockIdx) >= len(c.v3.Blocks) {
+			return 0, ErrInvalidV3Extent
+		}
+		blk := c.v3.Blocks[ext.BlockIdx]
+		if blk.Offset > math.MaxInt64 || int64(blk.RawSize) > V3MaxBlockRawSize {
+			return 0, ErrInvalidV3Block
+		}
+		if blk.RawSize > maxRaw {
+			maxRaw = blk.RawSize
+		}
+		if blk.Codec != V3CodecZstd {
+			continue
+		}
+		win := c.blockWins[ext.BlockIdx]
+		if win == 0 {
+			var err error
+			// #nosec G115 -- checked <= math.MaxInt64 above
+			win, err = codec.InspectZstdFrameWindow(c.r, int64(blk.Offset), int64(blk.CompressedSize))
+			if err != nil {
+				return 0, err
+			}
+			c.blockWins[ext.BlockIdx] = win
+		}
+		if c.maxWindow > 0 && win > c.maxWindow {
+			return 0, fmt.Errorf("%w: inspected zstd window %d exceeds limit %d", codec.ErrWindowSizeExceeded, win, c.maxWindow)
+		}
+	}
+	return maxRaw, nil
+}
+
+func (c *V3VariantCache) decodeOrHit(blkIdx uint32, blk V3BlockMeta) ([]byte, error) {
+	if cachedErr, failed := c.errs[blkIdx]; failed {
+		if c.remRefs[blkIdx] > 0 {
+			c.remRefs[blkIdx]--
+		}
+		if c.remRefs[blkIdx] <= 0 {
+			delete(c.errs, blkIdx)
+		}
+		return nil, cachedErr
+	}
+	if cached, ok := c.entries[blkIdx]; ok {
+		if c.remRefs[blkIdx] > 0 {
+			c.remRefs[blkIdx]--
+		}
+		if c.remRefs[blkIdx] <= 0 {
+			delete(c.entries, blkIdx)
+			c.usedBytes -= int64(len(cached))
+		}
+		return cached, nil
+	}
+	if err := c.blockDec.decodeBlock(c.r, blk, &c.scratchBuf, c.blockWins[blkIdx]); err != nil {
+		if c.remRefs[blkIdx] > 0 {
+			c.remRefs[blkIdx]--
+		}
+		if c.remRefs[blkIdx] > 0 {
+			c.errs[blkIdx] = err
+		}
+		return nil, err
+	}
+	raw := c.scratchBuf.Bytes()
+	if c.remRefs[blkIdx] > 0 {
+		c.remRefs[blkIdx]--
+	}
+	if c.remRefs[blkIdx] > 0 && c.usedBytes+int64(len(raw)) <= v3VariantCacheMaxBytes {
+		cp := make([]byte, len(raw))
+		copy(cp, raw)
+		c.entries[blkIdx] = cp
+		c.usedBytes += int64(len(cp))
+		return cp, nil
+	}
+	return raw, nil
+}
+
+func (c *V3VariantCache) releaseRemaining(extents []V3Extent) {
+	for _, ext := range extents {
+		if int(ext.BlockIdx) >= len(c.remRefs) {
+			continue
+		}
+		if c.remRefs[ext.BlockIdx] > 0 {
+			c.remRefs[ext.BlockIdx]--
+		}
+		if c.remRefs[ext.BlockIdx] <= 0 {
+			if cached, ok := c.entries[ext.BlockIdx]; ok {
+				delete(c.entries, ext.BlockIdx)
+				c.usedBytes -= int64(len(cached))
+			}
+			delete(c.errs, ext.BlockIdx)
+		}
+	}
 }

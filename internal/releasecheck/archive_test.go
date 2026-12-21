@@ -1554,3 +1554,169 @@ func BenchmarkValidateArchiveRetainOption(b *testing.B) {
 		})
 	}
 }
+
+func TestValidateArchiveFormatV3CacheAndSpooledCorruption(t *testing.T) {
+	t.Parallel()
+
+	contract, err := releasecheck.NewReleaseContract("0.2.3")
+	require.NoError(t, err)
+	tiers := contract.ExpectedTiers[releasecheck.ArchAMD64]
+
+	baseGo := getCompiledTestBinary(t, releasecheck.ArchAMD64, "v1")
+	const largePadding = 4*1024*1024 + 2048
+	sharedPad := bytes.Repeat([]byte("V3_SHARED_PADDING_0123456789ABCDEF"), largePadding/34)
+
+	work := t.TempDir()
+	stubPath := filepath.Join(work, "stub")
+	require.NoError(t, os.WriteFile(stubPath, baseGo, 0o755))
+
+	buildV3Archive := func(name string, spooledAll bool, mutateFat func([]byte) []byte) string {
+		opts := pack.DefaultOptions()
+		opts.FormatVersion = format.FormatVersion3
+		opts.StubPath = stubPath
+		opts.TargetArch = releasecheck.ArchAMD64
+		opts.AppName = releasecheck.ReleaseProjectName
+		opts.Compression = codec.AlgorithmZstd
+		opts.CompressionLevel = "fastest"
+		opts.EnableDict = true
+		opts.DictSize = 8192
+		opts.OutputPath = filepath.Join(work, name+"-fat")
+		opts.SkipELFValidation = true
+		for _, tier := range tiers {
+			payload := getCompiledTestBinary(t, releasecheck.ArchAMD64, tier)
+			if spooledAll {
+				payload = append(bytes.Clone(payload), sharedPad...)
+			}
+			p := filepath.Join(work, name+"-"+tier)
+			require.NoError(t, os.WriteFile(p, payload, 0o755))
+			opts.Variants[tier] = p
+		}
+		_, packErr := pack.Pack(opts)
+		require.NoError(t, packErr)
+
+		fatBytes, readErr := os.ReadFile(opts.OutputPath)
+		require.NoError(t, readErr)
+		if mutateFat != nil {
+			fatBytes = mutateFat(fatBytes)
+		}
+
+		archivePath := filepath.Join(work, name+".tar.gz")
+		createOrderedTarGz(t, archivePath, []tarEntry{
+			{Name: releasecheck.ReleaseProjectName, Data: fatBytes, Mode: 0o755},
+			{Name: releasecheck.ReleaseFullStub, Data: baseGo, Mode: 0o755},
+			{Name: releasecheck.ReleaseMinStub, Data: baseGo, Mode: 0o755},
+			{Name: testReadme, Data: []byte("# README"), Mode: 0o644},
+		})
+		return archivePath
+	}
+
+	// 1. Inline Format v3 with RetainVariantData=true & false.
+	inlineArchive := buildV3Archive("v3-inline", false, nil)
+	for _, retain := range []bool{false, true} {
+		facts, valErr := releasecheck.ValidateArchiveWithOptions(
+			inlineArchive,
+			releasecheck.ArchAMD64,
+			contract,
+			releasecheck.ValidateOptions{RetainVariantData: retain},
+		)
+		require.NoError(t, valErr)
+		for _, tier := range tiers {
+			vf := facts.EmbeddedVariants[tier]
+			require.NotNil(t, vf)
+			assert.Len(t, vf.SHA256, 64)
+			if retain {
+				assert.Equal(t, getCompiledTestBinary(t, releasecheck.ArchAMD64, tier), vf.Data)
+			} else {
+				assert.Nil(t, vf.Data)
+			}
+		}
+		require.NoError(t, facts.Cleanup())
+	}
+
+	// 2. Spooled (>4 MiB) Format v3 across all 4 tiers sharing large blocks.
+	spooledArchive := buildV3Archive("v3-spooled", true, nil)
+	factsSpooled, err := releasecheck.ValidateArchive(spooledArchive, releasecheck.ArchAMD64, contract)
+	require.NoError(t, err)
+	for _, tier := range tiers {
+		vf := factsSpooled.EmbeddedVariants[tier]
+		require.NotNil(t, vf)
+		assert.Nil(t, vf.Data)
+		assert.NotNil(t, vf.BuildInfo)
+		assert.NotNil(t, vf.ELFHeader)
+		assert.Len(t, vf.SHA256, 64)
+	}
+	matches, err := filepath.Glob(filepath.Join(factsSpooled.StagingDir, "variant-spool-*"))
+	require.NoError(t, err)
+	assert.Empty(t, matches)
+	require.NoError(t, factsSpooled.Cleanup())
+
+	// 3. Corrupted compressed block payload on inline and spooled Format v3 fails with ErrDecompressionFailed,
+	//    and corrupted block SHA-256 fails with ErrPayloadCorrupted.
+	for _, tc := range []struct {
+		name    string
+		spooled bool
+	}{
+		{name: "inline_corrupt_block", spooled: false},
+		{name: "spooled_corrupt_block", spooled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corruptArchive := buildV3Archive(tc.name, tc.spooled, func(fatBytes []byte) []byte {
+				idx, rErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+				require.NoError(t, rErr)
+				require.NotNil(t, idx.V3)
+				mut := bytes.Clone(fatBytes)
+				mut[idx.V3.Blocks[0].Offset] ^= 0xff
+				return mut
+			})
+			_, valErr := releasecheck.ValidateArchive(corruptArchive, releasecheck.ArchAMD64, contract)
+			require.ErrorIs(t, valErr, codec.ErrDecompressionFailed)
+
+			corruptBlockHashArchive := buildV3Archive(tc.name+"-hash", tc.spooled, func(fatBytes []byte) []byte {
+				idx, rErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+				require.NoError(t, rErr)
+				require.NotNil(t, idx.V3)
+				v3Copy := *idx.V3
+				v3Copy.Blocks = append([]format.V3BlockMeta(nil), idx.V3.Blocks...)
+				v3Copy.Blocks[0].SHA256[0] ^= 0xff
+				poolEnd := int64(idx.V3.Blocks[len(idx.V3.Blocks)-1].Offset) +
+					int64(idx.V3.Blocks[len(idx.V3.Blocks)-1].CompressedSize)
+				var rebuilt bytes.Buffer
+				rebuilt.Write(fatBytes[:poolEnd])
+				_, wErr := format.WriteV3IndexAndTrailer(&rebuilt, &v3Copy, poolEnd)
+				require.NoError(t, wErr)
+				return rebuilt.Bytes()
+			})
+			_, valErr = releasecheck.ValidateArchive(corruptBlockHashArchive, releasecheck.ArchAMD64, contract)
+			require.ErrorIs(t, valErr, format.ErrPayloadCorrupted)
+		})
+	}
+
+	// 4. Corrupted OrigSHA256 in Format v3 index fails with ErrPayloadCorrupted on inline and spooled paths.
+	for _, tc := range []struct {
+		name    string
+		spooled bool
+	}{
+		{name: "inline_corrupt_orig_sha", spooled: false},
+		{name: "spooled_corrupt_orig_sha", spooled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corruptOrigArchive := buildV3Archive(tc.name, tc.spooled, func(fatBytes []byte) []byte {
+				idx, rErr := format.ReadTrailerAndIndex(bytes.NewReader(fatBytes), int64(len(fatBytes)))
+				require.NoError(t, rErr)
+				require.NotNil(t, idx.V3)
+				v3Copy := *idx.V3
+				v3Copy.Variants = append([]format.V3VariantMeta(nil), idx.V3.Variants...)
+				v3Copy.Variants[0].OrigSHA256[0] ^= 0xff
+				poolEnd := int64(idx.V3.Blocks[len(idx.V3.Blocks)-1].Offset) +
+					int64(idx.V3.Blocks[len(idx.V3.Blocks)-1].CompressedSize)
+				var rebuilt bytes.Buffer
+				rebuilt.Write(fatBytes[:poolEnd])
+				_, wErr := format.WriteV3IndexAndTrailer(&rebuilt, &v3Copy, poolEnd)
+				require.NoError(t, wErr)
+				return rebuilt.Bytes()
+			})
+			_, valErr := releasecheck.ValidateArchive(corruptOrigArchive, releasecheck.ArchAMD64, contract)
+			require.ErrorIs(t, valErr, format.ErrPayloadCorrupted)
+		})
+	}
+}

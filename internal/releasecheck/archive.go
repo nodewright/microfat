@@ -444,14 +444,35 @@ func decompressAndVerifyVariants(
 		tierMap[t] = true
 	}
 
+	var v3Cache *format.V3VariantCache
+	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+		var err error
+		v3Cache, err = format.NewV3VariantCache(f, idx.V3, dictBytes, 0)
+		if err != nil {
+			return err
+		}
+		defer v3Cache.Close()
+	}
+
 	var smallBuf bytes.Buffer
 	hashBuf := make([]byte, variantHashBufBytes)
-	for _, v := range idx.Variants {
+	for i, v := range idx.Variants {
 		if !tierMap[v.Level] {
 			return fmt.Errorf("unexpected variant level %s in %s fat binary", v.Level, idx.TargetArch)
 		}
 
-		vf, err := verifyAndExtractVariantFacts(f, idx, v, dictBytes, facts.StagingDir, opts, &smallBuf, hashBuf)
+		var v3Var *format.V3VariantMeta
+		if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+			if i < len(idx.V3.Variants) && idx.V3.Variants[i].Level == v.Level {
+				v3Var = &idx.V3.Variants[i]
+			} else if foundVar, ok := idx.V3.FindVariant(v.Level); ok {
+				v3Var = foundVar
+			} else {
+				return fmt.Errorf("decompressing variant %s: %w", v.Level, format.ErrInvalidVariant)
+			}
+		}
+
+		vf, err := verifyAndExtractVariantFacts(f, idx, v3Cache, v3Var, v, dictBytes, facts.StagingDir, opts, &smallBuf, hashBuf)
 		if err != nil {
 			return err
 		}
@@ -469,6 +490,8 @@ func decompressAndVerifyVariants(
 func verifyAndExtractVariantFacts(
 	f *os.File,
 	idx *format.Index,
+	v3Cache *format.V3VariantCache,
+	v3Var *format.V3VariantMeta,
 	v format.VariantEntry,
 	dictBytes []byte,
 	stagingDir string,
@@ -480,7 +503,7 @@ func verifyAndExtractVariantFacts(
 		return verifyUncompressedV2VariantFacts(f, v, hashBuf)
 	}
 	if !opts.RetainVariantData && v.UncompressedSize > variantInlineThresholdBytes {
-		return verifySpooledVariantFacts(f, idx, v, dictBytes, stagingDir)
+		return verifySpooledVariantFactsWithCache(f, idx, v3Cache, v3Var, v, dictBytes, stagingDir)
 	}
 
 	var targetBuf *bytes.Buffer
@@ -491,15 +514,9 @@ func verifyAndExtractVariantFacts(
 		targetBuf = smallBuf
 	}
 
-	hasher := sha256.New()
-	mw := io.MultiWriter(targetBuf, hasher)
-	if err := writeDecompressedVariant(f, idx, v, dictBytes, mw); err != nil {
+	actualHash, err := verifyDecompressedVariantToWriter(f, idx, v3Cache, v3Var, v, dictBytes, targetBuf)
+	if err != nil {
 		return nil, err
-	}
-
-	actualHash := hex.EncodeToString(hasher.Sum(nil))
-	if actualHash != v.SHA256 {
-		return nil, fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
 	}
 
 	payloadBytes := targetBuf.Bytes()
@@ -543,6 +560,18 @@ func verifySpooledVariantFacts(
 	dictBytes []byte,
 	stagingDir string,
 ) (*VariantFacts, error) {
+	return verifySpooledVariantFactsWithCache(f, idx, nil, nil, v, dictBytes, stagingDir)
+}
+
+func verifySpooledVariantFactsWithCache(
+	f *os.File,
+	idx *format.Index,
+	v3Cache *format.V3VariantCache,
+	v3Var *format.V3VariantMeta,
+	v format.VariantEntry,
+	dictBytes []byte,
+	stagingDir string,
+) (*VariantFacts, error) {
 	tmpFile, err := os.CreateTemp(stagingDir, "variant-spool-*")
 	if err != nil {
 		return nil, fmt.Errorf("creating variant spool file for %s: %w", v.Level, err)
@@ -554,29 +583,66 @@ func verifySpooledVariantFacts(
 		_ = os.Remove(tmpPath)
 	}()
 
-	hasher := sha256.New()
-	mw := io.MultiWriter(tmpFile, hasher)
-	if err := writeDecompressedVariant(f, idx, v, dictBytes, mw); err != nil {
+	actualHash, err := verifyDecompressedVariantToWriter(f, idx, v3Cache, v3Var, v, dictBytes, tmpFile)
+	if err != nil {
 		return nil, err
 	}
+	return buildVariantFactsFromReader(v, actualHash, tmpFile), nil
+}
 
+func verifyDecompressedVariantToWriter(
+	f *os.File,
+	idx *format.Index,
+	v3Cache *format.V3VariantCache,
+	v3Var *format.V3VariantMeta,
+	v format.VariantEntry,
+	dictBytes []byte,
+	dst io.Writer,
+) (string, error) {
+	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
+		if err := writeDecompressedVariant(f, idx, v3Cache, v, dictBytes, dst); err != nil {
+			return "", err
+		}
+		if v3Var == nil {
+			return "", fmt.Errorf("decompressing variant %s: %w", v.Level, format.ErrInvalidV3Index)
+		}
+		if !format.ValidateChecksum(v.SHA256) {
+			return "", fmt.Errorf("%w: invalid checksum for variant %s", format.ErrInvalidChecksum, v.Level)
+		}
+		expectedV3Hash := hex.EncodeToString(v3Var.OrigSHA256[:])
+		if !strings.EqualFold(v.SHA256, expectedV3Hash) {
+			return "", fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, expectedV3Hash)
+		}
+		return strings.ToLower(v.SHA256), nil
+	}
+
+	hasher := sha256.New()
+	mw := io.MultiWriter(dst, hasher)
+	if err := writeDecompressedVariant(f, idx, nil, v, dictBytes, mw); err != nil {
+		return "", err
+	}
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
 	if actualHash != v.SHA256 {
-		return nil, fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
+		return "", fmt.Errorf("checksum mismatch for variant %s: expected %s, got %s", v.Level, v.SHA256, actualHash)
 	}
-	return buildVariantFactsFromReader(v, actualHash, tmpFile), nil
+	return actualHash, nil
 }
 
 func writeDecompressedVariant(
 	f *os.File,
 	idx *format.Index,
+	v3Cache *format.V3VariantCache,
 	v format.VariantEntry,
 	dictBytes []byte,
 	w io.Writer,
 ) error {
 	var decompErr error
 	if idx.Version == format.FormatVersion3 && idx.V3 != nil {
-		decompErr = format.ReconstructV3Variant(f, idx.V3, v.Level, w, dictBytes, 0)
+		if v3Cache != nil {
+			decompErr = v3Cache.ReconstructVariant(v.Level, w)
+		} else {
+			decompErr = format.ReconstructV3Variant(f, idx.V3, v.Level, w, dictBytes, 0)
+		}
 	} else {
 		c, err := codec.Get(v.Compression)
 		if err != nil {
