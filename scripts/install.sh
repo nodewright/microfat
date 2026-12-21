@@ -6,7 +6,7 @@ microfat_bootstrap() (
     set -euo pipefail
     IFS=$'\n\t'
 
-    readonly helper_version='0.5.1'
+    readonly helper_version='0.6.0'
     # renovate: datasource=github-release-attachments depName=sigstore/cosign
     readonly cosign_amd64='v3.1.7@51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe'
     # renovate: datasource=github-release-attachments depName=sigstore/cosign

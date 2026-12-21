@@ -218,7 +218,7 @@ toolchain differences as well as `v0.6.0` code changes, whereas within-run `v3-v
 ### 2. Comparison Against `v0.4.1` Controls
 
 - **Warm-cache verification (`warm_auto_ns`):** With AVX2/SSSE3 `FastSha256` (`#748`) and
-  `zrip-decode` `0.8.26`, `v0.6.0` beats `v0.4.1` on `amd64` `warm_auto` across all `8/8` Format
+  `zrip-decode` `0.8.25` (`Cargo.lock` `0.8.27`), `v0.6.0` beats `v0.4.1` on `amd64` `warm_auto` across all `8/8` Format
   v2 (`-10.10%` to `-13.70%`, `18.02–18.39 ms` vs `20.25–21.06 ms`) and `8/8` Format v3
   (`-8.51%` to `-11.47%`) arms, and matches or beats `v0.4.1` on `arm64` (`-3.49%` to `-5.29%` on
   Format v2, statistically tied `-1.62%` to `+0.99%` on Format v3).
