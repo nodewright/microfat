@@ -211,6 +211,50 @@ func (g *SPDXGraph) ValidateAttribution(c *Catalog) error {
 	return g.checkTools(c.BOM.Metadata.Tools)
 }
 
+func (g *SPDXGraph) checkAgentReference(id, role, localPrefix string, attributed map[string]bool) error {
+	if node, ok := g.Nodes[id]; ok {
+		kind := text(node["type"])
+		if !isSPDXAgentType(kind) {
+			return fmt.Errorf("SPDX %s reference %s has non-agent type %s", role, id, kind)
+		}
+	} else if localPrefix != "" && strings.HasPrefix(id, localPrefix) {
+		return fmt.Errorf("SPDX %s references missing local node %s", role, id)
+	}
+	attributed[id] = true
+	return nil
+}
+
+func (g *SPDXGraph) markCustomLicenseTargets(licNode Object, used map[string]bool) error {
+	if text(licNode[spdxKeyType]) != spdxTypeLicenseExpression {
+		return nil
+	}
+	for _, raw := range array(licNode["simplelicensing_customIdToUri"]) {
+		targetID := text(object(raw)["value"])
+		target := g.Nodes[targetID]
+		if text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
+			return fmt.Errorf("SPDX custom license target %s is missing or has the wrong type", targetID)
+		}
+		used[targetID] = true
+	}
+	return nil
+}
+
+func (g *SPDXGraph) checkComponentAgents(localPrefix string, attributed map[string]bool) error {
+	for _, comp := range g.Components {
+		if id := text(comp["suppliedBy"]); id != "" {
+			if err := g.checkAgentReference(id, "suppliedBy", localPrefix, attributed); err != nil {
+				return err
+			}
+		}
+		for _, rawID := range array(comp["originatedBy"]) {
+			if err := g.checkAgentReference(text(rawID), "originatedBy", localPrefix, attributed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // Every tool and license must be attributed, and licenses must describe actual
 // inventoried components. Schema-valid extra nodes are not release inventory.
 func (g *SPDXGraph) checkAttributionNodes() error {
@@ -223,18 +267,14 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 	if docBase != "" {
 		localPrefix = docBase + "#"
 	}
-	createdBy := map[string]bool{}
+	attributed := map[string]bool{}
 	for _, rawID := range array(g.Creation["createdBy"]) {
-		id := text(rawID)
-		if node, ok := g.Nodes[id]; ok {
-			kind := text(node["type"])
-			if kind != "Agent" && kind != "Organization" {
-				return fmt.Errorf("SPDX createdBy reference %s has non-agent type %s", id, kind)
-			}
-		} else if localPrefix != "" && strings.HasPrefix(id, localPrefix) {
-			return fmt.Errorf("SPDX createdBy references missing local node %s", id)
+		if err := g.checkAgentReference(text(rawID), "createdBy", localPrefix, attributed); err != nil {
+			return err
 		}
-		createdBy[id] = true
+	}
+	if err := g.checkComponentAgents(localPrefix, attributed); err != nil {
+		return err
 	}
 	for from, ids := range g.Edges["hasDeclaredLicense"] {
 		kind := text(g.Nodes[from]["type"])
@@ -243,16 +283,19 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 		}
 		for _, id := range ids {
 			used[id] = true
+			if err := g.markCustomLicenseTargets(g.Nodes[id], used); err != nil {
+				return err
+			}
 		}
 	}
 	for id, node := range g.Nodes {
 		switch text(node["type"]) {
 		case "CreationInfo", "SpdxDocument", "Relationship", spdxFile, spdxPackage:
-		case "Agent", "Organization":
-			if !createdBy[id] {
+		case "Agent", "Organization", "Person", "SoftwareAgent":
+			if !attributed[id] {
 				return fmt.Errorf("unattributed SPDX creator agent %s", id)
 			}
-		case "Tool", "simplelicensing_LicenseExpression", "simplelicensing_SimpleLicensingText":
+		case spdxTypeTool, spdxTypeLicenseExpression, spdxTypeSimpleLicensingText:
 			if !used[id] {
 				return fmt.Errorf("unattributed SPDX tool or license %s", id)
 			}
@@ -261,6 +304,22 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 		}
 	}
 	return nil
+}
+
+func (g *SPDXGraph) resolveCustomLicenseText(node Object) (string, bool) {
+	entries := array(node["simplelicensing_customIdToUri"])
+	if len(entries) != 1 {
+		return "", false
+	}
+	entry := object(entries[0])
+	if text(entry["key"]) != text(node["simplelicensing_licenseExpression"]) {
+		return "", false
+	}
+	target := g.Nodes[text(entry["value"])]
+	if text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
+		return "", false
+	}
+	return text(target["simplelicensing_licenseText"]), true
 }
 
 func (g *SPDXGraph) checkLicenses(licenses *cdx.Licenses, ids []string) error {
@@ -291,9 +350,13 @@ func (g *SPDXGraph) checkLicenses(licenses *cdx.Licenses, ids []string) error {
 	for _, id := range ids {
 		node := g.Nodes[id]
 		switch text(node["type"]) {
-		case "simplelicensing_LicenseExpression":
-			actual = append(actual, "expression:"+text(node["simplelicensing_licenseExpression"]))
-		case "simplelicensing_SimpleLicensingText":
+		case spdxTypeLicenseExpression:
+			if licText, ok := g.resolveCustomLicenseText(node); ok {
+				actual = append(actual, "text:"+licText)
+			} else {
+				actual = append(actual, "expression:"+text(node["simplelicensing_licenseExpression"]))
+			}
+		case spdxTypeSimpleLicensingText:
 			actual = append(actual, "text:"+text(node["simplelicensing_licenseText"]))
 		default:
 			return fmt.Errorf("declared license target has the wrong type")
