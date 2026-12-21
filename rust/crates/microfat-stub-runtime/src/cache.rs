@@ -1135,6 +1135,72 @@ mod tests {
         dir
     }
 
+    fn open_test_dir_fd(dir: &Path) -> OwnedFd {
+        let dir_c = bytes_to_cstr(dir.as_os_str().as_bytes()).unwrap();
+        let dir_raw = unsafe {
+            libc::open(
+                dir_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_raw >= 0);
+        OwnedFd::from_raw(dir_raw)
+    }
+
+    struct CacheV2Fixture {
+        dir: PathBuf,
+        src_path: PathBuf,
+        src_fd: OwnedFd,
+        dir_fd: OwnedFd,
+        sha: [u8; 32],
+        variant: SelectedVariant<'static>,
+    }
+
+    impl CacheV2Fixture {
+        fn new(label: &str, payload: &[u8]) -> Self {
+            let sha = FastSha256::digest(payload);
+            let dir = make_temp_dir(label);
+            let src_path = dir.join("source.bin");
+            fs::write(&src_path, payload).unwrap();
+            let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+            let src_fd = open_nul_readonly(&src_c).unwrap();
+            let dir_fd = open_test_dir_fd(&dir);
+            let variant = SelectedVariant {
+                level: b"v3",
+                offset: 0,
+                compressed_size: payload.len() as u64,
+                uncompressed_size: payload.len() as u64,
+                sha256: sha,
+                compression: Compression::None,
+                rank: 3,
+            };
+            Self {
+                dir,
+                src_path,
+                src_fd,
+                dir_fd,
+                sha,
+                variant,
+            }
+        }
+
+        fn summary(&self) -> DispatchVariant<'_> {
+            DispatchVariant::from(&self.variant)
+        }
+
+        fn source(&self) -> ExtractionSource<'_> {
+            ExtractionSource::V2 {
+                variant: &self.variant,
+                dict_bytes: None,
+                zstd_max_window: microfat_stub_core::codec_bounds::MAX_ZSTD_WINDOW,
+            }
+        }
+
+        fn hex_name(&self) -> String {
+            String::from_utf8(encode_hex_sha256(&self.sha).to_vec()).unwrap()
+        }
+    }
+
     fn try_open_warm_cache_in_dir(
         dir: &Path,
         expected_sha256: &[u8; 32],
@@ -1155,44 +1221,14 @@ mod tests {
     fn cold_cache_materializes_and_blocks_chaos_targets() {
         let euid = unsafe { libc::geteuid() };
         let payload = b"#!/bin/sh\necho microfat-cache-ok\n";
-        let sha = FastSha256::digest(payload);
-
-        let dir = make_temp_dir("cold");
-        let dir_c = bytes_to_cstr(dir.as_os_str().as_bytes()).unwrap();
-        let src_path = dir.join("source.bin");
-        fs::write(&src_path, payload).unwrap();
-        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&src_c).unwrap();
-
-        let dir_raw = unsafe {
-            libc::open(
-                dir_c.as_ptr().cast(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        assert!(dir_raw >= 0);
-        let dir_fd = OwnedFd::from_raw(dir_raw);
-
-        let variant = SelectedVariant {
-            level: b"v3",
-            offset: 0,
-            compressed_size: payload.len() as u64,
-            uncompressed_size: payload.len() as u64,
-            sha256: sha,
-            compression: Compression::None,
-            rank: 3,
-        };
-        let summary = DispatchVariant::from(&variant);
-        let source = ExtractionSource::V2 {
-            variant: &variant,
-            dict_bytes: None,
-            zstd_max_window: microfat_stub_core::codec_bounds::MAX_ZSTD_WINDOW,
-        };
+        let fixture = CacheV2Fixture::new("cold", payload);
+        let summary = fixture.summary();
+        let source = fixture.source();
 
         let mat_fd = materialize_and_open_in_dir_fd(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             euid,
-            src_fd.as_raw_fd(),
+            fixture.src_fd.as_raw_fd(),
             None,
             &summary,
             source,
@@ -1203,14 +1239,14 @@ mod tests {
         assert_eq!(got.as_slice(), payload);
         drop(mat_fd);
 
-        let hex_name = String::from_utf8(encode_hex_sha256(&sha).to_vec()).unwrap();
-        let entry_path = dir.join(&hex_name);
+        let hex_name = fixture.hex_name();
+        let entry_path = fixture.dir.join(&hex_name);
         let meta = fs::symlink_metadata(&entry_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o700);
 
         let mut bad_summary = summary;
         bad_summary.sha256[0] ^= 0xff;
-        let mut bad_variant = variant;
+        let mut bad_variant = fixture.variant;
         bad_variant.sha256 = bad_summary.sha256;
         let bad_source = ExtractionSource::V2 {
             variant: &bad_variant,
@@ -1218,9 +1254,9 @@ mod tests {
             zstd_max_window: microfat_stub_core::codec_bounds::MAX_ZSTD_WINDOW,
         };
         assert!(materialize_and_open_in_dir_fd(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             euid,
-            src_fd.as_raw_fd(),
+            fixture.src_fd.as_raw_fd(),
             None,
             &bad_summary,
             bad_source,
@@ -1228,7 +1264,7 @@ mod tests {
         .is_err());
 
         assert!(matches!(
-            try_open_warm_cache_in_dir(&dir, &sha, payload.len() as u64, euid),
+            try_open_warm_cache_in_dir(&fixture.dir, &fixture.sha, payload.len() as u64, euid),
             Ok(CacheOutcome::Hit(_))
         ));
 
@@ -1236,13 +1272,13 @@ mod tests {
         let entry_c = bytes_to_cstr(entry_path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(entry_c.as_ptr().cast(), 0o600) }, 0);
         assert!(matches!(
-            try_open_warm_cache_in_dir(&dir, &sha, payload.len() as u64, euid),
+            try_open_warm_cache_in_dir(&fixture.dir, &fixture.sha, payload.len() as u64, euid),
             Err(CacheError::Unsafe(_))
         ));
         assert!(materialize_and_open_in_dir_fd(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             euid,
-            src_fd.as_raw_fd(),
+            fixture.src_fd.as_raw_fd(),
             None,
             &summary,
             source,
@@ -1250,19 +1286,19 @@ mod tests {
         .is_err());
 
         fs::remove_file(&entry_path).unwrap();
-        symlink(&src_path, &entry_path).unwrap();
+        symlink(&fixture.src_path, &entry_path).unwrap();
         assert!(matches!(
-            try_open_warm_cache_in_dir(&dir, &sha, payload.len() as u64, euid),
+            try_open_warm_cache_in_dir(&fixture.dir, &fixture.sha, payload.len() as u64, euid),
             Err(CacheError::Unsafe(_))
         ));
         fs::remove_file(&entry_path).unwrap();
-        fs::set_permissions(&dir, Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&fixture.dir, Permissions::from_mode(0o777)).unwrap();
         assert!(matches!(
-            try_open_warm_cache_in_dir(&dir, &sha, payload.len() as u64, euid),
+            try_open_warm_cache_in_dir(&fixture.dir, &fixture.sha, payload.len() as u64, euid),
             Err(CacheError::Unsafe(_))
         ));
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fixture.dir);
     }
 
     #[test]
@@ -1275,15 +1311,7 @@ mod tests {
         assert!(!fd_is_noexec_mount(-1));
 
         let dir = make_temp_dir("exec-mount");
-        let dir_c = bytes_to_cstr(dir.as_os_str().as_bytes()).unwrap();
-        let raw_fd = unsafe {
-            libc::open(
-                dir_c.as_ptr().cast(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        assert!(raw_fd >= 0);
-        let fd = OwnedFd::from_raw(raw_fd);
+        let fd = open_test_dir_fd(&dir);
         assert!(!fd_is_noexec_mount(fd.as_raw_fd()));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1537,51 +1565,21 @@ mod tests {
     fn nonexec_materialize_skips_rehash_on_same_inode_and_preserves_fail_closed_rules() {
         let euid = unsafe { libc::geteuid() };
         let payload = b"#!/bin/sh\necho nonexec-prewarm-ok\n";
-        let sha = FastSha256::digest(payload);
-
-        let dir = make_temp_dir("nonexec");
-        let dir_c = bytes_to_cstr(dir.as_os_str().as_bytes()).unwrap();
-        let src_path = dir.join("source.bin");
-        fs::write(&src_path, payload).unwrap();
-        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&src_c).unwrap();
-        let dir_raw = unsafe {
-            libc::open(
-                dir_c.as_ptr().cast(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        assert!(dir_raw >= 0);
-        let dir_fd = OwnedFd::from_raw(dir_raw);
-
-        let variant = SelectedVariant {
-            level: b"v3",
-            offset: 0,
-            compressed_size: payload.len() as u64,
-            uncompressed_size: payload.len() as u64,
-            sha256: sha,
-            compression: Compression::None,
-            rank: 3,
-        };
-        let summary = DispatchVariant::from(&variant);
-        let source = ExtractionSource::V2 {
-            variant: &variant,
-            dict_bytes: None,
-            zstd_max_window: microfat_stub_core::codec_bounds::MAX_ZSTD_WINDOW,
-        };
+        let fixture = CacheV2Fixture::new("nonexec", payload);
+        let summary = fixture.summary();
 
         materialize_nonexec_in_dir_fd(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             euid,
-            src_fd.as_raw_fd(),
+            fixture.src_fd.as_raw_fd(),
             None,
             &summary,
-            source,
+            fixture.source(),
         )
         .expect("nonexec materialize should succeed");
 
-        let hex_name = String::from_utf8(encode_hex_sha256(&sha).to_vec()).unwrap();
-        let entry_path = dir.join(&hex_name);
+        let hex_name = fixture.hex_name();
+        let entry_path = fixture.dir.join(&hex_name);
         assert_eq!(fs::read(&entry_path).unwrap(), payload);
 
         // Concurrent replacement (mismatching inode) falls back to hash_fd_stream and unlinks corrupt own-UID regular file.
@@ -1591,11 +1589,11 @@ mod tests {
         assert_eq!(corrupt.len(), payload.len());
         fs::write(&entry_path, corrupt).unwrap();
         fs::set_permissions(&entry_path, Permissions::from_mode(0o700)).unwrap();
-        let stale_staged = fstat_fd(src_fd.as_raw_fd()); // different inode
+        let stale_staged = fstat_fd(fixture.src_fd.as_raw_fd()); // different inode
         let err = verify_nonexec_published_entry(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             &name_buf,
-            &sha,
+            &fixture.sha,
             payload.len() as u64,
             euid,
             stale_staged,
@@ -1608,11 +1606,11 @@ mod tests {
         );
 
         // Unsafe symlink or group-writable target must fail closed WITHOUT unlinking.
-        symlink(&src_path, &entry_path).unwrap();
+        symlink(&fixture.src_path, &entry_path).unwrap();
         let sym_err = verify_nonexec_published_entry(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             &name_buf,
-            &sha,
+            &fixture.sha,
             payload.len() as u64,
             euid,
             None,
@@ -1628,9 +1626,9 @@ mod tests {
         fs::write(&entry_path, payload).unwrap();
         fs::set_permissions(&entry_path, Permissions::from_mode(0o770)).unwrap();
         assert!(verify_nonexec_published_entry(
-            dir_fd.as_raw_fd(),
+            fixture.dir_fd.as_raw_fd(),
             &name_buf,
-            &sha,
+            &fixture.sha,
             payload.len() as u64,
             euid,
             None,
@@ -1641,6 +1639,6 @@ mod tests {
             "unsafe mode target must not be unlinked"
         );
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fixture.dir);
     }
 }
