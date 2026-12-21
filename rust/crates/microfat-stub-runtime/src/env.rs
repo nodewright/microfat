@@ -801,6 +801,7 @@ mod tests {
         let variant = DispatchVariant {
             level: b"v3",
             sha256: [0xbb; 32],
+            fsverity_sha256: None,
             uncompressed_size: 16 * 1024 * 1024,
         };
         let lim = CgroupLimits {

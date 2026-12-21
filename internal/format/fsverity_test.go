@@ -151,3 +151,24 @@ func TestFsVerityHasher_BoundedMemoryState(t *testing.T) {
 	delta := after.TotalAlloc - before.TotalAlloc
 	assert.LessOrEqual(t, delta, uint64(maxAllowedAlloc), "streaming FsVerityHasher must use <= 32 KiB bounded heap")
 }
+
+func TestFsVerityHasher_ResetZeroValueAndLevelGuard(t *testing.T) {
+	t.Parallel()
+
+	// Reset on zero-value hasher initializes level-0 SHA-256 state cleanly.
+	var zero FsVerityHasher
+	zero.Reset()
+	require.NotNil(t, zero.levels[0].h)
+	_, err := zero.Write([]byte("after-zero-reset"))
+	require.NoError(t, err)
+	assert.Equal(t, ComputeFsVeritySHA256([]byte("after-zero-reset")), zero.Sum())
+
+	// pushHash ignores levels at or above fsVerityMaxLevels without panicking.
+	zero.pushHash(fsVerityMaxLevels, [HashLen]byte{})
+	assert.Equal(t, ComputeFsVeritySHA256([]byte("after-zero-reset")), zero.Sum())
+
+	// Defensive Sum guard breaks cleanly if totalBytes > 0 without any level-1 hash.
+	emptyL1 := NewFsVerityHasher()
+	emptyL1.totalBytes = 1
+	assert.NotEqual(t, [HashLen]byte{}, emptyL1.Sum())
+}

@@ -3902,6 +3902,7 @@ func TestPrewarmAndVerifyFsVerityDeduplicationAndConflicts(t *testing.T) {
 		},
 	}
 	require.ErrorIs(t, ValidatePrewarmAdmission(invalidVerityIdx, nil, PrewarmOptions{}), format.ErrInvalidChecksum)
+	require.ErrorIs(t, validatePrewarmVariantEntry(&invalidVerityIdx.Variants[0]), format.ErrInvalidChecksum)
 
 	// Deduplication with matching (SHA256, UncompressedSize, FsVeritySHA256) succeeds and runs once.
 	dupV3 := &format.V3Index{

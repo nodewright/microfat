@@ -457,3 +457,131 @@ func TestRealKernelFsVerity_LiveOrFallback(t *testing.T) {
 	}
 	assert.FileExists(t, cachedPath)
 }
+
+func TestEnableFsVerityBeforePublish_ErrorBranches(t *testing.T) {
+	payload := []byte("fsverity-enable-error-branches-payload-0123456789")
+	entry := makeVerityTestEntry(payload)
+	var expectedVerity [format.HashLen]byte
+	require.True(t, decodeSHA256HexStack(entry.FsVeritySHA256, &expectedVerity))
+
+	openStaged := func(t *testing.T) (dir string, dirFD int, tmpName, tmpPath string, tmpFile *os.File, stat unix.Stat_t) {
+		t.Helper()
+		dir = t.TempDir()
+		require.NoError(t, os.Chmod(dir, 0o700))
+		var err error
+		dirFD, err = unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = unix.Close(dirFD) })
+
+		tmpName = ".exec-test.tmp"
+		tmpPath = filepath.Join(dir, tmpName)
+		tmpFile, err = os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o700)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			if tmpFile != nil {
+				_ = tmpFile.Close()
+			}
+		})
+		_, err = tmpFile.Write(payload)
+		require.NoError(t, err)
+		require.NoError(t, unix.Fstat(int(tmpFile.Fd()), &stat))
+		return dir, dirFD, tmpName, tmpPath, tmpFile, stat
+	}
+
+	t.Run("InvalidFsVerityHex", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		bad := *entry
+		bad.FsVeritySHA256 = "not-hex"
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), &bad)
+		require.ErrorIs(t, err, format.ErrInvalidChecksum)
+	})
+
+	t.Run("MissingStagedID", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, false, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+	})
+
+	t.Run("OpenReadOnlyError", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		origOpenAt := OpenFileAtFunc
+		t.Cleanup(func() { OpenFileAtFunc = origOpenAt })
+		OpenFileAtFunc = func(int, string) (int, error) { return -1, unix.EACCES }
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		require.ErrorIs(t, err, unix.EACCES)
+	})
+
+	t.Run("FstatReadOnlyError", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		origOpenAt := OpenFileAtFunc
+		t.Cleanup(func() { OpenFileAtFunc = origOpenAt })
+		OpenFileAtFunc = func(int, string) (int, error) { return -1, nil }
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+	})
+
+	t.Run("InvalidStagedMetadata", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		require.NoError(t, unix.Fchmod(int(tmpFile.Fd()), 0o600))
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		assert.Contains(t, err.Error(), "metadata invalid")
+	})
+
+	t.Run("CloseWritableError", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		ops := defaultMaterializeFileOps()
+		ops.close = func(f *os.File) error {
+			_ = f.Close()
+			return unix.EIO
+		}
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, ops, entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		require.ErrorIs(t, err, unix.EIO)
+		tmpFile = nil
+	})
+
+	t.Run("CloseReadOnlyErrorAfterEnableSuccess", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		installFsVerityHooks(t,
+			func(roFD int) (uint16, uint16, [format.HashLen]byte, bool, error) {
+				_ = unix.Close(roFD)
+				return uint16(fsVerityHashAlgSHA256), fsVerityDigestLen, expectedVerity, true, nil
+			},
+			func(int, *fsverityEnableArg) (bool, error) { return true, nil },
+		)
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		assert.Contains(t, err.Error(), "closing read-only fs-verity descriptor")
+	})
+
+	t.Run("CloseReadOnlyErrorAfterEnableFallback", func(t *testing.T) {
+		_, dirFD, tmpName, tmpPath, tmpFile, stat := openStaged(t)
+		installFsVerityHooks(t, nil, func(roFD int, _ *fsverityEnableArg) (bool, error) {
+			_ = unix.Close(roFD)
+			return true, unix.ENOTTY
+		})
+
+		err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stat, true, defaultMaterializeFileOps(), entry)
+		require.ErrorIs(t, err, format.ErrCacheWrite)
+		assert.Contains(t, err.Error(), "closing read-only descriptor")
+	})
+}
+
+func TestOpenAndValidateVariant_NilEntry(t *testing.T) {
+	t.Parallel()
+
+	_, err := OpenAndValidateVariantFDWithOpener("/nonexistent", nil, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nil variant entry")
+
+	_, err = OpenAndValidateVariantAtFDWithOpener(-1, "entry", nil, false, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nil variant entry")
+}
