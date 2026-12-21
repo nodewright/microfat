@@ -560,13 +560,20 @@ tasks:
       {{.TASK_ENV}}
       "$GO" run ./internal/cmd/ci-gate "$CI_EVENT" <<< "$CI_NEEDS"
   lint:
-    desc: Run mandatory Go, shell, pin, license, and documentation linters
+    desc: Run mandatory Go, shell, pin, license, duplication, and documentation linters
     cmds:
     - task: lint-go
     - task: lint-shell
     - task: lint-docs
     - task: lint-pins
     - task: lint-licenses
+    - task: lint-dupl
+  lint-dupl:
+    desc: Check Rust and Go sources for duplicated code blocks
+    cmds:
+    - |-
+      {{.TASK_ENV}}
+      "$GO" run ./internal/cmd/dupl-check --root .
   lint-pins:
     desc: Validate .config/tool-versions.env, Renovate digest/exclusion contracts, and Z3/Cosign pin invariants
     cmds:

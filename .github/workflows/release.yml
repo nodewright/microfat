@@ -119,6 +119,11 @@ jobs:
         timeout-minutes: 5
         run: task lint-licenses
 
+      - name: Check Rust and Go code duplication
+        id: dupl-gate
+        timeout-minutes: 5
+        run: task lint-dupl
+
       - name: Select native runtime release policy
         id: runtime-policy
         env:

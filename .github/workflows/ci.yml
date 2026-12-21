@@ -94,6 +94,12 @@ jobs:
         timeout-minutes: 5
         run: task lint-licenses
 
+      - name: Check Rust and Go code duplication
+        id: dupl-gate
+        if: steps.changes.outputs.run-code-checks == 'true'
+        timeout-minutes: 5
+        run: task lint-dupl
+
       - name: Verify toolchain and Renovate pin contracts
         id: pins-gate
         if: steps.changes.outputs.run-code-checks == 'true'
