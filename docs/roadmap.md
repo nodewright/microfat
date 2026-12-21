@@ -1,5 +1,9 @@
 # Production roadmap
 
+Updated 2026-12-21: `v0.6.0` passed source/candidate qualification, tag-bound hosted evidence, SLSA/OpenVEX,
+and advisory scan gates and was published immutable (`490955760`). Independently reviewed public
+archive audits and clean native bootstrap checks passed, the authenticated `v0.6.0` Homebrew recipe
+is merged, and final combined public installer/tap acceptance passed on both native architectures.
 Updated 2026-12-14: Realigned `v0.6.0`–`v0.8.0` roadmap against landed Wave 1–4 progress
 ([#747](https://github.com/nodewright/microfat/pull/747)–[#750](https://github.com/nodewright/microfat/pull/750),
 [#762](https://github.com/nodewright/microfat/pull/762)–[#768](https://github.com/nodewright/microfat/pull/768))
@@ -44,8 +48,15 @@ GitHub Projects coordinate active multi-wave releases alongside long-horizon pla
 
 ## Current baseline
 
-[v0.5.1](https://github.com/nodewright/microfat/releases/tag/v0.5.1) is the latest published
-release, published on 2026-12-08 at 08:05:48 UTC as immutable release `473301319` from source
+[v0.6.0](https://github.com/nodewright/microfat/releases/tag/v0.6.0) is the latest published
+release, published on 2026-12-21 at 11:36:36 UTC as immutable release `490955760` from source
+`f371b8381c4a05da78b6e171d4c730174c59cf19`, built with Go 1.27.5 and Rust 1.100.1. Its
+[acceptance record](releases/v0.6.0.md#release-acceptance) separates signed-candidate qualification,
+hosted measurements, SLSA/OpenVEX verification, publication, advisory scan, archive audit, and public
+installer/tap results.
+
+[v0.5.1](https://github.com/nodewright/microfat/releases/tag/v0.5.1) was published on
+2026-12-08 at 08:05:48 UTC as immutable release `473301319` from source
 `bf7d5e153c063b84f7df7e696912efccaf4302d7`, built with Go 1.27.4 and Rust 1.100.1. Its
 [acceptance record](releases/v0.5.1.md#release-acceptance) separates signed-candidate qualification,
 hosted measurements, SLSA/OpenVEX verification, publication, advisory scan, archive audit, and public
@@ -117,9 +128,9 @@ flowchart LR
     formal gates, Diátaxis portal`"] --> v051["`v0.5.1 (Shipped)
     Security hardening, v0.5.0 fixes,
     formal sync, CI/tap, #701/#702`"]
-    v051 --> v060["`v0.6.0 (Format v3 Perf & CI)
-    Landed: Waves 1–4 (#744/#742/#745/#731/#740) & CI sharding (#767/#768)
-    Gate #746: opt-in Format v3 retained · awaiting release tag`"]
+    v051 --> v060["`v0.6.0 (Shipped · 490955760)
+    Format v3 perf waves 1–4, CI sharding,
+    opt-in Format v3 retained, Go 1.27.5`"]
     v060 --> v070["`v0.7.0 (Enterprise, Rust ELF & Adoption)
     fs-verity, cache gc, CleanChildEnv, Rust/exec ELFs,
     #734/eval/Action/OCI/pkgs, FIPS, STIG, OpenSSF/SLSA L3`"]
@@ -141,7 +152,7 @@ flowchart LR
 | [v0.4.1](releases/v0.4.1.md) | Shipped | Security hardening, Format v2 index validation, launcher telemetry, and release tooling updates | Speculative format changes |
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 | [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
-| [v0.6.0](https://github.com/users/nodewright/projects/1) | In Progress | Completed Waves 1–4 (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers, `packV3` RAM/streaming `#739`/`#740`, `--prune-redundant` `#741`, `--v3-chunk-size` `#731`, `zrip-decode` `0.8.25` (`Cargo.lock` `0.8.27`) `#742`, `update` `#744`, zero-copy `pack`/`inspect` `#745`, CI sharding `#767`/`#768`) and `#746` `ADR-0014` paired re-qualification (`opt-in` Format v3 retained); awaiting maintainer release acceptance & tag | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
+| [v0.6.0](releases/v0.6.0.md) | Shipped | Format v3 decode/pack performance wave (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers, streaming `packV3`, `--prune-redundant`, `--v3-chunk-size`), `zrip-decode` `0.8.25` (`Cargo.lock` `0.8.27`), CLI/prewarm/update I/O elimination, CI sharding, correctness fixes, Go `1.27.5`, and `#746` `ADR-0014` re-qualification (`opt-in` Format v3 retained) | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
 | [v0.7.0](https://github.com/users/nodewright/projects/1) | Planned | Linux `fs-verity` O(1) warm-cache verification, bounded `cache status/gc`, `CleanChildEnv`, `--microfat:verify`, first-class Rust ELF packaging (`GNU_PROPERTY`, Cargo driver, `cargo-auditable`, `microfat-runtimeinfo`, plus optional `toolchain: exec` hook), adoption onboarding (`#734` `--variant-dir --verify`, `microfat-action`, `ghcr.io/nodewright/microfat` OCI image, K8s/distroless guides, `microfat eval` ROI slice of `#95`, signed APT/RPM/Nix/AUR packages), opt-in CDX 1.6/SPDX 2.3 SBOM compatibility, `GOFIPS140` lane, extended continuous fuzzing, DISA STIG qualification, OpenSSF Best Practices badge, and SLSA Build L3 evaluation | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
 | [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance (unblocked by additive Format v4 if still in `v4lab`) | Uncommitted `Future / Demand-Driven` proposals and non-blocking Format v4 research |
 
@@ -394,8 +405,8 @@ before re-running paired native qualification:
   2. **Sharded `coverage-unit` (`10m 16s` baseline) across 3 deterministic shards ([#767](https://github.com/nodewright/microfat/pull/767), [#768](https://github.com/nodewright/microfat/pull/768)):** Partitioned unit coverage across 3 parallel matrix shards (`internal/coveragegate` + `internal/cmd/coverage`) merging into a fast `coverage-gate` (`test`) job while preserving the exact unrounded `>= 95%` default/minimal statement coverage invariant and Codecov reporting.
   3. **Split `fuzz` & parallelized `runtimequalify` (`14m 04s` `amd64` / `12m 20s` `arm64` baseline) ([#767](https://github.com/nodewright/microfat/pull/767)):** Split `task fuzz FUZZTIME=2s` into Stage-2 `fuzz`, eliminated `O(N^2)` `summary.json` serialization in `internal/runtimequalify`, and enabled bounded `--workers` (`RUNTIME_WORKERS=4` in CI) while keeping concurrent stress cases serialized and results deterministically ordered.
   4. **Eliminated heavy test-binary fixtures, parallelized E2E setup & cached `build` `GOCACHE` ([#768](https://github.com/nodewright/microfat/pull/768)):** Replaced heavy `os.Executable()` test-binary fixtures with cached `internal/testutil.TinyGoBinaryBytes`, parallelized `tests/e2e` `TestMain` fixture setup and signature checks, moved `Verify real published signature rejection policy` into Stage-2 `contracts`, and added scoped `GOCACHE` caching for `build` compile + GoReleaser snapshot steps (preserving `rm -rf rust/target` and `diff -u` reproducibility verification).
-- **Exit gate (`#746` — `ADR-0014` default-promotion prep complete; awaiting maintainer release acceptance & tag):**
-  Paired native `amd64`/`arm64` re-qualification (`run_id=50558737739` at `66594b70`, `0` OOM kills and `0` candidate failures across `128/256/512 MiB` envelopes; see [v0.6.0 paired results](benchmarks/v060-paired-results.md)) cut `amd64` `pack_wall_ns` overhead from `+165.17%` to `+58.92%` (`4` regressed families) and improved `arm64` `cold_memfd_ns` to `-37.45%` (`8/8` wins) and `pack_wall_ns` to `-8.21%` (`2` regressed families). Under [ADR-0014](adr/ADR-0014-format-v3-block-deduplicated-container-with-v2-coexistence.md), **`--format-version 2` remains the `v0.6.0` default** and **`--format-version 3` remains opt-in**; `v0.6.0` remains In Progress pending maintainer PR/release acceptance and tag.
+- **Exit gate (`#746` — complete; shipped immutable as `v0.6.0`):**
+  Paired native `amd64`/`arm64` re-qualification (`run_id=50558737739` at `66594b70`, `0` OOM kills and `0` candidate failures across `128/256/512 MiB` envelopes; see [v0.6.0 paired results](benchmarks/v060-paired-results.md)) cut `amd64` `pack_wall_ns` overhead from `+165.17%` to `+58.92%` (`4` regressed families) and improved `arm64` `cold_memfd_ns` to `-37.45%` (`8/8` wins) and `pack_wall_ns` to `-8.21%` (`2` regressed families). Post-`#794`/`#795`/`#797` re-qualification (`50700842698`) recorded `0` OOM kills and `pack_rss_bytes` `-14.10%` (`amd64`) / `-25.16%` (`arm64`). Under [ADR-0014](adr/ADR-0014-format-v3-block-deduplicated-container-with-v2-coexistence.md), **`--format-version 2` remains the `v0.6.0` default** and **`--format-version 3` remains opt-in**; immutable release `490955760` and combined native `amd64`/`arm64` public installer and Homebrew tap acceptance passed and are recorded in the [v0.6.0 acceptance record](releases/v0.6.0.md#release-acceptance).
 
 ## v0.7.0: enterprise hardening & operator polish
 

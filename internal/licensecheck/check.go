@@ -28,6 +28,7 @@ var RepositoryModuleRoots = []string{
 var IsolatedModuleRoots = []string{
 	"benchmarks/testdata",
 	"docs/benchmarks",
+	"docs/research",
 	"experiments/research47/evidence",
 	"site",
 }

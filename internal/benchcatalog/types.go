@@ -15,11 +15,13 @@ const (
 
 	// SuiteKindPairedCLIMatrix identifies the v0.5.0-main vs v0.4.1 CLI paired matrix.
 	SuiteKindPairedCLIMatrix = "paired-cli-matrix"
-	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.5.1 hosted Fortio server suite.
+	// SuiteKindReleaseServerSuite identifies the v0.3.0-v0.6.0 hosted Fortio server suite.
 	SuiteKindReleaseServerSuite = "release-server-suite"
 	// SuiteKindParallelPackMatrix identifies the parallel Pack qualification matrix.
 	SuiteKindParallelPackMatrix = "parallel-pack-matrix"
 
+	// RunIDV060Release is the canonical catalog run_id for the v0.6.0 release server suite.
+	RunIDV060Release = "v060-release-50762120868"
 	// RunIDV051Release is the canonical catalog run_id for the v0.5.1 release server suite.
 	RunIDV051Release = "v051-release-47995182858"
 	// RunIDV050Release is the canonical catalog run_id for the v0.5.0 release server suite.
@@ -67,6 +69,7 @@ const (
 	v041Order        = 4
 	v050ReleaseOrder = 7
 	v051ReleaseOrder = 8
+	v060ReleaseOrder = 9
 )
 
 var (
@@ -195,9 +198,24 @@ type Options struct {
 	ReleaseSources        []ReleaseSource
 }
 
-// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.5.1.
+// DefaultReleaseSources returns the pinned immutable release benchmark archives for v0.3.0-v0.6.0.
 func DefaultReleaseSources() []ReleaseSource {
 	return []ReleaseSource{
+		{
+			RunID:         RunIDV060Release,
+			Title:         "v0.6.0 Release Server Suite (run 50762120868)",
+			ReleaseTag:    "v0.6.0",
+			Order:         v060ReleaseOrder,
+			Commit:        "f371b8381c4a05da78b6e171d4c730174c59cf19",
+			BaseCommit:    "bf7d5e153c063b84f7df7e696912efccaf4302d7",
+			WorkflowRunID: "50762120868",
+			Attempt:       "1",
+			ArchiveName:   "benchmark-evidence-f371b8381c4a05da78b6e171d4c730174c59cf19-50762120868-1.tar.gz",
+			URL: "https://github.com/nodewright/microfat/releases/download/v0.6.0/" +
+				"benchmark-evidence-f371b8381c4a05da78b6e171d4c730174c59cf19-50762120868-1.tar.gz",
+			ArchiveSHA256: "653ac3664610367ea77660fefc7b160c0a8c13ef17fff0cd59217f7956176bbc",
+			Verdict:       "advisory",
+		},
 		{
 			RunID:         RunIDV051Release,
 			Title:         "v0.5.1 Release Server Suite (run 47995182858)",

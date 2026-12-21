@@ -163,6 +163,7 @@
         '/^examples\\/runtimeinfo\\/(prometheus|opentelemetry)\\/go\\.mod$/',
         '/^benchmarks\\/testdata\\/go\\.mod$/',
         '/^docs\\/benchmarks\\/go\\.mod$/',
+        '/^docs\\/research\\/go\\.mod$/',
         '/^experiments\\/research47\\/evidence\\/go\\.mod$/',
         '/^site\\/go\\.mod$/',
       ],
