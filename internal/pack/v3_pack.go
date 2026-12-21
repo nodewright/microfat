@@ -424,22 +424,7 @@ func v3PrepareVariantFilterProbe(
 	disableFilter bool,
 	scratch *[]byte,
 ) ([]byte, []format.V3ExecRange, uint16, error) {
-	if disableFilter {
-		return raw, nil, format.V3MachineNone, nil
-	}
-	ranges, machine, err := v3ExecutableRangesELF(raw)
-	if err != nil {
-		return nil, nil, format.V3MachineNone, err
-	}
-	if len(ranges) == 0 || machine == format.V3MachineNone {
-		return raw, nil, machine, nil
-	}
-	probe := growV3Scratch(scratch, len(raw))
-	copy(probe, raw)
-	if err := format.ApplyELFFilter(probe, ranges, machine, true); err != nil {
-		return nil, nil, machine, err
-	}
-	return probe, ranges, machine, nil
+	return prepareV3VariantFilter(raw, disableFilter, false, scratch)
 }
 
 type v3IngestedVariant struct {
@@ -467,18 +452,7 @@ func ingestV3VariantIsolated(
 	probeScratch *[]byte,
 	chunkScratch *[]byte,
 ) (*v3IngestedVariant, error) {
-	return ingestV3Variant(normLevel, raw, opts, probeScratch, chunkScratch, false)
-}
-
-func ingestV3Variant(
-	normLevel string,
-	raw []byte,
-	opts *Options,
-	probeScratch *[]byte,
-	chunkScratch *[]byte,
-	mutateRawInPlace bool,
-) (*v3IngestedVariant, error) {
-	return ingestV3VariantWithClone(normLevel, raw, opts, probeScratch, chunkScratch, mutateRawInPlace, true)
+	return ingestV3VariantWithClone(normLevel, raw, opts, probeScratch, chunkScratch, false, true)
 }
 
 func prepareV3VariantFilter(
@@ -486,9 +460,6 @@ func prepareV3VariantFilter(
 	disableELFFilter, mutateRawInPlace bool,
 	probeScratch *[]byte,
 ) ([]byte, []format.V3ExecRange, uint16, error) {
-	if !mutateRawInPlace {
-		return v3PrepareVariantFilterProbe(raw, disableELFFilter, probeScratch)
-	}
 	if disableELFFilter {
 		return raw, nil, format.V3MachineNone, nil
 	}
@@ -496,12 +467,18 @@ func prepareV3VariantFilter(
 	if err != nil {
 		return nil, nil, format.V3MachineNone, err
 	}
-	if len(execRanges) > 0 && vMachine != format.V3MachineNone {
-		if err := format.ApplyELFFilter(raw, execRanges, vMachine, true); err != nil {
-			return nil, nil, vMachine, err
-		}
+	if len(execRanges) == 0 || vMachine == format.V3MachineNone {
+		return raw, nil, vMachine, nil
 	}
-	return raw, execRanges, vMachine, nil
+	target := raw
+	if !mutateRawInPlace {
+		target = growV3Scratch(probeScratch, len(raw))
+		copy(target, raw)
+	}
+	if err := format.ApplyELFFilter(target, execRanges, vMachine, true); err != nil {
+		return nil, nil, vMachine, err
+	}
+	return target, execRanges, vMachine, nil
 }
 
 func ingestV3VariantWithClone(
@@ -2630,7 +2607,7 @@ func (p *V3StreamPacker) readAndIngestVariant(
 	}
 
 	var chunkScratch []byte
-	return ingestV3Variant(normLevel, raw, &p.opts, nil, &chunkScratch, true)
+	return ingestV3VariantWithClone(normLevel, raw, &p.opts, nil, &chunkScratch, true, true)
 }
 
 func (p *V3StreamPacker) openAndValidateVariant(canonicalIdx int, mapKey, path string) (*os.File, int64, error) {

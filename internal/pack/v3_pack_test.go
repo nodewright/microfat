@@ -3575,7 +3575,7 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 	var isoProbe, isoChunk, inPlaceChunk []byte
 	wantSplit, err := ingestV3VariantIsolated("v1", splitELF, &splitOpts, &isoProbe, &isoChunk)
 	require.NoError(t, err)
-	gotSplit, err := ingestV3Variant("v1", bytes.Clone(splitELF), &splitOpts, nil, &inPlaceChunk, true)
+	gotSplit, err := ingestV3VariantWithClone("v1", bytes.Clone(splitELF), &splitOpts, nil, &inPlaceChunk, true, true)
 	require.NoError(t, err)
 	assert.Equal(t, wantSplit.meta, gotSplit.meta)
 	require.Len(t, gotSplit.localBlocks, len(wantSplit.localBlocks))
@@ -3596,6 +3596,42 @@ func TestV3Pack_UncoveredBranchCoverage(t *testing.T) {
 	mixMachOpts.VariantWorkerLimit = 2
 	_, _, err = ingestV3VariantsParallel(&mixMachOpts, []string{"v1", "v2"}, NewMemoryBudgetWithCeiling(0, false))
 	require.ErrorIs(t, err, format.ErrInvalidV3Index)
+
+	// 9. Parallel ingest cancellation paths: worker sees ctx.Err() on queued job and post-ingest firstErr!=nil under mu.
+	bigValidPath := filepath.Join(dir, "big-valid")
+	require.NoError(t, os.WriteFile(bigValidPath, bytes.Repeat([]byte("PAR_CANCEL_"), 512*1024), defaultFileMode))
+	smallValidPath := filepath.Join(dir, "small-valid")
+	require.NoError(t, os.WriteFile(smallValidPath, []byte("SMALL"), defaultFileMode))
+	parCancelOpts := opts
+	parCancelOpts.Variants = map[string]string{
+		"v1": filepath.Join(dir, "missing-v1"),
+		"v2": bigValidPath,
+		"v3": smallValidPath,
+		"v4": smallValidPath,
+	}
+	parCancelOpts.VariantWorkerLimit = 2
+	for range 2 {
+		_, _, err = ingestV3VariantsParallel(
+			&parCancelOpts,
+			[]string{"v1", "v2", "v3", "v4"},
+			NewMemoryBudgetWithCeiling(0, false),
+		)
+		require.ErrorIs(t, err, ErrVariantNotFound)
+	}
+	parCancelOpts.Variants = map[string]string{
+		"v1": smallValidPath,
+		"v2": filepath.Join(dir, "missing-v2"),
+		"v3": smallValidPath,
+		"v4": smallValidPath,
+	}
+	for range 2 {
+		_, _, err = ingestV3VariantsParallel(
+			&parCancelOpts,
+			[]string{"v1", "v2", "v3", "v4"},
+			NewMemoryBudgetWithCeiling(0, false),
+		)
+		require.ErrorIs(t, err, ErrVariantNotFound)
+	}
 }
 
 func BenchmarkPackV3_IngestScale(b *testing.B) {
