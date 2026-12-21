@@ -1300,7 +1300,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::{bytes_to_cstr, open_nul_readonly};
+    use crate::io::{bytes_to_cstr, open_nul_readonly, OwnedFd};
     use crate::memfd::{create_sealable_memfd, seal_verified_memfd};
     use crate::telemetry::monotonic_ns;
     use microfat_stub_core::elffilter::{transform_arm64, transform_x86_64};
@@ -1310,9 +1310,10 @@ mod tests {
     };
     use microfat_stub_core::microarch::{HostCaps, SelectionPolicy};
     use std::fs::{self, OpenOptions};
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process;
 
     fn make_temp_dir(label: &str) -> PathBuf {
@@ -1346,6 +1347,158 @@ mod tests {
         index_offset: u64,
         index_len: usize,
         index_sha: [u8; 32],
+    }
+
+    struct V3TestPoolEntry {
+        offset: u64,
+        compressed_size: usize,
+        raw_size: usize,
+        codec: u8,
+        sha256: [u8; 32],
+    }
+
+    struct V3TestExtent {
+        block_idx: u32,
+        variant_offset: u64,
+        len: usize,
+        filter_base_pos: Option<u32>,
+    }
+
+    struct V3TestArchiveSpec<'a> {
+        machine: u16,
+        dict: Option<(u64, usize, u32, [u8; 32])>,
+        pool: &'a [V3TestPoolEntry],
+        variant_flags: u8,
+        extents: &'a [V3TestExtent],
+    }
+
+    fn build_v3_archive_with_index(
+        mut container: Vec<u8>,
+        orig: Vec<u8>,
+        spec: &V3TestArchiveSpec<'_>,
+    ) -> V3ArchiveBuild {
+        let orig_sha = FastSha256::digest(&orig);
+        let index_off = container.len() as u64;
+
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"\x00\xFAM3");
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(&3u16.to_le_bytes());
+        idx.extend_from_slice(b"app");
+        idx.push(5);
+        idx.extend_from_slice(b"linux");
+        let (arch, lvl) = if spec.machine == V3_MACHINE_X86_64 {
+            (b"amd64".as_slice(), b"v1".as_slice())
+        } else {
+            (b"arm64".as_slice(), b"v8.0".as_slice())
+        };
+        idx.push(arch.len() as u8);
+        idx.extend_from_slice(arch);
+        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
+        idx.extend_from_slice(&spec.machine.to_le_bytes());
+        if let Some((dict_off, dict_len, dict_id, dict_sha)) = spec.dict {
+            idx.push(V3_FLAG_HAS_DICT);
+            idx.extend_from_slice(&dict_off.to_le_bytes());
+            idx.extend_from_slice(&(dict_len as u32).to_le_bytes());
+            idx.extend_from_slice(&dict_id.to_le_bytes());
+            idx.extend_from_slice(&dict_sha);
+        } else {
+            idx.push(0);
+        }
+
+        idx.extend_from_slice(&(spec.pool.len() as u32).to_le_bytes());
+        for entry in spec.pool {
+            idx.extend_from_slice(&entry.offset.to_le_bytes());
+            idx.extend_from_slice(&(entry.compressed_size as u32).to_le_bytes());
+            idx.extend_from_slice(&(entry.raw_size as u32).to_le_bytes());
+            idx.push(entry.codec);
+            idx.extend_from_slice(&entry.sha256);
+        }
+
+        idx.extend_from_slice(&1u32.to_le_bytes());
+        idx.push(lvl.len() as u8);
+        idx.extend_from_slice(lvl);
+        idx.push(spec.variant_flags);
+        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
+        idx.extend_from_slice(&orig_sha);
+        idx.extend_from_slice(&0u32.to_le_bytes());
+
+        idx.extend_from_slice(&(spec.extents.len() as u32).to_le_bytes());
+        for ext in spec.extents {
+            idx.extend_from_slice(&ext.block_idx.to_le_bytes());
+            idx.extend_from_slice(&ext.variant_offset.to_le_bytes());
+            idx.extend_from_slice(&(ext.len as u32).to_le_bytes());
+            if let Some(base_pos) = ext.filter_base_pos {
+                idx.push(V3_EXTENT_FLAG_FILTERED);
+                idx.extend_from_slice(&base_pos.to_le_bytes());
+            } else {
+                idx.push(0);
+            }
+        }
+
+        let idx_len = idx.len();
+        let idx_sha = FastSha256::digest(&idx);
+        container.extend_from_slice(&idx);
+        V3ArchiveBuild {
+            bytes: container,
+            orig,
+            index_offset: index_off,
+            index_len: idx_len,
+            index_sha: idx_sha,
+        }
+    }
+
+    fn select_v3_test_index<'a>(built: &'a V3ArchiveBuild, machine: u16) -> V3ValidatedIndex<'a> {
+        let host = if machine == V3_MACHINE_X86_64 {
+            HostCaps::Amd64(1)
+        } else {
+            HostCaps::Arm64(1)
+        };
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: built.index_offset,
+            index_size: built.index_len,
+            expected_index_sha256: built.index_sha,
+        };
+        let idx_start = built.index_offset as usize;
+        verify_and_select_v3(
+            &tr,
+            &built.bytes[idx_start..idx_start + built.index_len],
+            host,
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap()
+    }
+
+    fn open_v3_test_archive<'a>(
+        dir: &Path,
+        filename: &str,
+        built: &'a V3ArchiveBuild,
+        machine: u16,
+        mmap_src: bool,
+    ) -> (OwnedFd, Option<MappedFile>, V3ValidatedIndex<'a>) {
+        let src_path = dir.join(filename);
+        fs::write(&src_path, &built.bytes).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let mapped = if mmap_src {
+            MappedFile::try_map_fd(src_fd.as_raw_fd(), built.bytes.len() as u64)
+        } else {
+            None
+        };
+        let validated = select_v3_test_index(built, machine);
+        (src_fd, mapped, validated)
+    }
+
+    fn create_v3_output_file(path: &Path, len: u64) -> fs::File {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        file.set_len(len).unwrap();
+        file
     }
 
     fn build_synthetic_v3_container(machine: u16, shared_filtered_block: bool) -> V3ArchiveBuild {
@@ -1383,7 +1536,6 @@ mod tests {
         } else {
             orig.extend_from_slice(&b2_orig);
         }
-        let orig_sha = FastSha256::digest(&orig);
 
         let dict_payload = b"mock-dict-ignored-for-none-blocks";
         let dict_sha = FastSha256::digest(dict_payload);
@@ -1397,103 +1549,73 @@ mod tests {
         container.extend_from_slice(&b1_lz4);
         let b2_off = container.len() as u64;
         container.extend_from_slice(&b2_orig);
-        let index_off = container.len() as u64;
 
-        let mut idx = Vec::new();
-        idx.extend_from_slice(b"\x00\xFAM3");
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(b"app");
-        idx.push(5);
-        idx.extend_from_slice(b"linux");
-        let arch = if machine == V3_MACHINE_X86_64 {
-            b"amd64".as_slice()
-        } else {
-            b"arm64".as_slice()
-        };
-        idx.push(arch.len() as u8);
-        idx.extend_from_slice(arch);
-        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        idx.extend_from_slice(&machine.to_le_bytes());
-        idx.push(V3_FLAG_HAS_DICT);
-        idx.extend_from_slice(&dict_off.to_le_bytes());
-        idx.extend_from_slice(&(dict_payload.len() as u32).to_le_bytes());
-        idx.extend_from_slice(&7u32.to_le_bytes());
-        idx.extend_from_slice(&dict_sha);
-
-        // 3 blocks in pool
-        idx.extend_from_slice(&3u32.to_le_bytes());
-        for (off, csz, rsz, codec, sha) in [
-            (
-                b0_off,
-                b0_filtered_0.len(),
-                b0_filtered_0.len(),
-                0u8,
-                b0_sha,
-            ),
-            (b1_off, b1_lz4.len(), b1_orig.len(), 2u8, b1_sha),
-            (b2_off, b2_orig.len(), b2_orig.len(), 0u8, b2_sha),
-        ] {
-            idx.extend_from_slice(&off.to_le_bytes());
-            idx.extend_from_slice(&(csz as u32).to_le_bytes());
-            idx.extend_from_slice(&(rsz as u32).to_le_bytes());
-            idx.push(codec);
-            idx.extend_from_slice(&sha);
-        }
-
-        // 1 baseline variant
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        let lvl = if machine == V3_MACHINE_X86_64 {
-            b"v1".as_slice()
-        } else {
-            b"v8.0".as_slice()
-        };
-        idx.push(lvl.len() as u8);
-        idx.extend_from_slice(lvl);
-        idx.push(V3_VARIANT_FLAG_FILTERED);
-        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
-        idx.extend_from_slice(&orig_sha);
-        idx.extend_from_slice(&0u32.to_le_bytes());
-
-        idx.extend_from_slice(&3u32.to_le_bytes());
-        let off0 = 0u64;
+        let pool = [
+            V3TestPoolEntry {
+                offset: b0_off,
+                compressed_size: b0_filtered_0.len(),
+                raw_size: b0_filtered_0.len(),
+                codec: 0,
+                sha256: b0_sha,
+            },
+            V3TestPoolEntry {
+                offset: b1_off,
+                compressed_size: b1_lz4.len(),
+                raw_size: b1_orig.len(),
+                codec: 2,
+                sha256: b1_sha,
+            },
+            V3TestPoolEntry {
+                offset: b2_off,
+                compressed_size: b2_orig.len(),
+                raw_size: b2_orig.len(),
+                codec: 0,
+                sha256: b2_sha,
+            },
+        ];
         let off1 = b0_orig.len() as u64;
         let off2 = off1 + b1_orig.len() as u64;
-        // Extent 0: block 0 filtered @ 0x100
-        idx.extend_from_slice(&0u32.to_le_bytes());
-        idx.extend_from_slice(&off0.to_le_bytes());
-        idx.extend_from_slice(&(b0_orig.len() as u32).to_le_bytes());
-        idx.push(V3_EXTENT_FLAG_FILTERED);
-        idx.extend_from_slice(&base_pos.to_le_bytes());
-        // Extent 1: block 1 unfiltered lz4
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.extend_from_slice(&off1.to_le_bytes());
-        idx.extend_from_slice(&(b1_orig.len() as u32).to_le_bytes());
-        idx.push(0);
-        // Extent 2: either block 0 shared filtered OR block 2 none
-        let (b2_idx, b2_len, b2_flag) = if shared_filtered_block {
-            (0u32, b0_orig.len() as u32, V3_EXTENT_FLAG_FILTERED)
+        let ext2 = if shared_filtered_block {
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: off2,
+                len: b0_orig.len(),
+                filter_base_pos: Some(base_pos),
+            }
         } else {
-            (2u32, b2_orig.len() as u32, 0u8)
+            V3TestExtent {
+                block_idx: 2,
+                variant_offset: off2,
+                len: b2_orig.len(),
+                filter_base_pos: None,
+            }
         };
-        idx.extend_from_slice(&b2_idx.to_le_bytes());
-        idx.extend_from_slice(&off2.to_le_bytes());
-        idx.extend_from_slice(&b2_len.to_le_bytes());
-        idx.push(b2_flag);
-        if b2_flag == V3_EXTENT_FLAG_FILTERED {
-            idx.extend_from_slice(&base_pos.to_le_bytes());
-        }
-
-        let idx_len = idx.len();
-        let idx_sha = FastSha256::digest(&idx);
-        container.extend_from_slice(&idx);
-        V3ArchiveBuild {
-            bytes: container,
+        let extents = [
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: 0,
+                len: b0_orig.len(),
+                filter_base_pos: Some(base_pos),
+            },
+            V3TestExtent {
+                block_idx: 1,
+                variant_offset: off1,
+                len: b1_orig.len(),
+                filter_base_pos: None,
+            },
+            ext2,
+        ];
+        build_v3_archive_with_index(
+            container,
             orig,
-            index_offset: index_off,
-            index_len: idx_len,
-            index_sha: idx_sha,
-        }
+            &V3TestArchiveSpec {
+                machine,
+                dict: Some((dict_off, dict_payload.len(), 7, dict_sha)),
+                pool: &pool,
+                variant_flags: V3_VARIANT_FLAG_FILTERED,
+                extents: &extents,
+            },
+        )
     }
 
     #[test]
@@ -1510,34 +1632,8 @@ mod tests {
             ),
         ] {
             let built = build_synthetic_v3_container(machine, shared);
-            let src_path = dir.join(format!("{label}.fat"));
-            fs::write(&src_path, &built.bytes).unwrap();
-            let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-            let src_fd = open_nul_readonly(&src_c).unwrap();
-            let mapped = if mmap_src {
-                MappedFile::try_map_fd(src_fd.as_raw_fd(), built.bytes.len() as u64)
-            } else {
-                None
-            };
-
-            let host = if machine == V3_MACHINE_X86_64 {
-                HostCaps::Amd64(1)
-            } else {
-                HostCaps::Arm64(1)
-            };
-            let tr = microfat_stub_core::format::TrailerInfo {
-                index_offset: built.index_offset,
-                index_size: built.index_len,
-                expected_index_sha256: built.index_sha,
-            };
-            let idx_start = built.index_offset as usize;
-            let validated = verify_and_select_v3(
-                &tr,
-                &built.bytes[idx_start..idx_start + built.index_len],
-                host,
-                &SelectionPolicy::default_none(),
-            )
-            .unwrap();
+            let (src_fd, mapped, validated) =
+                open_v3_test_archive(&dir, &format!("{label}.fat"), &built, machine, mmap_src);
 
             let base_limits = CgroupLimits {
                 version: 2,
@@ -1586,15 +1682,7 @@ mod tests {
 
             let out_path = dir.join(format!("{label}.out"));
             for allow_mmap_dst in [true, false] {
-                let out_file = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .read(true)
-                    .write(true)
-                    .open(&out_path)
-                    .unwrap();
-                out_file.set_len(built.orig.len() as u64).unwrap();
-                use std::os::fd::AsRawFd;
+                let out_file = create_v3_output_file(&out_path, built.orig.len() as u64);
                 let target_raw = out_file.as_raw_fd();
 
                 if force_eperm {
@@ -1698,52 +1786,30 @@ mod tests {
         let mut container = b"STUBHDR!".to_vec();
         let blk_off = container.len() as u64;
         container.extend_from_slice(block_bytes);
-        let index_off = container.len() as u64;
-
-        let mut idx = Vec::new();
-        idx.extend_from_slice(b"\x00\xFAM3");
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(b"app");
-        idx.push(5);
-        idx.extend_from_slice(b"linux");
-        idx.push(5);
-        idx.extend_from_slice(b"amd64");
-        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        idx.push(0); // no dict
-                     // 1 Zstd block in pool (codec = 1)
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.extend_from_slice(&blk_off.to_le_bytes());
-        idx.extend_from_slice(&(block_bytes.len() as u32).to_le_bytes());
-        idx.extend_from_slice(&(raw_len as u32).to_le_bytes());
-        idx.push(1u8); // V3BlockCodec::Zstd
-        idx.extend_from_slice(&orig_sha);
-
-        // 1 baseline variant
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.push(2);
-        idx.extend_from_slice(b"v1");
-        idx.push(0);
-        idx.extend_from_slice(&(raw_len as u64).to_le_bytes());
-        idx.extend_from_slice(&orig_sha);
-        idx.extend_from_slice(&0u32.to_le_bytes());
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.extend_from_slice(&0u32.to_le_bytes());
-        idx.extend_from_slice(&0u64.to_le_bytes());
-        idx.extend_from_slice(&(raw_len as u32).to_le_bytes());
-        idx.push(0);
-
-        let idx_len = idx.len();
-        let idx_sha = FastSha256::digest(&idx);
-        container.extend_from_slice(&idx);
-        V3ArchiveBuild {
-            bytes: container,
+        let pool = [V3TestPoolEntry {
+            offset: blk_off,
+            compressed_size: block_bytes.len(),
+            raw_size: raw_len,
+            codec: 1,
+            sha256: orig_sha,
+        }];
+        let extents = [V3TestExtent {
+            block_idx: 0,
+            variant_offset: 0,
+            len: raw_len,
+            filter_base_pos: None,
+        }];
+        build_v3_archive_with_index(
+            container,
             orig,
-            index_offset: index_off,
-            index_len: idx_len,
-            index_sha: idx_sha,
-        }
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool,
+                variant_flags: 0,
+                extents: &extents,
+            },
+        )
     }
 
     #[test]
@@ -1765,23 +1831,8 @@ mod tests {
         }
         skip9.extend_from_slice(&valid_frame);
         let built_bad = build_synthetic_v3_zstd_block_container(&skip9, 16);
-        let bad_path = dir.join("skip9.fat");
-        fs::write(&bad_path, &built_bad.bytes).unwrap();
-        let bad_c = bytes_to_cstr(bad_path.as_os_str().as_bytes()).unwrap();
-        let bad_fd = open_nul_readonly(&bad_c).unwrap();
-        let tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: built_bad.index_offset,
-            index_size: built_bad.index_len,
-            expected_index_sha256: built_bad.index_sha,
-        };
-        let idx_start = built_bad.index_offset as usize;
-        let validated_bad = verify_and_select_v3(
-            &tr,
-            &built_bad.bytes[idx_start..idx_start + built_bad.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let (bad_fd, _, validated_bad) =
+            open_v3_test_archive(&dir, "skip9.fat", &built_bad, V3_MACHINE_X86_64, false);
         assert!(
             plan_v3_extraction(None, bad_fd.as_raw_fd(), None, &validated_bad, true).is_err(),
             "Format v3 plan must reject >8 skippable frames before worker admission"
@@ -1789,23 +1840,8 @@ mod tests {
 
         // Corrupt non-zstd block magic (returns Ok(None)) must clamp zstd_max_window below MAX_ZSTD_WINDOW.
         let built_junk = build_synthetic_v3_zstd_block_container(b"not-zstd-block!!", 16);
-        let junk_path = dir.join("junk.fat");
-        fs::write(&junk_path, &built_junk.bytes).unwrap();
-        let junk_c = bytes_to_cstr(junk_path.as_os_str().as_bytes()).unwrap();
-        let junk_fd = open_nul_readonly(&junk_c).unwrap();
-        let tr_junk = microfat_stub_core::format::TrailerInfo {
-            index_offset: built_junk.index_offset,
-            index_size: built_junk.index_len,
-            expected_index_sha256: built_junk.index_sha,
-        };
-        let idx_start_j = built_junk.index_offset as usize;
-        let validated_junk = verify_and_select_v3(
-            &tr_junk,
-            &built_junk.bytes[idx_start_j..idx_start_j + built_junk.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let (junk_fd, _, validated_junk) =
+            open_v3_test_archive(&dir, "junk.fat", &built_junk, V3_MACHINE_X86_64, false);
         let plan = plan_v3_extraction(None, junk_fd.as_raw_fd(), None, &validated_junk, true)
             .expect("clamped fallback plan should succeed without cgroup limits");
         assert!(
@@ -1867,23 +1903,8 @@ mod tests {
         }
         skip8.extend_from_slice(&valid_frame);
         let built_ok = build_synthetic_v3_zstd_block_container(&skip8, 16);
-        let ok_path = dir.join("skip8.fat");
-        fs::write(&ok_path, &built_ok.bytes).unwrap();
-        let ok_c = bytes_to_cstr(ok_path.as_os_str().as_bytes()).unwrap();
-        let ok_fd = open_nul_readonly(&ok_c).unwrap();
-        let tr_ok = microfat_stub_core::format::TrailerInfo {
-            index_offset: built_ok.index_offset,
-            index_size: built_ok.index_len,
-            expected_index_sha256: built_ok.index_sha,
-        };
-        let idx_start_ok = built_ok.index_offset as usize;
-        let validated_ok = verify_and_select_v3(
-            &tr_ok,
-            &built_ok.bytes[idx_start_ok..idx_start_ok + built_ok.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let (ok_fd, _, validated_ok) =
+            open_v3_test_archive(&dir, "skip8.fat", &built_ok, V3_MACHINE_X86_64, false);
         let ok_plan =
             plan_v3_extraction(None, ok_fd.as_raw_fd(), None, &validated_ok, true).unwrap();
         assert_eq!(ok_plan.zstd_max_window, MIN_ZSTD_WINDOW);
@@ -1895,23 +1916,13 @@ mod tests {
         // 50 KiB and worker admission would fail; with the fix, usable = 2 KiB and 1 worker is admitted.
         let built_large_junk =
             build_synthetic_v3_zstd_block_container(b"not-a-valid-zstd", 64 * 1024);
-        let large_junk_path = dir.join("large_junk.fat");
-        fs::write(&large_junk_path, &built_large_junk.bytes).unwrap();
-        let large_junk_c = bytes_to_cstr(large_junk_path.as_os_str().as_bytes()).unwrap();
-        let large_junk_fd = open_nul_readonly(&large_junk_c).unwrap();
-        let tr_large = microfat_stub_core::format::TrailerInfo {
-            index_offset: built_large_junk.index_offset,
-            index_size: built_large_junk.index_len,
-            expected_index_sha256: built_large_junk.index_sha,
-        };
-        let idx_large = built_large_junk.index_offset as usize;
-        let validated_large_junk = verify_and_select_v3(
-            &tr_large,
-            &built_large_junk.bytes[idx_large..idx_large + built_large_junk.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let (large_junk_fd, _, validated_large_junk) = open_v3_test_archive(
+            &dir,
+            "large_junk.fat",
+            &built_large_junk,
+            V3_MACHINE_X86_64,
+            false,
+        );
         let v3_tight_fit = CgroupLimits {
             memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
             effective_memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
@@ -1936,23 +1947,8 @@ mod tests {
     fn plan_v3_extraction_uses_ceil_quota_and_memory_bounded_workers_override() {
         let dir = make_temp_dir("v3-ceil-workers");
         let built = build_synthetic_v3_container(V3_MACHINE_X86_64, false);
-        let src_path = dir.join("ceil.fat");
-        fs::write(&src_path, &built.bytes).unwrap();
-        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&src_c).unwrap();
-        let tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: built.index_offset,
-            index_size: built.index_len,
-            expected_index_sha256: built.index_sha,
-        };
-        let idx_start = built.index_offset as usize;
-        let validated = verify_and_select_v3(
-            &tr,
-            &built.bytes[idx_start..idx_start + built.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let (src_fd, _, validated) =
+            open_v3_test_archive(&dir, "ceil.fat", &built, V3_MACHINE_X86_64, false);
 
         let raw_fd = src_fd.as_raw_fd();
         let mk_limits = |quota_us: i64, mem: i64| CgroupLimits {
@@ -2099,8 +2095,6 @@ mod tests {
             ext_orig_blocks.push(raw);
             base_positions.push(0x1000u32 + (i as u32) * 0x100);
         }
-        let orig_sha = FastSha256::digest(&orig);
-
         // Store pool blocks in reversed order: extent `ext_i` references `block_idx = 7 - ext_i`.
         let mut container = b"STUBHDR!".to_vec();
         let mut pool_entries = Vec::with_capacity(BLOCK_COUNT);
@@ -2119,79 +2113,40 @@ mod tests {
                 (0u8, post_filter.clone())
             };
             container.extend_from_slice(&stored);
-            pool_entries.push((off, stored.len(), post_filter.len(), codec, raw_sha));
+            pool_entries.push(V3TestPoolEntry {
+                offset: off,
+                compressed_size: stored.len(),
+                raw_size: post_filter.len(),
+                codec,
+                sha256: raw_sha,
+            });
         }
 
-        let index_off = container.len() as u64;
-        let mut idx = Vec::new();
-        idx.extend_from_slice(b"\x00\xFAM3");
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(b"app");
-        idx.push(5);
-        idx.extend_from_slice(b"linux");
-        idx.push(5);
-        idx.extend_from_slice(b"amd64");
-        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        idx.push(0); // no dict
-
-        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
-        for (off, csz, rsz, codec, sha) in &pool_entries {
-            idx.extend_from_slice(&off.to_le_bytes());
-            idx.extend_from_slice(&(*csz as u32).to_le_bytes());
-            idx.extend_from_slice(&(*rsz as u32).to_le_bytes());
-            idx.push(*codec);
-            idx.extend_from_slice(sha);
-        }
-
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.push(2);
-        idx.extend_from_slice(b"v1");
-        idx.push(V3_VARIANT_FLAG_FILTERED);
-        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
-        idx.extend_from_slice(&orig_sha);
-        idx.extend_from_slice(&0u32.to_le_bytes());
-
-        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
+        let mut extents = Vec::with_capacity(BLOCK_COUNT);
         let mut var_off = 0u64;
         for (ext_i, raw) in ext_orig_blocks.iter().enumerate() {
-            let blk_idx = (BLOCK_COUNT - 1 - ext_i) as u32;
-            idx.extend_from_slice(&blk_idx.to_le_bytes());
-            idx.extend_from_slice(&var_off.to_le_bytes());
-            idx.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-            if ext_i.is_multiple_of(2) {
-                idx.push(V3_EXTENT_FLAG_FILTERED);
-                idx.extend_from_slice(&base_positions[ext_i].to_le_bytes());
-            } else {
-                idx.push(0);
-            }
+            extents.push(V3TestExtent {
+                block_idx: (BLOCK_COUNT - 1 - ext_i) as u32,
+                variant_offset: var_off,
+                len: raw.len(),
+                filter_base_pos: ext_i.is_multiple_of(2).then_some(base_positions[ext_i]),
+            });
             var_off += raw.len() as u64;
         }
 
-        let idx_len = idx.len();
-        let idx_sha = FastSha256::digest(&idx);
-        container.extend_from_slice(&idx);
-
-        let src_path = dir.join("rev8.fat");
-        fs::write(&src_path, &container).unwrap();
-        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&src_c).unwrap();
-        use std::os::fd::AsRawFd;
-        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
-
-        let tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: index_off,
-            index_size: idx_len,
-            expected_index_sha256: idx_sha,
-        };
-        let validated = verify_and_select_v3(
-            &tr,
-            &container[index_off as usize..index_off as usize + idx_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let built = build_v3_archive_with_index(
+            container,
+            orig,
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool_entries,
+                variant_flags: V3_VARIANT_FLAG_FILTERED,
+                extents: &extents,
+            },
+        );
+        let (src_fd, mapped, validated) =
+            open_v3_test_archive(&dir, "rev8.fat", &built, V3_MACHINE_X86_64, true);
 
         let schedule = build_v3_block_jobs(&validated).unwrap();
         assert_eq!(schedule.jobs.len(), BLOCK_COUNT);
@@ -2209,14 +2164,7 @@ mod tests {
 
         for allow_mmap_dst in [true, false] {
             let out_path = dir.join(format!("rev8-{allow_mmap_dst}.out"));
-            let out_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&out_path)
-                .unwrap();
-            out_file.set_len(orig.len() as u64).unwrap();
+            let out_file = create_v3_output_file(&out_path, built.orig.len() as u64);
             extract_v3_variant_to_fd_with_mmap(
                 src_fd.as_raw_fd(),
                 mapped.as_ref(),
@@ -2229,7 +2177,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 fs::read(&out_path).unwrap(),
-                orig,
+                built.orig,
                 "rev8 output mismatch for allow_mmap_dst={allow_mmap_dst}"
             );
         }
@@ -2263,7 +2211,6 @@ mod tests {
         // Append an alias of block 1 (unfiltered) at the end.
         orig.extend_from_slice(&raw_blocks[1]);
         orig_ext_indices.push((1, false));
-        let orig_sha = FastSha256::digest(&orig);
 
         let mut container = b"STUBHDR!".to_vec();
         let mut pool_entries = Vec::with_capacity(BLOCK_COUNT);
@@ -2275,74 +2222,39 @@ mod tests {
             let sha = FastSha256::digest(&stored);
             let off = container.len() as u64;
             container.extend_from_slice(&stored);
-            pool_entries.push((off, stored.len(), orig_blk.len(), 0u8, sha));
+            pool_entries.push(V3TestPoolEntry {
+                offset: off,
+                compressed_size: stored.len(),
+                raw_size: orig_blk.len(),
+                codec: 0,
+                sha256: sha,
+            });
         }
 
-        let index_off = container.len() as u64;
-        let mut idx = Vec::new();
-        idx.extend_from_slice(b"\x00\xFAM3");
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(b"app");
-        idx.push(5);
-        idx.extend_from_slice(b"linux");
-        idx.push(5);
-        idx.extend_from_slice(b"amd64");
-        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        idx.push(0);
-        idx.extend_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
-        for (off, csz, rsz, codec, sha) in &pool_entries {
-            idx.extend_from_slice(&off.to_le_bytes());
-            idx.extend_from_slice(&(*csz as u32).to_le_bytes());
-            idx.extend_from_slice(&(*rsz as u32).to_le_bytes());
-            idx.push(*codec);
-            idx.extend_from_slice(sha);
-        }
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.push(2);
-        idx.extend_from_slice(b"v1");
-        idx.push(V3_VARIANT_FLAG_FILTERED);
-        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
-        idx.extend_from_slice(&orig_sha);
-        idx.extend_from_slice(&0u32.to_le_bytes());
-        idx.extend_from_slice(&(orig_ext_indices.len() as u32).to_le_bytes());
+        let mut extents = Vec::with_capacity(orig_ext_indices.len());
         let mut var_off = 0u64;
         for &(blk_i, filtered) in &orig_ext_indices {
-            idx.extend_from_slice(&(blk_i as u32).to_le_bytes());
-            idx.extend_from_slice(&var_off.to_le_bytes());
-            idx.extend_from_slice(&(raw_blocks[blk_i].len() as u32).to_le_bytes());
-            if filtered {
-                idx.push(V3_EXTENT_FLAG_FILTERED);
-                idx.extend_from_slice(&base_positions[blk_i].to_le_bytes());
-            } else {
-                idx.push(0);
-            }
+            extents.push(V3TestExtent {
+                block_idx: blk_i as u32,
+                variant_offset: var_off,
+                len: raw_blocks[blk_i].len(),
+                filter_base_pos: filtered.then_some(base_positions[blk_i]),
+            });
             var_off += raw_blocks[blk_i].len() as u64;
         }
-        let idx_len = idx.len();
-        let idx_sha = FastSha256::digest(&idx);
-        container.extend_from_slice(&idx);
-
-        let src_path = dir.join("none6.fat");
-        fs::write(&src_path, &container).unwrap();
-        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&src_c).unwrap();
-        use std::os::fd::AsRawFd;
-        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
-
-        let tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: index_off,
-            index_size: idx_len,
-            expected_index_sha256: idx_sha,
-        };
-        let validated = verify_and_select_v3(
-            &tr,
-            &container[index_off as usize..index_off as usize + idx_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let built = build_v3_archive_with_index(
+            container,
+            orig,
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool_entries,
+                variant_flags: V3_VARIANT_FLAG_FILTERED,
+                extents: &extents,
+            },
+        );
+        let (src_fd, mapped, validated) =
+            open_v3_test_archive(&dir, "none6.fat", &built, V3_MACHINE_X86_64, true);
 
         let plan = V3ExtractionPlan {
             zstd_max_window: MAX_ZSTD_WINDOW,
@@ -2353,14 +2265,7 @@ mod tests {
 
         for allow_mmap_dst in [true, false] {
             let out_path = dir.join(format!("none6-{allow_mmap_dst}.out"));
-            let out_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&out_path)
-                .unwrap();
-            out_file.set_len(orig.len() as u64).unwrap();
+            let out_file = create_v3_output_file(&out_path, built.orig.len() as u64);
             extract_v3_variant_to_fd_with_spawner(
                 src_fd.as_raw_fd(),
                 mapped.as_ref(),
@@ -2372,7 +2277,7 @@ mod tests {
                 spawn_pthread_worker,
             )
             .unwrap();
-            assert_eq!(fs::read(&out_path).unwrap(), orig);
+            assert_eq!(fs::read(&out_path).unwrap(), built.orig);
 
             // Tampered orig_sha256 must fail closed on parallel None path too.
             let mut tampered = validated;
@@ -2394,14 +2299,7 @@ mod tests {
         // filtered + unfiltered + aliased `V3BlockCodec::None` blocks via `copy_and_fuse_none_block`.
         for (tag, workers, fail_spawn) in [("w1", 1usize, false), ("eperm", 4usize, true)] {
             let out_path = dir.join(format!("none6-{tag}.out"));
-            let out_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&out_path)
-                .unwrap();
-            out_file.set_len(orig.len() as u64).unwrap();
+            let out_file = create_v3_output_file(&out_path, built.orig.len() as u64);
             let single_plan = V3ExtractionPlan { workers, ..plan };
             extract_v3_variant_to_fd_with_spawner(
                 src_fd.as_raw_fd(),
@@ -2420,7 +2318,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(fs::read(&out_path).unwrap(), orig);
+            assert_eq!(fs::read(&out_path).unwrap(), built.orig);
         }
 
         // Dedicated frontier hasher abort on worker error (Zstd/LZ4 mixed container, workers = 2).
@@ -2433,28 +2331,9 @@ mod tests {
         fs::write(&bad_path, &bad_mixed).unwrap();
         let bad_c = bytes_to_cstr(bad_path.as_os_str().as_bytes()).unwrap();
         let bad_fd = open_nul_readonly(&bad_c).unwrap();
-        let mixed_tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: mixed.index_offset,
-            index_size: mixed.index_len,
-            expected_index_sha256: mixed.index_sha,
-        };
-        let m_start = mixed.index_offset as usize;
-        let mixed_val = verify_and_select_v3(
-            &mixed_tr,
-            &mixed.bytes[m_start..m_start + mixed.index_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let mixed_val = select_v3_test_index(&mixed, V3_MACHINE_X86_64);
         let mixed_out_path = dir.join("mixed-abort.out");
-        let mixed_out = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&mixed_out_path)
-            .unwrap();
-        mixed_out.set_len(mixed.orig.len() as u64).unwrap();
+        let mixed_out = create_v3_output_file(&mixed_out_path, mixed.orig.len() as u64);
         let mixed_plan = V3ExtractionPlan {
             zstd_max_window: MAX_ZSTD_WINDOW,
             max_block_raw_size: 128,
@@ -2508,7 +2387,6 @@ mod tests {
         let mut orig = Vec::new();
         orig.extend_from_slice(&b0_orig);
         orig.extend_from_slice(&b1_orig);
-        let orig_sha = FastSha256::digest(&orig);
         let b0_sha = FastSha256::digest(&b0_orig);
         let b1_sha = FastSha256::digest(&b1_orig);
 
@@ -2517,73 +2395,51 @@ mod tests {
         container.extend_from_slice(&b0_zstd);
         let b1_off = container.len() as u64;
         container.extend_from_slice(&b1_zstd);
-        let index_off = container.len() as u64;
 
-        let mut idx = Vec::new();
-        idx.extend_from_slice(b"\x00\xFAM3");
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(&3u16.to_le_bytes());
-        idx.extend_from_slice(b"app");
-        idx.push(5);
-        idx.extend_from_slice(b"linux");
-        idx.push(5);
-        idx.extend_from_slice(b"amd64");
-        idx.extend_from_slice(&1_700_000_000i64.to_le_bytes());
-        idx.extend_from_slice(&V3_MACHINE_X86_64.to_le_bytes());
-        idx.push(0); // no dictionary in synthetic unit test (real trained dicts covered by Go E2E)
-
-        idx.extend_from_slice(&2u32.to_le_bytes());
-        for (off, csz, rsz, sha) in [
-            (b0_off, b0_zstd.len(), b0_orig.len(), b0_sha),
-            (b1_off, b1_zstd.len(), b1_orig.len(), b1_sha),
-        ] {
-            idx.extend_from_slice(&off.to_le_bytes());
-            idx.extend_from_slice(&(csz as u32).to_le_bytes());
-            idx.extend_from_slice(&(rsz as u32).to_le_bytes());
-            idx.push(1u8); // V3BlockCodec::Zstd
-            idx.extend_from_slice(&sha);
-        }
-
-        idx.extend_from_slice(&1u32.to_le_bytes());
-        idx.push(2);
-        idx.extend_from_slice(b"v1");
-        idx.push(0);
-        idx.extend_from_slice(&(orig.len() as u64).to_le_bytes());
-        idx.extend_from_slice(&orig_sha);
-        idx.extend_from_slice(&0u32.to_le_bytes());
-
-        idx.extend_from_slice(&2u32.to_le_bytes());
-        for (bi, voff, len) in [
-            (0u32, 0u64, b0_orig.len()),
-            (1u32, b0_orig.len() as u64, b1_orig.len()),
-        ] {
-            idx.extend_from_slice(&bi.to_le_bytes());
-            idx.extend_from_slice(&voff.to_le_bytes());
-            idx.extend_from_slice(&(len as u32).to_le_bytes());
-            idx.push(0);
-        }
-
-        let idx_len = idx.len();
-        let idx_sha = FastSha256::digest(&idx);
-        container.extend_from_slice(&idx);
-        let fat_path = dir.join("v3-zstd.fat");
-        fs::write(&fat_path, &container).unwrap();
-        let fat_c = bytes_to_cstr(fat_path.as_os_str().as_bytes()).unwrap();
-        let src_fd = open_nul_readonly(&fat_c).unwrap();
-        let mapped = MappedFile::try_map_fd(src_fd.as_raw_fd(), container.len() as u64);
-
-        let tr = microfat_stub_core::format::TrailerInfo {
-            index_offset: index_off,
-            index_size: idx_len,
-            expected_index_sha256: idx_sha,
-        };
-        let validated = verify_and_select_v3(
-            &tr,
-            &container[index_off as usize..index_off as usize + idx_len],
-            HostCaps::Amd64(1),
-            &SelectionPolicy::default_none(),
-        )
-        .unwrap();
+        let pool = [
+            V3TestPoolEntry {
+                offset: b0_off,
+                compressed_size: b0_zstd.len(),
+                raw_size: b0_orig.len(),
+                codec: 1,
+                sha256: b0_sha,
+            },
+            V3TestPoolEntry {
+                offset: b1_off,
+                compressed_size: b1_zstd.len(),
+                raw_size: b1_orig.len(),
+                codec: 1,
+                sha256: b1_sha,
+            },
+        ];
+        let extents = [
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: 0,
+                len: b0_orig.len(),
+                filter_base_pos: None,
+            },
+            V3TestExtent {
+                block_idx: 1,
+                variant_offset: b0_orig.len() as u64,
+                len: b1_orig.len(),
+                filter_base_pos: None,
+            },
+        ];
+        // No dictionary in synthetic unit test (real trained dicts covered by Go E2E).
+        let built = build_v3_archive_with_index(
+            container,
+            orig,
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool,
+                variant_flags: 0,
+                extents: &extents,
+            },
+        );
+        let (src_fd, mapped, validated) =
+            open_v3_test_archive(&dir, "v3-zstd.fat", &built, V3_MACHINE_X86_64, true);
         assert!(
             try_load_verified_v3_dict(src_fd.as_raw_fd(), mapped.as_ref(), validated.dict)
                 .unwrap()
@@ -2600,16 +2456,8 @@ mod tests {
             .unwrap();
 
         for (use_map, allow_mmap_dst) in [(true, true), (false, false)] {
-            use std::os::unix::io::AsRawFd;
             let out_path = dir.join(format!("v3-zstd-{use_map}-{allow_mmap_dst}.out"));
-            let out_file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&out_path)
-                .unwrap();
-            out_file.set_len(orig.len() as u64).unwrap();
+            let out_file = create_v3_output_file(&out_path, built.orig.len() as u64);
             extract_v3_variant_to_fd_with_mmap(
                 src_fd.as_raw_fd(),
                 if use_map { mapped.as_ref() } else { None },
@@ -2620,7 +2468,7 @@ mod tests {
                 allow_mmap_dst,
             )
             .unwrap();
-            assert_eq!(fs::read(&out_path).unwrap(), orig);
+            assert_eq!(fs::read(&out_path).unwrap(), built.orig);
         }
 
         // Malformed Zstd dictionary must fail closed during lazy DecompressContext init.
