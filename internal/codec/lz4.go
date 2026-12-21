@@ -146,3 +146,40 @@ func (d *LZ4BlockDecoder) Decode(w io.Writer, r io.Reader, uncompressedSize int6
 	}
 	return nil
 }
+
+// LZ4BlockEncoder reuses one single-threaded lz4.Writer across multiple bounded blocks.
+type LZ4BlockEncoder struct {
+	w *lz4.Writer
+}
+
+// NewLZ4BlockEncoder initializes a reusable single-threaded LZ4 block encoder.
+func NewLZ4BlockEncoder(level string) (*LZ4BlockEncoder, error) {
+	encLevel, err := NewLZ4Codec().MapLevel(level)
+	if err != nil {
+		return nil, err
+	}
+	writer := lz4.NewWriter(nil)
+	if err := writer.Apply(lz4.CompressionLevelOption(encLevel), lz4.ConcurrencyOption(singleThreadConcurrency)); err != nil {
+		return nil, fmt.Errorf("applying lz4 compression options: %w", err)
+	}
+	return &LZ4BlockEncoder{w: writer}, nil
+}
+
+// Encode compresses src as an LZ4 frame into w, unconditionally resetting writer state before each block.
+func (e *LZ4BlockEncoder) Encode(w io.Writer, src []byte) error {
+	if e == nil || e.w == nil {
+		return errors.New("lz4 block encoder is nil")
+	}
+	if w == nil {
+		return errors.New("lz4 destination writer is nil")
+	}
+	e.w.Reset(w)
+	if _, err := e.w.Write(src); err != nil {
+		_ = e.w.Close()
+		return fmt.Errorf("compressing lz4 payload: %w", err)
+	}
+	if err := e.w.Close(); err != nil {
+		return fmt.Errorf("closing lz4 writer: %w", err)
+	}
+	return nil
+}

@@ -3379,3 +3379,67 @@ func TestPrewarmVariantWithDict_SymlinkRejection(t *testing.T) {
 		}
 	})
 }
+
+func TestPack_ValidateV3AvgChunkSize(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	stubPath := filepath.Join(dir, "stub")
+	v1Path := filepath.Join(dir, "v1")
+	require.NoError(t, os.WriteFile(stubPath, []byte("STUB"), 0o755))
+	require.NoError(t, os.WriteFile(v1Path, []byte("PAYLOAD_V1"), 0o755))
+
+	cases := []struct {
+		name          string
+		formatVersion int
+		avgChunkSize  int
+		wantErrSubstr string
+	}{
+		{
+			name:          "v2_rejects_nonzero_v3_chunk_size",
+			formatVersion: format.FormatVersion2,
+			avgChunkSize:  V3DefaultAvgChunkSize,
+			wantErrSubstr: "only supported with Format v3",
+		},
+		{
+			name:          "default_format_rejects_nonzero_v3_chunk_size",
+			formatVersion: 0,
+			avgChunkSize:  V3DefaultAvgChunkSize,
+			wantErrSubstr: "only supported with Format v3",
+		},
+		{
+			name:          "v3_rejects_negative_chunk_size",
+			formatVersion: format.FormatVersion3,
+			avgChunkSize:  -1,
+			wantErrSubstr: "invalid v3 average chunk size",
+		},
+		{
+			name:          "v3_rejects_below_min_chunk_size",
+			formatVersion: format.FormatVersion3,
+			avgChunkSize:  V3MinAvgChunkSize - 1,
+			wantErrSubstr: "invalid v3 average chunk size",
+		},
+		{
+			name:          "v3_rejects_above_max_chunk_size",
+			formatVersion: format.FormatVersion3,
+			avgChunkSize:  V3MaxAvgChunkSize + 1,
+			wantErrSubstr: "invalid v3 average chunk size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := DefaultOptions()
+			opts.StubPath = stubPath
+			opts.OutputPath = filepath.Join(dir, tc.name+".fat")
+			opts.Variants = map[string]string{"v1": v1Path}
+			opts.SkipELFValidation = true
+			opts.FormatVersion = tc.formatVersion
+			opts.V3AvgChunkSize = tc.avgChunkSize
+
+			_, err := Pack(opts)
+			require.ErrorContains(t, err, tc.wantErrSubstr)
+		})
+	}
+}
