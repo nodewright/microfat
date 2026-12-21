@@ -983,3 +983,459 @@ func TestV3VariantContributionsAccounting(t *testing.T) {
 		UniqueBlockCount: 0, SharedBlockCount: 2, MarginalCompressedBytes: 0,
 	}, diag.VariantContributions[2])
 }
+
+type countingV3ReaderAt struct {
+	base      io.ReaderAt
+	readCalls []int64
+}
+
+func (c *countingV3ReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	c.readCalls = append(c.readCalls, off)
+	return c.base.ReadAt(p, off)
+}
+
+func (c *countingV3ReaderAt) countAtOffset(off int64) int {
+	n := 0
+	for _, callOff := range c.readCalls {
+		if callOff == off {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *countingV3ReaderAt) countInRange(start, end int64) int {
+	n := 0
+	for _, off := range c.readCalls {
+		if off >= start && off < end {
+			n++
+		}
+	}
+	return n
+}
+
+func TestV3VariantCacheSharedReuseEvictionAndImmutability(t *testing.T) {
+	t.Parallel()
+
+	// Build a synthetic V3 container with:
+	// - block 0: filtered x86-64 bytes, shared by v1 (Filtered: true, FilterBasePos: 0),
+	//            v2 (Filtered: false -> reads raw cached bytes), and v3 (Filtered: true, FilterBasePos: 0x1000)
+	// - block 1: Zstd + dict block unique to v1
+	// - block 2: LZ4 block shared by v2 and v3
+	rawSharedOrig := bytes.Repeat([]byte("text-insn-\xE8\x10\x00\x00\x00\x48\x8D\x05\x20\x00\x00\x00"), 8)
+	rawSharedFiltered := FilterX86_64(rawSharedOrig, 0)
+	rawSharedUnfilt2 := bytes.Clone(rawSharedFiltered)
+	require.NoError(t, ApplyExtentFilterInPlace(rawSharedUnfilt2, V3MachineX86_64, 0x1000, false))
+
+	rawZstdOrig := bytes.Repeat([]byte("zstd-uniq-\xE9\x04\x00\x00\x00"), 12)
+	rawZstdFiltered := FilterX86_64(rawZstdOrig, 0)
+
+	rawLZ4 := []byte("lz4-shared-rodata-payload-0123456789")
+
+	samples := [][]byte{rawSharedFiltered, rawZstdFiltered, bytes.Repeat(rawZstdFiltered, 2)}
+	dictBytes, err := codec.TrainDictionary(samples, codec.DefaultDictSize, "")
+	require.NoError(t, err)
+
+	var zstdComp bytes.Buffer
+	zCodec, err := codec.Get(codec.AlgorithmZstd)
+	require.NoError(t, err)
+	dc, ok := zCodec.(codec.DictCodec)
+	require.True(t, ok)
+	require.NoError(t, dc.CompressWithDict(&zstdComp, rawZstdFiltered, "default", dictBytes))
+
+	var lz4Comp bytes.Buffer
+	lzCodec, err := codec.Get(codec.AlgorithmLZ4)
+	require.NoError(t, err)
+	require.NoError(t, lzCodec.Compress(&lz4Comp, rawLZ4, "default"))
+
+	var out bytes.Buffer
+	out.Write([]byte("STUB"))
+	dictOff := uint64(out.Len())
+	out.Write(dictBytes)
+	b0Off := uint64(out.Len())
+	out.Write(rawSharedFiltered)
+	b1Off := uint64(out.Len())
+	out.Write(zstdComp.Bytes())
+	b2Off := uint64(out.Len())
+	out.Write(lz4Comp.Bytes())
+
+	v1Payload := append(append([]byte(nil), rawSharedOrig...), rawZstdOrig...)
+	v2Payload := append(append([]byte(nil), rawSharedFiltered...), rawLZ4...)
+	v3Payload := append(append([]byte(nil), rawSharedUnfilt2...), rawLZ4...)
+
+	v3 := &V3Index{
+		Version:    FormatVersion3,
+		AppName:    "v3-cache",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Machine:    V3MachineX86_64,
+		HasDict:    true,
+		DictOffset: dictOff,
+		DictSize:   uint32(len(dictBytes)),
+		DictID:     codec.DefaultDictionaryID,
+		DictSHA256: sha256.Sum256(dictBytes),
+		Blocks: []V3BlockMeta{
+			{
+				Offset:         b0Off,
+				CompressedSize: uint32(len(rawSharedFiltered)),
+				RawSize:        uint32(len(rawSharedFiltered)),
+				Codec:          V3CodecNone,
+				SHA256:         sha256.Sum256(rawSharedFiltered),
+			},
+			{
+				Offset:         b1Off,
+				CompressedSize: uint32(zstdComp.Len()),
+				RawSize:        uint32(len(rawZstdFiltered)),
+				Codec:          V3CodecZstd,
+				SHA256:         sha256.Sum256(rawZstdFiltered),
+			},
+			{
+				Offset:         b2Off,
+				CompressedSize: uint32(lz4Comp.Len()),
+				RawSize:        uint32(len(rawLZ4)),
+				Codec:          V3CodecLZ4,
+				SHA256:         sha256.Sum256(rawLZ4),
+			},
+		},
+		Variants: []V3VariantMeta{
+			{
+				Level:            "v1",
+				Filtered:         true,
+				UncompressedSize: uint64(len(v1Payload)),
+				OrigSHA256:       sha256.Sum256(v1Payload),
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(rawSharedFiltered)), Filtered: true, FilterBasePos: 0},
+					{BlockIdx: 1, VariantOffset: uint64(len(rawSharedFiltered)), Length: uint32(len(rawZstdOrig)), Filtered: true},
+				},
+			},
+			{
+				Level:            "v2",
+				Filtered:         false,
+				UncompressedSize: uint64(len(v2Payload)),
+				OrigSHA256:       sha256.Sum256(v2Payload),
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(rawSharedFiltered)), Filtered: false},
+					{BlockIdx: 2, VariantOffset: uint64(len(rawSharedFiltered)), Length: uint32(len(rawLZ4))},
+				},
+			},
+			{
+				Level:            "v3",
+				Filtered:         true,
+				UncompressedSize: uint64(len(v3Payload)),
+				OrigSHA256:       sha256.Sum256(v3Payload),
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(rawSharedFiltered)), Filtered: true, FilterBasePos: 0x1000},
+					{BlockIdx: 2, VariantOffset: uint64(len(rawSharedFiltered)), Length: uint32(len(rawLZ4))},
+				},
+			},
+		},
+	}
+
+	rawArchive := out.Bytes()
+	spy := &countingV3ReaderAt{base: bytes.NewReader(rawArchive)}
+
+	cache, err := NewV3VariantCache(spy, v3, nil, 0)
+	require.NoError(t, err)
+	defer cache.Close()
+
+	// Dictionary was read/verified once on construction; shared block 0 has remRefs=3, block 1 remRefs=1, block 2 remRefs=2.
+	require.Equal(t, []int{3, 1, 2}, cache.remRefs)
+
+	var got1, got2, got3 bytes.Buffer
+	require.NoError(t, cache.ReconstructVariant("v1", &got1))
+	assert.Equal(t, v1Payload, got1.Bytes())
+	assert.Equal(t, 1, spy.countInRange(int64(b0Off), int64(b1Off)), "block 0 read once on v1")
+	// Zstd block 1 reads at b1Off once for InspectZstdFrameWindow and once for zstd.Decoder stream start (never 3).
+	assert.Equal(t, 2, spy.countAtOffset(int64(b1Off)), "zstd block 1 must not run redundant InspectZstdFrameWindow")
+	// Block 0 stays cached (remRefs=2); unique block 1 was never cached (remRefs=0).
+	assert.Contains(t, cache.entries, uint32(0))
+	assert.NotContains(t, cache.entries, uint32(1))
+	assert.Equal(t, int64(len(rawSharedFiltered)), cache.usedBytes)
+
+	// Reconstructing v2 hits block 0 cache (0 reads!) even though v1 applied ApplyExtentFilterInPlace on extent 0.
+	// Block 2 is decoded once and cached for v3.
+	require.NoError(t, cache.ReconstructVariant("v2", &got2))
+	assert.Equal(t, v2Payload, got2.Bytes())
+	assert.Equal(t, 1, spy.countInRange(int64(b0Off), int64(b1Off)), "block 0 must be served from cache on v2")
+	b2ReadsAfterV2 := spy.countInRange(int64(b2Off), int64(len(rawArchive)))
+	assert.Positive(t, b2ReadsAfterV2, "block 2 decoded on v2")
+	assert.Contains(t, cache.entries, uint32(0))
+	assert.Contains(t, cache.entries, uint32(2))
+	assert.Equal(t, int64(len(rawSharedFiltered)+len(rawLZ4)), cache.usedBytes)
+
+	// Reconstructing v3 hits both block 0 and block 2 in cache (0 new reads) and evicts both as remRefs reaches 0.
+	require.NoError(t, cache.ReconstructVariant("v3", &got3))
+	assert.Equal(t, v3Payload, got3.Bytes())
+	assert.Equal(t, 1, spy.countInRange(int64(b0Off), int64(b1Off)))
+	assert.Equal(t, b2ReadsAfterV2, spy.countInRange(int64(b2Off), int64(len(rawArchive))), "block 2 served from cache on v3")
+	assert.Empty(t, cache.entries)
+	assert.Zero(t, cache.usedBytes)
+	assert.Equal(t, []int{0, 0, 0}, cache.remRefs)
+
+	// Extra reconstruction after refcount reached 0 still works cleanly without underflowing remRefs.
+	var got1Again bytes.Buffer
+	require.NoError(t, cache.ReconstructVariant("v1", &got1Again))
+	assert.Equal(t, v1Payload, got1Again.Bytes())
+	assert.Equal(t, []int{0, 0, 0}, cache.remRefs)
+
+	// Close is idempotent.
+	cache.Close()
+	cache.Close()
+}
+
+func TestV3VariantCacheCapSkipAndErrors(t *testing.T) {
+	t.Parallel()
+
+	// 1. Nil / invalid constructor and method guards.
+	var nilCache *V3VariantCache
+	nilCache.Close()
+	require.ErrorIs(t, nilCache.ReconstructVariant("v1", &bytes.Buffer{}), ErrInvalidV3Index)
+	require.ErrorIs(t, nilCache.SkipVariant("v1"), ErrInvalidV3Index)
+
+	_, err := NewV3VariantCache(nil, &V3Index{}, nil, 0)
+	require.ErrorIs(t, err, ErrInvalidV3Index)
+	_, err = NewV3VariantCache(bytes.NewReader(nil), nil, nil, 0)
+	require.ErrorIs(t, err, ErrInvalidV3Index)
+
+	buf, v3, v1Payload, _ := buildTestV3Index(t)
+	rawBin := buf.Bytes()
+
+	corruptDict := bytes.Clone(rawBin)
+	corruptDict[v3.DictOffset] ^= 0xff
+	_, err = NewV3VariantCache(bytes.NewReader(corruptDict), v3, nil, 0)
+	require.ErrorIs(t, err, ErrDictionaryCorrupted)
+
+	// 2. SkipVariant immediately evicts blocks whose remaining refs hit zero.
+	cache, err := NewV3VariantCache(bytes.NewReader(rawBin), v3, nil, 0)
+	require.NoError(t, err)
+	defer cache.Close()
+	require.NoError(t, cache.ReconstructVariant("v1", io.Discard))
+	assert.Contains(t, cache.entries, uint32(0))
+	require.ErrorIs(t, cache.SkipVariant("missing"), ErrInvalidVariant)
+	require.NoError(t, cache.SkipVariant("v3"))
+	assert.Empty(t, cache.entries)
+	assert.Zero(t, cache.usedBytes)
+
+	// 3. ReconstructVariant guard and validation failures.
+	guardCache, err := NewV3VariantCache(bytes.NewReader(rawBin), v3, nil, 0)
+	require.NoError(t, err)
+	defer guardCache.Close()
+	require.ErrorIs(t, guardCache.ReconstructVariant("v1", nil), ErrInvalidV3Index)
+	require.ErrorIs(t, guardCache.ReconstructVariant("missing", io.Discard), ErrInvalidVariant)
+	require.ErrorIs(t, guardCache.ReconstructVariant("v1", failV3Writer{}), ErrTrailerRead)
+	// After writer failure mid-variant, remaining refs on v1's extents were released.
+	assert.Zero(t, guardCache.remRefs[1])
+
+	// 4. Shared block corruption caches error while remRefs > 0, then evicts at remRefs == 0.
+	corruptBlockBin := bytes.Clone(rawBin)
+	corruptBlockBin[v3.Blocks[0].Offset] ^= 0xff
+	spyCorrupt := &countingV3ReaderAt{base: bytes.NewReader(corruptBlockBin)}
+	errCache, err := NewV3VariantCache(spyCorrupt, v3, nil, 0)
+	require.NoError(t, err)
+	defer errCache.Close()
+	require.ErrorIs(t, errCache.ReconstructVariant("v1", io.Discard), ErrPayloadCorrupted)
+	readsAfterV1 := len(spyCorrupt.readCalls)
+	assert.Contains(t, errCache.errs, uint32(0))
+	require.ErrorIs(t, errCache.ReconstructVariant("v3", io.Discard), ErrPayloadCorrupted)
+	assert.Empty(t, errCache.errs)
+	assert.Equal(t, readsAfterV1, len(spyCorrupt.readCalls), "cached block error must not re-read corrupted block 0")
+
+	// 5. Window cap enforcement and other preflight / variant-level errors.
+	maxWin, err := InspectV3VariantZstdMaxWindow(bytes.NewReader(rawBin), v3, "v1")
+	require.NoError(t, err)
+	winCache, err := NewV3VariantCache(bytes.NewReader(rawBin), v3, nil, maxWin-1)
+	require.NoError(t, err)
+	defer winCache.Close()
+	require.ErrorIs(t, winCache.ReconstructVariant("v1", io.Discard), codec.ErrWindowSizeExceeded)
+
+	oobV3 := *v3
+	oobV3.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	oobV3.Variants[0].Extents = []V3Extent{{BlockIdx: 99}}
+	oobCache, err := NewV3VariantCache(bytes.NewReader(rawBin), &oobV3, nil, 0)
+	require.NoError(t, err)
+	defer oobCache.Close()
+	require.ErrorIs(t, oobCache.ReconstructVariant("v1", io.Discard), ErrInvalidV3Extent)
+
+	hugeV3 := *v3
+	hugeV3.Blocks = append([]V3BlockMeta(nil), v3.Blocks...)
+	hugeV3.Blocks[0].RawSize = uint32(V3MaxBlockRawSize) + 1
+	hugeCache, err := NewV3VariantCache(bytes.NewReader(rawBin), &hugeV3, nil, 0)
+	require.NoError(t, err)
+	defer hugeCache.Close()
+	require.ErrorIs(t, hugeCache.ReconstructVariant("v1", io.Discard), ErrInvalidV3Block)
+
+	badOrigV3 := *v3
+	badOrigV3.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	badOrigV3.Variants[0].OrigSHA256[0] ^= 0xff
+	badOrigCache, err := NewV3VariantCache(bytes.NewReader(rawBin), &badOrigV3, nil, 0)
+	require.NoError(t, err)
+	defer badOrigCache.Close()
+	require.ErrorIs(t, badOrigCache.ReconstructVariant("v1", io.Discard), ErrPayloadCorrupted)
+
+	badSizeV3 := *v3
+	badSizeV3.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	badSizeV3.Variants[0].UncompressedSize++
+	badSizeCache, err := NewV3VariantCache(bytes.NewReader(rawBin), &badSizeV3, nil, 0)
+	require.NoError(t, err)
+	defer badSizeCache.Close()
+	require.ErrorIs(t, badSizeCache.ReconstructVariant("v1", io.Discard), ErrV3CoverageMismatch)
+
+	badMachV3 := *v3
+	badMachV3.Machine = V3MachineNone
+	badMachCache, err := NewV3VariantCache(bytes.NewReader(rawBin), &badMachV3, nil, 0)
+	require.NoError(t, err)
+	defer badMachCache.Close()
+	require.ErrorIs(t, badMachCache.ReconstructVariant("v1", io.Discard), ErrInvalidELFRange)
+
+	// Confirm v1Payload still reconstructs via normal cache.
+	okCache, err := NewV3VariantCache(bytes.NewReader(rawBin), v3, nil, maxWin)
+	require.NoError(t, err)
+	defer okCache.Close()
+	var got bytes.Buffer
+	require.NoError(t, okCache.ReconstructVariant("v1", &got))
+	assert.Equal(t, v1Payload, got.Bytes())
+
+	// 6. 64 MiB cache capacity cap: 17 distinct 4 MiB blocks shared across two variants -> cap stays <= 64 MiB.
+	const blockCount = 17
+	const blockSize = int(V3MaxBlockRawSize)
+	oneBlock := make([]byte, blockSize)
+	oneBlock[0] = 0x42
+	oneSum := sha256.Sum256(oneBlock)
+	blocks := make([]V3BlockMeta, blockCount)
+	extents := make([]V3Extent, blockCount)
+	var vOff uint64
+	for i := range blockCount {
+		blocks[i] = V3BlockMeta{
+			Offset:         0,
+			CompressedSize: uint32(blockSize),
+			RawSize:        uint32(blockSize),
+			Codec:          V3CodecNone,
+			SHA256:         oneSum,
+		}
+		extents[i] = V3Extent{
+			BlockIdx:      uint32(i),
+			VariantOffset: vOff,
+			Length:        uint32(blockSize),
+		}
+		vOff += uint64(blockSize)
+	}
+	var varHash = sha256.New()
+	for range blockCount {
+		varHash.Write(oneBlock)
+	}
+	var varSum [HashLen]byte
+	copy(varSum[:], varHash.Sum(nil))
+	capV3 := &V3Index{
+		Version:    FormatVersion3,
+		AppName:    "cap-test",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Machine:    V3MachineNone,
+		Blocks:     blocks,
+		Variants: []V3VariantMeta{
+			{Level: "v1", UncompressedSize: vOff, OrigSHA256: varSum, Extents: extents},
+			{Level: "v2", UncompressedSize: vOff, OrigSHA256: varSum, Extents: extents},
+		},
+	}
+	capCache, err := NewV3VariantCache(bytes.NewReader(oneBlock), capV3, nil, 0)
+	require.NoError(t, err)
+	defer capCache.Close()
+	require.NoError(t, capCache.ReconstructVariant("v1", io.Discard))
+	assert.Equal(t, v3VariantCacheMaxBytes, capCache.usedBytes)
+	assert.Len(t, capCache.entries, 16)
+	require.NoError(t, capCache.ReconstructVariant("v2", io.Discard))
+	assert.Zero(t, capCache.usedBytes)
+	assert.Empty(t, capCache.entries)
+
+	// 7. Gap 1: Intra-variant duplicate filtered block references + skipped aliased variant eviction.
+	dupOrig := bytes.Repeat([]byte("dup-insn-\xE8\x10\x00\x00\x00"), 8)
+	dupFiltered := FilterX86_64(dupOrig, 0)
+	dupSecondUnfilt := bytes.Clone(dupFiltered)
+	require.NoError(t, ApplyExtentFilterInPlace(dupSecondUnfilt, V3MachineX86_64, 0x2000, false))
+	dupV1Payload := append(append([]byte(nil), dupOrig...), dupSecondUnfilt...)
+	dupV3 := &V3Index{
+		Version:    FormatVersion3,
+		AppName:    "dup-intra",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Machine:    V3MachineX86_64,
+		Blocks: []V3BlockMeta{
+			{
+				Offset:         0,
+				CompressedSize: uint32(len(dupFiltered)),
+				RawSize:        uint32(len(dupFiltered)),
+				Codec:          V3CodecNone,
+				SHA256:         sha256.Sum256(dupFiltered),
+			},
+		},
+		Variants: []V3VariantMeta{
+			{
+				Level:            "v1",
+				Filtered:         true,
+				UncompressedSize: uint64(len(dupV1Payload)),
+				OrigSHA256:       sha256.Sum256(dupV1Payload),
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(dupFiltered)), Filtered: true, FilterBasePos: 0},
+					{
+						BlockIdx: 0, VariantOffset: uint64(len(dupFiltered)), Length: uint32(len(dupFiltered)),
+						Filtered: true, FilterBasePos: 0x2000,
+					},
+				},
+			},
+			{
+				Level:            "v2",
+				Filtered:         true,
+				UncompressedSize: uint64(len(dupV1Payload)),
+				OrigSHA256:       sha256.Sum256(dupV1Payload),
+				Extents: []V3Extent{
+					{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(dupFiltered)), Filtered: true, FilterBasePos: 0},
+					{
+						BlockIdx: 0, VariantOffset: uint64(len(dupFiltered)), Length: uint32(len(dupFiltered)),
+						Filtered: true, FilterBasePos: 0x2000,
+					},
+				},
+			},
+		},
+	}
+	dupSpy := &countingV3ReaderAt{base: bytes.NewReader(dupFiltered)}
+	dupCache, err := NewV3VariantCache(dupSpy, dupV3, nil, 0)
+	require.NoError(t, err)
+	defer dupCache.Close()
+	require.Equal(t, []int{4}, dupCache.remRefs)
+	var dupOut bytes.Buffer
+	require.NoError(t, dupCache.ReconstructVariant("v1", &dupOut))
+	assert.Equal(t, dupV1Payload, dupOut.Bytes())
+	assert.Len(t, dupSpy.readCalls, 1, "intra-variant duplicate block must be read once")
+	assert.Equal(t, []int{2}, dupCache.remRefs)
+	assert.Contains(t, dupCache.entries, uint32(0))
+	require.NoError(t, dupCache.SkipVariant("v2"))
+	assert.Equal(t, []int{0}, dupCache.remRefs)
+	assert.Empty(t, dupCache.entries)
+	assert.Zero(t, dupCache.usedBytes)
+
+	// 8. Gap 2: InspectZstdFrameWindow error in V3VariantCache.preflightVariant (>8 skippable frames).
+	var skip9Buf bytes.Buffer
+	var skipHdr [8]byte
+	binary.LittleEndian.PutUint32(skipHdr[0:4], 0x184D2A50)
+	for range 9 {
+		skip9Buf.Write(skipHdr[:])
+	}
+	preflightErrV3 := &V3Index{
+		Version:    FormatVersion3,
+		AppName:    "preflight-err",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Machine:    V3MachineNone,
+		Blocks: []V3BlockMeta{
+			{Offset: 0, CompressedSize: uint32(skip9Buf.Len()), RawSize: 16, Codec: V3CodecZstd},
+		},
+		Variants: []V3VariantMeta{
+			{Level: "v1", UncompressedSize: 16, Extents: []V3Extent{{BlockIdx: 0, Length: 16}}},
+		},
+	}
+	pfCache, err := NewV3VariantCache(bytes.NewReader(skip9Buf.Bytes()), preflightErrV3, nil, 0)
+	require.NoError(t, err)
+	defer pfCache.Close()
+	require.ErrorIs(t, pfCache.ReconstructVariant("v1", io.Discard), codec.ErrDecompressionFailed)
+	assert.Zero(t, pfCache.remRefs[0])
+}
