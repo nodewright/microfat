@@ -64,7 +64,7 @@ func isNotExistErr(err error) bool {
 // If removeOnCorrupt is true, corrupted regular files (size or checksum mismatch) are unlinked from disk.
 // Non-regular files (symlinks, directories) are rejected with an error without modifying the filesystem.
 func OpenAndValidateVariantFD(path string, entry *format.VariantEntry, removeOnCorrupt bool) (int, error) {
-	return OpenAndValidateFDWithOpener(path, entry.UncompressedSize, entry.SHA256, removeOnCorrupt, OpenFileFunc)
+	return OpenAndValidateVariantFDWithOpener(path, entry, removeOnCorrupt, OpenFileFunc)
 }
 
 // OpenAndValidateVariantFDWithOpener opens and validates path using an injected opener func.
@@ -74,14 +74,20 @@ func OpenAndValidateVariantFDWithOpener(
 	removeOnCorrupt bool,
 	opener func(string) (int, error),
 ) (int, error) {
-	return OpenAndValidateFDWithOpener(path, entry.UncompressedSize, entry.SHA256, removeOnCorrupt, opener)
+	if entry == nil {
+		return -1, errors.New("nil variant entry")
+	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		return -1, fmt.Errorf("%w: invalid fs-verity checksum format %q", format.ErrInvalidChecksum, entry.FsVeritySHA256)
+	}
+	return openAndValidateFDWithOpener(path, entry.UncompressedSize, entry.SHA256, entry.FsVeritySHA256, removeOnCorrupt, opener)
 }
 
 // OpenAndValidateVariantAtFD opens and validates variant name relative to dirFD against expected size and SHA-256.
 // If removeOnCorrupt is true, corrupted regular files are unlinked relative to dirFD via unlinkat.
 // Non-regular files (symlinks, directories) are rejected with an error without modifying the filesystem.
 func OpenAndValidateVariantAtFD(dirFD int, name string, entry *format.VariantEntry, removeOnCorrupt bool) (int, error) {
-	return OpenAndValidateAtFDWithOpener(dirFD, name, entry.UncompressedSize, entry.SHA256, removeOnCorrupt, OpenFileAtFunc)
+	return OpenAndValidateVariantAtFDWithOpener(dirFD, name, entry, removeOnCorrupt, OpenFileAtFunc)
 }
 
 // OpenAndValidateVariantAtFDWithOpener opens and validates variant name relative to dirFD using an injected opener func.
@@ -92,7 +98,13 @@ func OpenAndValidateVariantAtFDWithOpener(
 	removeOnCorrupt bool,
 	opener func(int, string) (int, error),
 ) (int, error) {
-	return OpenAndValidateAtFDWithOpener(dirFD, name, entry.UncompressedSize, entry.SHA256, removeOnCorrupt, opener)
+	if entry == nil {
+		return -1, errors.New("nil variant entry")
+	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		return -1, fmt.Errorf("%w: invalid fs-verity checksum format %q", format.ErrInvalidChecksum, entry.FsVeritySHA256)
+	}
+	return openAndValidateAtFDWithOpener(dirFD, name, entry.UncompressedSize, entry.SHA256, entry.FsVeritySHA256, removeOnCorrupt, opener)
 }
 
 // OpenAndValidateAtFD opens name relative to dirFD with O_NOFOLLOW, asserts that the open descriptor is a regular file
@@ -110,6 +122,18 @@ func OpenAndValidateAtFDWithOpener(
 	name string,
 	expectedSize int64,
 	expectedSHA256 string,
+	removeOnCorrupt bool,
+	opener func(int, string) (int, error),
+) (int, error) {
+	return openAndValidateAtFDWithOpener(dirFD, name, expectedSize, expectedSHA256, "", removeOnCorrupt, opener)
+}
+
+func openAndValidateAtFDWithOpener(
+	dirFD int,
+	name string,
+	expectedSize int64,
+	expectedSHA256 string,
+	expectedFsVeritySHA256 string,
 	removeOnCorrupt bool,
 	opener func(int, string) (int, error),
 ) (int, error) {
@@ -133,7 +157,7 @@ func OpenAndValidateAtFDWithOpener(
 		}
 	}
 
-	return validateOpenedDescriptor(fd, name, expectedSize, expectedSHA256, onCorrupt)
+	return validateOpenedDescriptor(fd, name, expectedSize, expectedSHA256, expectedFsVeritySHA256, onCorrupt)
 }
 
 // OpenAndValidateFD opens path with O_NOFOLLOW, asserts that the open descriptor is a regular file
@@ -150,6 +174,17 @@ func OpenAndValidateFDWithOpener(
 	path string,
 	expectedSize int64,
 	expectedSHA256 string,
+	removeOnCorrupt bool,
+	opener func(string) (int, error),
+) (int, error) {
+	return openAndValidateFDWithOpener(path, expectedSize, expectedSHA256, "", removeOnCorrupt, opener)
+}
+
+func openAndValidateFDWithOpener(
+	path string,
+	expectedSize int64,
+	expectedSHA256 string,
+	expectedFsVeritySHA256 string,
 	removeOnCorrupt bool,
 	opener func(string) (int, error),
 ) (int, error) {
@@ -173,7 +208,7 @@ func OpenAndValidateFDWithOpener(
 		}
 	}
 
-	return validateOpenedDescriptor(fd, path, expectedSize, expectedSHA256, onCorrupt)
+	return validateOpenedDescriptor(fd, path, expectedSize, expectedSHA256, expectedFsVeritySHA256, onCorrupt)
 }
 
 func formatCacheEntryFieldErr(err error, label string, stat unix.Stat_t, expectedSize int64) error {
@@ -187,7 +222,14 @@ func formatCacheEntryFieldErr(err error, label string, stat unix.Stat_t, expecte
 	}
 }
 
-func validateOpenedDescriptor(fd int, label string, expectedSize int64, expectedSHA256 string, onCorrupt func()) (int, error) {
+func validateOpenedDescriptor(
+	fd int,
+	label string,
+	expectedSize int64,
+	expectedSHA256 string,
+	expectedFsVeritySHA256 string,
+	onCorrupt func(),
+) (int, error) {
 	var stat unix.Stat_t
 	if statErr := unix.Fstat(fd, &stat); statErr != nil {
 		_ = unix.Close(fd)
@@ -212,7 +254,7 @@ func validateOpenedDescriptor(fd int, label string, expectedSize int64, expected
 		return -1, formatCacheEntryFieldErr(err, label, stat, expectedSize)
 	}
 
-	if !verifyCachedFD(fd, expectedSHA256) {
+	if !verifyCachedVariantFD(fd, expectedSHA256, expectedFsVeritySHA256) {
 		_ = unix.Close(fd)
 		if onCorrupt != nil {
 			onCorrupt()
@@ -348,6 +390,11 @@ func VerifyVariantAtFD(dirFD int, cleanDir string, entry *format.VariantEntry) f
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		res.Status = format.PrewarmStatusCorrupted
 		res.Error = fmt.Sprintf("invalid checksum format %q", entry.SHA256)
+		return res
+	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = fmt.Sprintf("invalid fs-verity checksum format %q", entry.FsVeritySHA256)
 		return res
 	}
 
@@ -509,6 +556,9 @@ func stageAndPublishVariantAtFD(
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		return publishedVariant{}, fmt.Errorf("%w: invalid variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
 	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		return publishedVariant{}, fmt.Errorf("%w: invalid fs-verity checksum %q", format.ErrInvalidChecksum, entry.FsVeritySHA256)
+	}
 	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
 		return publishedVariant{}, fmt.Errorf("%w: invalid variant uncompressed size %d",
 			format.ErrPayloadTooLarge, entry.UncompressedSize)
@@ -564,10 +614,9 @@ func stageAndPublishVariantAtFD(
 	}
 	var stagedStat unix.Stat_t
 	hasStagedID := unix.Fstat(tmpFD, &stagedStat) == nil
-	if err := fileOps.close(tmpFile); err != nil {
-		return publishedVariant{}, fmt.Errorf("%w: closing temp cache file %s: %w", format.ErrCacheWrite, tmpPath, err)
+	if err := enableFsVerityBeforePublish(dirFD, tmpName, tmpPath, &tmpFile, stagedStat, hasStagedID, fileOps, entry); err != nil {
+		return publishedVariant{}, err
 	}
-	tmpFile = nil
 
 	if err := fileOps.rename(dirFD, tmpName, dirFD, cachedName); err != nil {
 		return publishedVariant{}, fmt.Errorf("%w: renaming temp cache file %s to %s: %w",
@@ -631,7 +680,7 @@ func validatePublishedNonExecAtFD(
 	if pub.hasStagedID && stat.Dev == pub.stagedStat.Dev && stat.Ino == pub.stagedStat.Ino {
 		return nil
 	}
-	if !verifyCachedFD(fd, entry.SHA256) {
+	if !verifyCachedVariantFD(fd, entry.SHA256, entry.FsVeritySHA256) {
 		_ = unlinkAtFunc(dirFD, pub.cachedName, 0)
 		return fmt.Errorf("%w: opening verified cache file %s: %w: cache file %s checksum mismatch",
 			format.ErrCacheWrite, pub.cachedBinary, ErrChecksumMismatch, pub.cachedName)

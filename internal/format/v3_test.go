@@ -733,8 +733,8 @@ func TestV3WireExhaustiveTruncationAndReaderErrors(t *testing.T) {
 	hdr = append(hdr, 1, 0, 0, 0)  // variantCount = 1
 	hdr = append(hdr, 2, 'v', '1') // lvl = "v1"
 
-	// Reserved variant flags bit (vFlags = 0x02)
-	badVFlags := append(bytes.Clone(hdr), 0x02)
+	// Reserved variant flags bit (vFlags = 0x04; 0x01 and 0x02 are filtered and fs-verity)
+	badVFlags := append(bytes.Clone(hdr), 0x04)
 	badVFlags = append(badVFlags, make([]byte, 40)...)
 	_, err = UnmarshalV3Index(badVFlags)
 	require.ErrorIs(t, err, ErrInvalidV3Index)
@@ -1438,4 +1438,61 @@ func TestV3VariantCacheCapSkipAndErrors(t *testing.T) {
 	defer pfCache.Close()
 	require.ErrorIs(t, pfCache.ReconstructVariant("v1", io.Discard), codec.ErrDecompressionFailed)
 	assert.Zero(t, pfCache.remRefs[0])
+}
+
+func TestV3FsVerityMarshalUnmarshalAndToIndex(t *testing.T) {
+	t.Parallel()
+
+	_, v3, v1Payload, _ := buildTestV3Index(t)
+	verityV3 := *v3
+	verityV3.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	verityV3.Variants[0].HasFsVerity = true
+	verityV3.Variants[0].FsVeritySHA256 = ComputeFsVeritySHA256(v1Payload)
+
+	wire, err := MarshalV3Index(&verityV3)
+	require.NoError(t, err)
+
+	parsed, err := UnmarshalV3Index(wire)
+	require.NoError(t, err)
+	assert.Equal(t, &verityV3, parsed)
+	require.NoError(t, parsed.ValidateBounds(1<<20))
+
+	idxView := parsed.ToIndex()
+	assert.NotEmpty(t, idxView.Variants[0].FsVeritySHA256)
+	assert.Empty(t, idxView.Variants[1].FsVeritySHA256)
+	assert.True(t, ValidateChecksum(idxView.Variants[0].FsVeritySHA256))
+
+	// Truncating inside the 32-byte FsVeritySHA256 field must fail cleanly.
+	for cut := range len(wire) {
+		_, uErr := UnmarshalV3Index(wire[:cut])
+		require.Error(t, uErr, "expected truncation error at cut=%d/%d", cut, len(wire))
+	}
+
+	// Non-zero FsVeritySHA256 with HasFsVerity=false must fail MarshalV3Index.
+	badDigestFlag := *v3
+	badDigestFlag.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	badDigestFlag.Variants[0].HasFsVerity = false
+	badDigestFlag.Variants[0].FsVeritySHA256[0] = 0xAA
+	_, err = MarshalV3Index(&badDigestFlag)
+	require.ErrorIs(t, err, ErrInvalidV3Index)
+
+	// Format v2 rejects FsVeritySHA256 on VariantEntry.
+	v2Bad := &Index{
+		Version:    FormatVersion2,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []VariantEntry{{
+			Level: "v1", Offset: 0, CompressedSize: 10, UncompressedSize: 10,
+			SHA256: testSHA256Sample, FsVeritySHA256: testSHA256Sample, Compression: codec.AlgorithmNone,
+		}},
+	}
+	_, err = MarshalBinaryIndex(v2Bad)
+	require.ErrorIs(t, err, ErrUnsupportedVersion)
+
+	v2InvalidHex := *v2Bad
+	v2InvalidHex.Variants = []VariantEntry{{
+		Level: "v1", Offset: 0, CompressedSize: 10, UncompressedSize: 10,
+		SHA256: testSHA256Sample, FsVeritySHA256: "bad-hex", Compression: codec.AlgorithmNone,
+	}}
+	require.ErrorIs(t, v2InvalidHex.ValidateBounds(100), ErrInvalidChecksum)
 }

@@ -236,7 +236,7 @@ microfat inspect bin/myapp --buildinfo
 microfat inspect bin/myapp --buildinfo --json
 ```
 
-JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version`, and per-variant `variant_contributions` with `level`, `extent_count`, `total_blocks`, `unique_blocks`, `shared_blocks`, and `marginal_compressed_bytes`). Human text output for Format v3 also includes each variant's `blocks: <total> total, <unique> unique (+<marginal> B marginal)` accounting. Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant `go_version` / `main_module` / target settings / `deps`, and `dependency_drift` / `has_drift` across embedded Go variants); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The coexistence and provenance fields (`container_format`, `stub_engine`, and Format v3 container-level block/filter counters) also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
+JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version`, and per-variant `variant_contributions` with `level`, `extent_count`, `total_blocks`, `unique_blocks`, `shared_blocks`, and `marginal_compressed_bytes`). When packaged with Format v3 `--fs-verity`, each variant object also includes `fsverity_sha256` (omitted when absent so non-verity JSON output remains unchanged). Human text output for Format v3 also includes each variant's `blocks: <total> total, <unique> unique (+<marginal> B marginal)` accounting. Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant `go_version` / `main_module` / target settings / `deps`, and `dependency_drift` / `has_drift` across embedded Go variants); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The coexistence and provenance fields (`container_format`, `stub_engine`, and Format v3 container-level block/filter counters) also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
 
 > [!NOTE]
 > **Format v1 Removed**: Legacy Format v1 JSON manifests were permanently removed in `v0.4.0`. Inspecting, verifying, or launching a Format v1 binary fails closed with an unsupported-version error; re-package using `microfat pack` (Format v2 or Format v3).
@@ -425,6 +425,7 @@ microfat pack --manifest pgo.yaml -o bin/myapp
 | `--v3-chunk-size` | *(none)* | `int` | `131072` | Format v3 only: FastCDC average chunk size in bytes (`16384`–`2097152`, i.e., `16 KiB`–`2 MiB`; default `131072` / `128 KiB`). Declarative manifests also accept `v3_chunk_size`, overridden by an explicit `--v3-chunk-size` flag; explicit values outside range (including `0`) or on non-v3 containers fail closed. |
 | `--prune-redundant` | *(none)* | `bool` | `false` | Format v3 only: statically alias higher microarchitecture variants contributing fewer than `--prune-min-unique-blocks` unique blocks relative to a compatible predecessor, compacting dropped blocks from the pool without changing wire format. |
 | `--prune-min-unique-blocks` | *(none)* | `int` | `1` | Minimum unique blocks relative to a compatible predecessor required to retain a higher Format v3 tier under `--prune-redundant`. Defaults to `1` when omitted (or `0` in a manifest), aliasing variants with `0` unique blocks; explicit CLI values must be `>= 1`. Requires `--prune-redundant` (or manifest `prune_redundant: true`). |
+| `--fs-verity` | *(none)* | `bool` | `false` | Format v3 only: compute and embed deterministic SHA-256 (`4096`-byte block, unsalted) `fs-verity` Merkle root digests (`FsVeritySHA256`) for O(1) warm-cache verification (`FS_IOC_MEASURE_VERITY`). Fails closed unless `--format-version 3` (or manifest `format_version: 3` with `fs_verity: true`) is active. |
 | `--skip-elf-validation` | *(none)* | `bool` | `false` | Skip ELF architecture, executable type, load segment and entry-point checks. |
 | `--allow-mixed-abi` | *(none)* | `bool` | `false` | Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions). |
 | `--manifest` | `-m` | `string` | `""` | Path to YAML or JSON declarative build manifest. |
@@ -642,8 +643,8 @@ variants:
 Accepts the manifest and compiler flags matching `microfat pack`: `--manifest`,
 `-o`, `--stub`, `--stub-profile`, `--concurrency`, `--profile`, `--compression`,
 `--compression-level`, repeated `--variant-compression`, `--dict`/`--zstd-dict`,
-`--dict-profitable`, `--dict-size`, `--format-version`, `--v3-chunk-size`, `--prune-redundant`, `--prune-min-unique-blocks`, `--keep-intermediates`,
-`--go-binary`, `--allow-mixed-abi`, and `--skip-elf-validation`. Declarative manifests also accept `v3_chunk_size`, `prune_redundant`, and `prune_min_unique_blocks`. Per-variant CLI compression overrides
+`--dict-profitable`, `--dict-size`, `--format-version`, `--v3-chunk-size`, `--prune-redundant`, `--prune-min-unique-blocks`, `--fs-verity`, `--keep-intermediates`,
+`--go-binary`, `--allow-mixed-abi`, and `--skip-elf-validation`. Declarative manifests also accept `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
 follow the same precedence contract above for `pgo-pack` and `pack --manifest`.
 
 > [!NOTE]
@@ -727,6 +728,20 @@ Explicit `--level` and `--all` can stage supported foreign-architecture payloads
 them. Unsupported target architectures fail. `--plan` and `--verify` are mutually exclusive;
 `--max-payload-bytes` works with planning, verification and extraction. These two new flags apply
 to the CLI only; the embedded launcher interface is unchanged.
+
+Prewarm and verification deduplicate variants by `(sha256, uncompressed_size, fsverity_sha256)`
+and fail closed if two selected variants share `(sha256, uncompressed_size)` with conflicting
+`fsverity_sha256` declarations. When a Format v3 index embeds `fsverity_sha256` and an existing
+safe regular cache entry fails `FS_IOC_MEASURE_VERITY` with `ENODATA` (non-verity inode on a
+verity-capable mount):
+- Read-only `--verify` and `--plan` never mutate disk; if the entry passes linear `OrigSHA256`,
+  they report it as `valid`.
+- Write-capable `prewarm` (and `--microfat:prewarm`) upgrades the entry by staging a temp file,
+  invoking `FS_IOC_ENABLE_VERITY` before `renameat`, and replacing `<sha256_hex>` atomically (or
+  falling back fail-safely to the linear-verified regular file if enabling fails with an unsupported
+  or seccomp-denied errno). When `FS_IOC_MEASURE_VERITY` returns an unsupported/seccomp errno
+  (`ENOTTY`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, `EPERM`, `EACCES`), `prewarm` verifies linear
+  `OrigSHA256` and reports `already_cached` without re-extracting.
 
 The byte limit accepts one or more ASCII decimal digits in the range `0` through
 `18446744073709551615`; signs, whitespace, units, fractions, hexadecimal and empty values fail.
@@ -839,8 +854,10 @@ Every fat binary packaged with the `full` launcher stub (`--stub-profile=full`) 
 
 `info` reports the requested execution policy before application dispatch. Its JSON `exec_mode`
 is `auto`, `cache`, or `memfd`; `auto` lists separate prospective cache and memfd plans under
-`runtime.candidates`. Inspection does not choose an execution path, run the application, or populate
-the cache. The memfd plan accounts for page-rounded retained executable storage.
+`runtime.candidates`. Each `variants` element includes optional `fsverity_sha256` when packaged
+with Format v3 `--fs-verity` (`V3VariantFlagHasFsVerity`), omitted otherwise. Inspection does not
+choose an execution path, run the application, or populate the cache. The memfd plan accounts for
+page-rounded retained executable storage.
 
 Help and info remain available when CPU compatibility or selection policy excludes every payload.
 JSON info then leaves `selected_variant` empty, reports `selection_error`, and omits prospective

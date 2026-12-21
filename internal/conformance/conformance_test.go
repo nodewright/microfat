@@ -406,6 +406,15 @@ func TestLeanConformanceFormatV3(t *testing.T) {
 			require.NoError(t, mErr)
 			assert.Equal(t, wire, remarshaled)
 
+			if tc.Name == "v3_amd64_filtered_fsverity" {
+				require.Len(t, idx.Variants, 2)
+				assert.True(t, idx.Variants[0].HasFsVerity)
+				assert.True(t, idx.Variants[1].HasFsVerity)
+				view := idx.ToIndex()
+				assert.Equal(t, hex.EncodeToString(idx.Variants[0].FsVeritySHA256[:]), view.Variants[0].FsVeritySHA256)
+				assert.Equal(t, hex.EncodeToString(idx.Variants[1].FsVeritySHA256[:]), view.Variants[1].FsVeritySHA256)
+			}
+
 			kept, _, _, compErr := format.CompactV3BlockPool(idx.Blocks, idx.Variants[0])
 			require.NoError(t, compErr)
 			assert.Len(t, kept, tc.CompactedBlocksForFirst)

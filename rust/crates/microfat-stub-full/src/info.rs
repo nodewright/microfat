@@ -480,6 +480,26 @@ fn push_env_entry_json(out: &mut Vec<u8>, key: &str, state: &EnvValueState) {
     out.extend_from_slice(b"\"\n        }");
 }
 
+fn append_variant_json(out: &mut Vec<u8>, v: &crate::VariantSummary<'_>) {
+    out.extend_from_slice(b"\n    {\n      \"level\": \"");
+    push_json_escaped(out, v.level);
+    out.extend_from_slice(b"\",\n      \"offset\": ");
+    push_u64(out, v.offset);
+    out.extend_from_slice(b",\n      \"compressed_size\": ");
+    push_u64(out, v.compressed_size);
+    out.extend_from_slice(b",\n      \"uncompressed_size\": ");
+    push_u64(out, v.uncompressed_size);
+    out.extend_from_slice(b",\n      \"sha256\": \"");
+    out.extend_from_slice(&encode_hex_sha256(&v.sha256));
+    if let Some(verity) = v.fsverity_sha256 {
+        out.extend_from_slice(b"\",\n      \"fsverity_sha256\": \"");
+        out.extend_from_slice(&encode_hex_sha256(&verity));
+    }
+    out.extend_from_slice(b"\",\n      \"compression\": \"");
+    out.extend_from_slice(v.compression.as_bytes());
+    out.extend_from_slice(b"\"\n    }");
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn print_info(
     index: &ParsedFullIndex<'_>,
@@ -760,19 +780,7 @@ pub fn print_info(
                 out.push(b',');
             }
             let v = index.variant_summary(i);
-            out.extend_from_slice(b"\n    {\n      \"level\": \"");
-            push_json_escaped(&mut out, v.level);
-            out.extend_from_slice(b"\",\n      \"offset\": ");
-            push_u64(&mut out, v.offset);
-            out.extend_from_slice(b",\n      \"compressed_size\": ");
-            push_u64(&mut out, v.compressed_size);
-            out.extend_from_slice(b",\n      \"uncompressed_size\": ");
-            push_u64(&mut out, v.uncompressed_size);
-            out.extend_from_slice(b",\n      \"sha256\": \"");
-            out.extend_from_slice(&encode_hex_sha256(&v.sha256));
-            out.extend_from_slice(b"\",\n      \"compression\": \"");
-            out.extend_from_slice(v.compression.as_bytes());
-            out.extend_from_slice(b"\"\n    }");
+            append_variant_json(&mut out, &v);
         }
         out.extend_from_slice(b"\n  ],\n  \"host_features\": [");
         for (i, feat) in features.iter().enumerate() {
@@ -904,6 +912,10 @@ pub fn print_info(
         push_u64(&mut out, v.uncompressed_size);
         out.extend_from_slice(b" B | sha256: ");
         out.extend_from_slice(&encode_hex_sha256(&v.sha256)[..12]);
+        if let Some(verity) = v.fsverity_sha256 {
+            out.extend_from_slice(b"... | fsverity: ");
+            out.extend_from_slice(&encode_hex_sha256(&verity)[..12]);
+        }
         out.extend_from_slice(b"...)\n");
     }
     out.extend_from_slice(b"\nFeatures Detected on Host:\n  ");
@@ -1152,5 +1164,31 @@ mod tests {
         );
         assert!(plan_threshold.gomemlimit.is_empty());
         assert!(plan_threshold.constraining_limit.is_empty());
+    }
+
+    #[test]
+    fn info_variant_json_omits_fsverity_when_none_and_emits_when_some() {
+        let mut without_verity = Vec::new();
+        let v_none = crate::VariantSummary {
+            level: b"v3",
+            offset: 4096,
+            compressed_size: 100,
+            uncompressed_size: 200,
+            sha256: [0x11; 32],
+            fsverity_sha256: None,
+            compression: "zstd",
+        };
+        append_variant_json(&mut without_verity, &v_none);
+        let text_none = core::str::from_utf8(&without_verity).unwrap();
+        assert!(!text_none.contains("fsverity_sha256"));
+
+        let mut with_verity = Vec::new();
+        let v_some = crate::VariantSummary {
+            fsverity_sha256: Some([0xab; 32]),
+            ..v_none
+        };
+        append_variant_json(&mut with_verity, &v_some);
+        let text_some = core::str::from_utf8(&with_verity).unwrap();
+        assert!(text_some.contains("\"fsverity_sha256\": \"abababab"));
     }
 }

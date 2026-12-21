@@ -81,6 +81,7 @@ type Options struct {
 	V3PruneRedundant       bool                                      // Statically alias redundant higher Format v3 tiers to predecessors
 	V3PruneMinUniqueBlocks int                                       // Min unique blocks to keep a higher v3 tier (0 defaults to 1)
 	V3PruneReportCallback  func(report *V3PruneReport)               // Optional callback receiving Format v3 pruning telemetry
+	FsVerity               bool                                      // Compute and embed Format v3 fs-verity Merkle root digests
 	CreatedUnix            *int64                                    // Optional creation epoch in Unix seconds; nil uses wall clock
 	SkipELFValidation      bool                                      // Bypass ELF validation (primarily for tests)
 	AllowMixedABI          bool                                      // Allow packaging variants with differing declared ABI requirements
@@ -555,6 +556,9 @@ func validateDictionaryAndFormatOptions(opts *Options) error {
 	}
 	if opts.V3PruneRedundant && opts.FormatVersion != format.FormatVersion3 {
 		return errors.New("--prune-redundant is only supported with Format v3 (--format-version 3)")
+	}
+	if opts.FsVerity && opts.FormatVersion != format.FormatVersion3 {
+		return errors.New("--fs-verity requires --format-version 3")
 	}
 	return nil
 }
@@ -1079,6 +1083,9 @@ func validatePrewarmVariantEntry(entry *format.VariantEntry) error {
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		return fmt.Errorf("%w: invalid or missing variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
 	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		return fmt.Errorf("%w: invalid fs-verity checksum %q", format.ErrInvalidChecksum, entry.FsVeritySHA256)
+	}
 	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
 		return fmt.Errorf("%w: invalid variant uncompressed size %d", format.ErrPayloadTooLarge, entry.UncompressedSize)
 	}
@@ -1117,10 +1124,14 @@ func prewarmVariantAtFD(
 	if dirFD >= 0 {
 		vfd, openErr := cache.OpenAndValidateVariantAtFD(dirFD, cachedName, entry, false)
 		if openErr == nil {
+			needsUpgrade := entry.FsVeritySHA256 != "" && cache.IsFsVerityMissingOnFD(vfd)
 			_ = cache.CloseFD(vfd)
-			return cachedBinary, true, 0, nil
+			if !needsUpgrade {
+				return cachedBinary, true, 0, nil
+			}
 		}
-		if cache.IsSymlinkErr(openErr) || errors.Is(openErr, cache.ErrNonRegularFile) || errors.Is(openErr, cache.ErrUnsafeFile) {
+		if openErr != nil && (cache.IsSymlinkErr(openErr) || errors.Is(openErr, cache.ErrNonRegularFile) ||
+			errors.Is(openErr, cache.ErrUnsafeFile)) {
 			return "", false, 0, fmt.Errorf("%w: refusal to prewarm over symlink or non-regular file at %s: %w",
 				format.ErrCacheWrite, cachedBinary, openErr)
 		}
@@ -1220,9 +1231,14 @@ func PrewarmBinaryWithIndex(
 	}
 
 	results := make([]format.PrewarmResult, 0, len(selected))
-	seenDigests := make(map[string]string, len(selected))
+	seenDigests := make(map[verifyCacheDigestKey]string, len(selected))
 	for _, entry := range selected {
-		if cachedPath, dup := seenDigests[entry.SHA256]; dup {
+		key := verifyCacheDigestKey{
+			sha256:         entry.SHA256,
+			size:           entry.UncompressedSize,
+			fsVeritySHA256: entry.FsVeritySHA256,
+		}
+		if cachedPath, dup := seenDigests[key]; dup {
 			results = append(results, format.PrewarmResult{
 				Level: entry.Level, SHA256: entry.SHA256, UncompressedSize: entry.UncompressedSize,
 				CachedPath: cachedPath, AlreadyCached: true, DecompressionUs: 0,
@@ -1236,7 +1252,7 @@ func PrewarmBinaryWithIndex(
 		if pErr != nil {
 			return results, fmt.Errorf("prewarming variant %s: %w", entry.Level, pErr)
 		}
-		seenDigests[entry.SHA256] = path
+		seenDigests[key] = path
 		status := format.PrewarmStatusExtracted
 		if alreadyCached {
 			status = format.PrewarmStatusAlreadyCached
@@ -1360,12 +1376,19 @@ func VerifyCacheBinaryWithIndex(
 }
 
 type verifyCacheDigestKey struct {
+	sha256         string
+	size           int64
+	fsVeritySHA256 string
+}
+
+type verifyCachePairKey struct {
 	sha256 string
 	size   int64
 }
 
 // VerifyCacheBinaryAtFD validates cache presence and integrity using an already-validated cache dirFD.
-// Variants sharing identical validated (SHA256, UncompressedSize) pairs reuse the first verification result.
+// Variants sharing identical validated (SHA256, UncompressedSize, FsVeritySHA256) tuples reuse the first verification result,
+// and conflicting FsVeritySHA256 declarations on the same (SHA256, UncompressedSize) fail closed.
 func VerifyCacheBinaryAtFD(
 	idx *format.Index,
 	targetLevels []string,
@@ -1379,10 +1402,20 @@ func VerifyCacheBinaryAtFD(
 
 	results := make([]format.PrewarmResult, 0, len(selected))
 	seen := make(map[verifyCacheDigestKey]format.PrewarmResult, len(selected))
+	seenVerity := make(map[verifyCachePairKey]string, len(selected))
 	for i := range selected {
 		v := selected[i]
 		hasKey := v.SHA256 != "" && format.ValidateChecksum(v.SHA256)
-		key := verifyCacheDigestKey{sha256: v.SHA256, size: v.UncompressedSize}
+		normVerity := strings.ToLower(v.FsVeritySHA256)
+		if hasKey {
+			pairKey := verifyCachePairKey{sha256: v.SHA256, size: v.UncompressedSize}
+			if prevVerity, ok := seenVerity[pairKey]; ok && prevVerity != normVerity {
+				return nil, fmt.Errorf("%w: SHA-256 %s (size %d) has conflicting fs-verity digests %q and %q",
+					ErrPrewarmAccounting, v.SHA256, v.UncompressedSize, prevVerity, normVerity)
+			}
+			seenVerity[pairKey] = normVerity
+		}
+		key := verifyCacheDigestKey{sha256: v.SHA256, size: v.UncompressedSize, fsVeritySHA256: normVerity}
 		if hasKey {
 			if cachedRes, dup := seen[key]; dup {
 				cachedRes.Level = v.Level

@@ -148,11 +148,30 @@ reject FIFO entries without waiting for a writer; special files and unsafe metad
 by blindly replacing them.
 
 Cache mode assumes **trusted same-UID writers** and local filesystem semantics for descriptors and
-atomic rename. The owner or a process holding an existing writable descriptor can modify the same
-inode after validation. Ownership/mode checks and an additional hash cannot establish immutability.
-Deployments requiring immutable extracted payload storage must request `MICROFAT_EXEC_MODE=memfd`;
-if creation or sealing is unavailable, that mode fails closed. Auto mode permits the cache boundary
-as its first choice on a valid warm hit and as a fallback after a cold memfd failure. A hostile
+atomic rename. On non-verity cache entries, the owner or a process holding an existing writable
+descriptor can modify the same inode after validation; ownership/mode checks and an additional hash
+cannot establish immutability.
+
+Opt-in Format v3 `--fs-verity` (`V3VariantFlagHasFsVerity = 0x02`) strengthens warm cache verification
+by embedding an index-authenticated 32-byte `FsVeritySHA256` Merkle root digest (`version=1`,
+`hash_algorithm=SHA256`, `block_size=4096`, `salt_size=0`) inside the `IndexSHA256`-verified
+metadata index. During cache materialization on supported Linux filesystems (`btrfs`, `ext4` with
+`-O verity`, `f2fs`), the launcher opens a read-only descriptor (`ro_fd`) pinned to the staged
+`.exec-*.tmp` inode, closes the writable descriptor so kernel `i_writecount` drops to `0`, enables
+`FS_IOC_ENABLE_VERITY` before `renameat`, and verifies `FS_IOC_MEASURE_VERITY` matches
+`FsVeritySHA256`. On warm hits, `FS_IOC_MEASURE_VERITY` verifies the kernel-protected Merkle root in
+O(1) against the index-authenticated `FsVeritySHA256` (never trusting local `STATX_ATTR_VERITY`
+bits, xattrs, or sidecars alone). A digest mismatch or unexpected measurement error fails closed as a
+corrupt entry with no fallback to linear `FastSha256`; linear `FastSha256` fallback is permitted
+strictly when `fs-verity` is absent (`ENODATA`) or unsupported/denied by the mount, kernel, or
+seccomp policy (`ENOTTY`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, `EPERM`, `EACCES`). Crucially,
+`fs-verity` enforces **inode-content immutability** (blocking `O_WRONLY`/`O_RDWR`/`truncate` on that
+inode), not directory-entry immutability: a same-UID process can still `unlink` or `rename` another
+file over `<sha256_hex>` (which is detected on the next lookup via `FS_IOC_MEASURE_VERITY` mismatch).
+Deployments requiring immunity from same-UID directory `unlink`/`rename` substitution, cache
+eviction, or immutable extracted payload storage must still use `MICROFAT_EXEC_MODE=memfd`; if
+creation or sealing is unavailable, that mode fails closed. Auto mode permits the cache boundary as
+its first choice on a valid warm hit and as a fallback after a cold memfd failure. A hostile
 same-UID isolation design requires separate review.
 
 Warm hits establish that the chosen cached executable matches the validated index; they do not
@@ -188,7 +207,7 @@ archive before extracting/installing/running it, following the
 | Source, compiler, dependencies and publisher | The selected publisher and its build process are trusted to produce suitable code. A checksum signature authenticates signed bytes, not source correctness, reproducibility or an assessed SLSA level. A compromised publisher can sign malicious code. |
 | Download transport and storage | May corrupt or substitute archives, metadata or signatures. External verification must match the exact version, workflow identity and issuer, then the exact archive digest. An embedded hash can be recomputed by a whole-artifact attacker. |
 | Packed metadata and payloads | Treat as bounded, untrusted parser input even after signature verification. Reject invalid ranges, sizes, codecs, tiers and hashes. Authentication does not eliminate malformed-input risks. |
-| Same-UID processes and privileged administrators | Trusted. Same-UID cache writers, debuggers, existing writable descriptors and root are outside the isolation boundary. Pinning an inode stops pathname substitution, not writes to that inode. |
+| Same-UID processes and privileged administrators | Trusted. Same-UID cache writers, debuggers, existing writable descriptors and root are outside the isolation boundary. Pinning an inode stops pathname substitution, not writes to that inode (unless protected by Format v3 `fs-verity`, which makes the inode's content immutable but still permits same-UID directory `unlink`/`rename` eviction or replacement). |
 | Kernel, procfs and filesystem | Trusted Linux kernel/procfs identity, descriptor semantics, ownership checks and atomic rename are required. Hostile mounts, a malicious kernel and remote filesystems with different consistency semantics are outside the reviewed boundary. |
 | Environment, arguments and manifests | Caller-controlled configuration, not provenance. Explicit paths select input; discovery avoids relative PATH directories. `MICROFAT_ORIGINAL_EXE` is only a location hint and requires running-payload consistency checks for stub discovery. It does not grant producer trust. |
 | Payload application | Executes with the caller's ordinary authority and owns its behavior. Argument/environment fidelity and runtime tuning do not restrict filesystem, network, subprocess or syscall access. |

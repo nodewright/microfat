@@ -145,6 +145,38 @@ pub const fn cache_entry_exec_allowed(
         && sha256_matches
 }
 
+/// Evaluates descriptor-bound cache entry digest verification with optional index-authenticated
+/// `fs-verity` (`SPEC-0003`).
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ret => ensures
+        (has_expected_verity && verity_measured_ok && !verity_digest_matches) ==> !ret,
+        (!has_expected_verity) ==> (ret <==> linear_sha256_matches),
+        (has_expected_verity && !verity_measured_ok && !verity_unsupported_or_absent) ==> !ret,
+        (has_expected_verity && verity_measured_ok) ==> (ret <==> verity_digest_matches),
+        (has_expected_verity && !verity_measured_ok && verity_unsupported_or_absent)
+            ==> (ret <==> linear_sha256_matches),
+))]
+#[inline]
+pub const fn cache_hash_verified(
+    has_expected_verity: bool,
+    verity_measured_ok: bool,
+    verity_digest_matches: bool,
+    verity_unsupported_or_absent: bool,
+    linear_sha256_matches: bool,
+) -> bool {
+    if has_expected_verity {
+        if verity_measured_ok {
+            verity_digest_matches
+        } else if verity_unsupported_or_absent {
+            linear_sha256_matches
+        } else {
+            false
+        }
+    } else {
+        linear_sha256_matches
+    }
+}
+
 /// Evaluates verified `auto` (`0`) / `memfd` (`1`) / `cache` (`2`) transition state machine (`DispatchState.lean` mirror).
 #[cfg_attr(verus_keep_ghost, verus_spec(
     ret => ensures
@@ -794,6 +826,26 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn cache_hash_verified_protocol() {
+        // Without expected fs-verity digest, always matches linear SHA-256.
+        assert!(cache_hash_verified(false, false, false, false, true));
+        assert!(cache_hash_verified(false, true, false, false, true));
+        assert!(!cache_hash_verified(false, true, true, true, false));
+
+        // Expected verity + successful measurement: O(1) hit iff digest matches; mismatch never falls back.
+        assert!(cache_hash_verified(true, true, true, false, false));
+        assert!(!cache_hash_verified(true, true, false, false, true));
+        assert!(!cache_hash_verified(true, true, false, true, true));
+
+        // Expected verity + absent/unsupported ioctl: fail-safe fallback to linear SHA-256.
+        assert!(cache_hash_verified(true, false, false, true, true));
+        assert!(!cache_hash_verified(true, false, true, true, false));
+
+        // Expected verity + unexpected ioctl failure: fail closed, never falls back.
+        assert!(!cache_hash_verified(true, false, true, false, true));
+    }
 }
 
 #[cfg(kani)]
@@ -856,5 +908,39 @@ mod kani_proofs {
             may_access_env_or_cache(true, priv_ok),
             u_ok && g_ok && at_ok && cap_ok
         );
+
+        let has_expected_verity: bool = kani::any();
+        let verity_measured_ok: bool = kani::any();
+        let verity_digest_matches: bool = kani::any();
+        let verity_unsupported_or_absent: bool = kani::any();
+        let linear_sha256_matches: bool = kani::any();
+        let hash_ok = cache_hash_verified(
+            has_expected_verity,
+            verity_measured_ok,
+            verity_digest_matches,
+            verity_unsupported_or_absent,
+            linear_sha256_matches,
+        );
+        if has_expected_verity && verity_measured_ok && !verity_digest_matches {
+            assert!(!hash_ok);
+        }
+        if !has_expected_verity {
+            assert_eq!(hash_ok, linear_sha256_matches);
+        }
+        if has_expected_verity && !verity_measured_ok && !verity_unsupported_or_absent {
+            assert!(!hash_ok);
+        }
+        if has_expected_verity && !verity_measured_ok && verity_unsupported_or_absent {
+            assert_eq!(hash_ok, linear_sha256_matches);
+        }
+        if has_expected_verity && verity_measured_ok {
+            assert_eq!(hash_ok, verity_digest_matches);
+        }
+        kani::cover!(has_expected_verity && verity_measured_ok && hash_ok);
+        kani::cover!(has_expected_verity && verity_measured_ok && !hash_ok);
+        kani::cover!(
+            has_expected_verity && !verity_measured_ok && verity_unsupported_or_absent && hash_ok
+        );
+        kani::cover!(has_expected_verity && !verity_measured_ok && !verity_unsupported_or_absent);
     }
 }

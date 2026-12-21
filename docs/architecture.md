@@ -25,7 +25,7 @@ flowchart TB
         direction TB
         F3_S["1. Launcher Stub ELF (x86_64 or aarch64)"] --> F3_D["2. Optional Stratified Block Dict (up to 1 MiB)"]
         F3_D --> F3_P["3. Content-Addressed Block Pool 0..N-1 (per-block none/zstd/lz4 + optional ISA filter)"]
-        F3_P --> F3_I["4. Canonical Binary v3 Index (Variant Extents + OrigSHA256)"]
+        F3_P --> F3_I["4. Canonical Binary v3 Index (Variant Extents + OrigSHA256 + optional FsVeritySHA256)"]
         F3_I --> F3_T["5. Fixed 56-Byte EOF Trailer (IndexOffset, IndexSize, IndexSHA256, 0x00 FA 7F MICRO)"]
     end
 ```
@@ -243,21 +243,54 @@ into a forced policy override for child processes.
 3. **Descriptor-bound verification**: Opens use
    `O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` relative to the validated directory descriptor.
    `O_NOFOLLOW` rejects a symlink in the final entry component; `O_NONBLOCK` prevents FIFO waits.
-   Every hit checks the exact descriptor's size, owner, mode and SHA-256 against the selected index
-   entry. No environment setting weakens those checks. If an open fails before a descriptor exists,
+   Every hit checks the exact descriptor's size, owner, mode and digest against the selected index
+   entry. When an opt-in Format v3 variant carries an index-authenticated `FsVeritySHA256`
+   (`V3VariantFlagHasFsVerity = 0x02`), warm verification calls `FS_IOC_MEASURE_VERITY`
+   (`0xC0046686`, retrying on `EINTR`) on `entry_fd`:
+   - **O(1) warm hit**: If `FS_IOC_MEASURE_VERITY` succeeds with `digest_algorithm == 1` (`SHA-256`),
+     `digest_size == 32`, and a digest matching `FsVeritySHA256`, verification passes in O(1) without
+     reading or linearly hashing the payload.
+   - **Mismatch fail-closed rule**: If `FS_IOC_MEASURE_VERITY` returns a digest that differs from
+     `FsVeritySHA256`, unexpected algorithm/size metadata, or an unexpected hard error (e.g., `EIO`
+     or `EOVERFLOW`), verification fails closed as a corrupt entry with **no fallback to linear
+     `FastSha256`** (`auto` leaves a safe regular entry untouched and falls back to sealed `memfd`;
+     explicit `cache` replaces it; `--verify` reports `corrupted`).
+   - **Fail-safe fallback**: Strictly when `FS_IOC_MEASURE_VERITY` fails with `ENODATA` (non-verity
+     entry on a verity-capable mount), `ENOTTY` (e.g., `tmpfs`), `EOPNOTSUPP` (e.g., default `ext4`
+     without `-O verity`, `overlayfs`/`overlay2` upperdir), `ENOSYS`, `EINVAL` (e.g., `< 6.3` 64 KiB
+     page-size kernels), or `EPERM`/`EACCES` (seccomp ioctl denial), verification falls back
+     fail-safely to descriptor-bound streaming `FastSha256` against `OrigSHA256`.
+   No environment setting weakens those checks. If an open fails before a descriptor exists,
    no-follow metadata inspection can only add a refusal reason; uninspectable entry metadata fails
-   closed. Pathname metadata never authorizes execution.
+   closed. Pathname metadata (`STATX_ATTR_VERITY`, xattrs, or sidecars) never authorizes execution.
 4. **Descriptor-bound execution**: `/proc/self/fd/<fd>` executes the verified inode. Pathname
-   replacement cannot redirect that descriptor to another inode, but trusted same-UID writers can
-   still modify its contents. Cache execution does not provide memfd's immutable backing storage.
-5. **Atomic materialization when requested**: Explicit cache mode, prewarming or a cold memfd
-   fallback extracts to a private `.exec-*.tmp` file, verifies and synchronizes it, then atomically
-   installs it. The published file is opened read-only with the canonical flags above and fully
-   checked once. Cold cache execution takes ownership of that verified descriptor and executes it
-   directly, without reopening the pathname or repeating the post-publication hash. Path-only
-   materialization callers, including prewarming, close it before returning. Extraction hashing
-   and every warm-hit check remain mandatory. Validation or execution errors close every owned
-   descriptor. Unsafe entries are rejected rather than repaired.
+   replacement cannot redirect that descriptor to another inode; on non-verity entries trusted
+   same-UID writers can still modify its contents, whereas `fs-verity`-enabled entries make that
+   inode's contents read-only and immutable in the kernel (though same-UID `unlink`/`rename`
+   directory substitution remains possible). Cache execution does not provide memfd's isolated
+   anonymous RAM backing storage.
+5. **Atomic materialization & enable-before-rename**: Explicit cache mode, prewarming or a cold
+   memfd fallback extracts to a private `.exec-*.tmp` file, verifies `OrigSHA256` and exact length,
+   `fchmod(0o700)`s, and `fsync`s it. When `FsVeritySHA256` is present:
+   - While writable `tmp_fd` is still open, the launcher opens a read-only descriptor `ro_fd`
+     (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) relative to `dir_fd`, confirms `ro_fd`
+     matches the staged `(st_dev, st_ino)` and safe regular metadata, and then closes `tmp_fd` so
+     kernel `i_writecount` drops to `0` (preventing `ETXTBSY`).
+   - It invokes `FS_IOC_ENABLE_VERITY` (`0x40806685`, `version=1`, `hash_algorithm=1`,
+     `block_size=4096`, `salt_size=0`, retrying on `EINTR`) on `ro_fd` and immediately confirms
+     `FS_IOC_MEASURE_VERITY` matches `FsVeritySHA256` before atomic `renameat` — ensuring the
+     published entry is born kernel-immutable with zero writable race window.
+   - On unsupported mounts, read-only filesystems, `< 6.3` 64 KiB page-size kernels, or seccomp
+     ioctl denial (`ENOTTY`, `EOPNOTSUPP`, `ENOSYS`, `EINVAL`, `EROFS`, `EPERM`, `EACCES`),
+     materialization falls back fail-safely and publishes the `fsync`ed, `OrigSHA256`-verified
+     regular file without verity. Hard errors (`ETXTBSY`, `ENOSPC`, `EDQUOT`, `EFBIG`, `EIO`,
+     other errnos, or a post-enable measurement mismatch) unlink `.tmp` and fail closed.
+   The published file is opened read-only with the canonical flags above and verified via
+   `FsVeritySHA256` or `OrigSHA256`. Cold cache execution takes ownership of that verified
+   descriptor and executes it directly, without reopening the pathname or repeating the
+   post-publication hash. Path-only materialization callers, including prewarming, close it before
+   returning. Extraction hashing and every warm-hit check remain mandatory. Validation or execution
+   errors close every owned descriptor. Unsafe entries are rejected rather than repaired.
 
 A warm hit avoids source payload/dictionary decompression and uses the cached executable's digest
 as integrity evidence against the validated index. It does not verify unused compressed bytes;

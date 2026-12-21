@@ -504,6 +504,12 @@ func ingestV3VariantWithClone(
 	}
 
 	origSum := sha256.Sum256(raw)
+	hasFsVerity := opts != nil && opts.FsVerity
+	var fsVeritySum [format.HashLen]byte
+	if hasFsVerity {
+		// Compute fs-verity Merkle root on original ELF bytes before ApplyELFFilter mutates raw in place.
+		fsVeritySum = format.ComputeFsVeritySHA256(raw)
+	}
 	spans := v3SectionAlignedSpans(raw)
 
 	probeImg, execRanges, vMachine, err := prepareV3VariantFilter(raw, opts.V3DisableELFFilter, mutateRawInPlace, probeScratch)
@@ -515,11 +521,17 @@ func ingestV3VariantWithClone(
 		v3ChunkVariantDataWithSpans(raw, probeImg, opts.V3AvgChunkSize, spans),
 		raw, execRanges, vMachine,
 	)
-	return ingestV3AlignedChunks(
+	iv, err := ingestV3AlignedChunks(
 		normLevel, raw, probeImg, origSum, execRanges, vMachine,
 		chunks, didSplit, c, codecByte, resolvedLevel,
 		chunkScratch, mutateRawInPlace, cloneBlocks,
 	)
+	if err != nil {
+		return nil, err
+	}
+	iv.meta.HasFsVerity = hasFsVerity
+	iv.meta.FsVeritySHA256 = fsVeritySum
+	return iv, nil
 }
 
 func ingestV3AlignedChunks(
@@ -1689,8 +1701,10 @@ func pruneRedundantV3Variants(
 			continue
 		}
 		variants[i].Filtered = variants[targetIdx].Filtered
+		variants[i].HasFsVerity = variants[targetIdx].HasFsVerity
 		variants[i].UncompressedSize = variants[targetIdx].UncompressedSize
 		variants[i].OrigSHA256 = variants[targetIdx].OrigSHA256
+		variants[i].FsVeritySHA256 = variants[targetIdx].FsVeritySHA256
 		variants[i].ExecRanges = slices.Clone(variants[targetIdx].ExecRanges)
 		variants[i].Extents = slices.Clone(variants[targetIdx].Extents)
 		canonicalIdx[i] = targetIdx
@@ -2102,6 +2116,10 @@ func verifyV3VariantWithCache(
 		ExpectedSHA256:   entry.SHA256,
 	}
 	origHasher := sha256.New()
+	var verityHasher *format.FsVerityHasher
+	if v.HasFsVerity {
+		verityHasher = format.NewFsVerityHasher()
+	}
 	var emitted uint64
 	nextExtent := 0
 	defer func() {
@@ -2136,6 +2154,9 @@ func verifyV3VariantWithCache(
 			toHash = work
 		}
 		_, _ = origHasher.Write(toHash)
+		if verityHasher != nil {
+			_, _ = verityHasher.Write(toHash)
+		}
 		emitted += uint64(len(toHash))
 	}
 	if emitted != v.UncompressedSize {
@@ -2154,6 +2175,18 @@ func verifyV3VariantWithCache(
 			res.ActualSHA256)
 		res.ErrorString = res.Error.Error()
 		return res
+	}
+	if verityHasher != nil {
+		veritySum := verityHasher.Sum()
+		if !bytes.Equal(veritySum[:], v.FsVeritySHA256[:]) {
+			res.Error = fmt.Errorf("%w: variant %s fs-verity expected %s, got %s",
+				format.ErrPayloadCorrupted,
+				v.Level,
+				hex.EncodeToString(v.FsVeritySHA256[:]),
+				hex.EncodeToString(veritySum[:]))
+			res.ErrorString = res.Error.Error()
+			return res
+		}
 	}
 	res.Valid = true
 	return res

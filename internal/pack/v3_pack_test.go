@@ -3758,3 +3758,199 @@ func BenchmarkPackV3_IngestScale(b *testing.B) {
 		})
 	}
 }
+
+func TestPackV3FsVerityFilterPruneTrimVerifyAndStream(t *testing.T) {
+	t.Parallel()
+
+	stub, variants := netPositiveVariantSet(t)
+	v1Raw, err := os.ReadFile(variants["v1"])
+	require.NoError(t, err)
+
+	// Make v3 identical to v1 so --prune-redundant aliases v3 -> v1 and copies HasFsVerity/FsVeritySHA256.
+	require.NoError(t, os.WriteFile(variants["v3"], v1Raw, defaultFileMode))
+	wantVerityV1 := format.ComputeFsVeritySHA256(v1Raw)
+	wantVerityV1Hex := hex.EncodeToString(wantVerityV1[:])
+
+	work := t.TempDir()
+
+	// 1. Format v2 and omitted format version reject FsVerity.
+	for _, ver := range []int{0, format.FormatVersion2} {
+		badOpts := DefaultOptions()
+		badOpts.StubPath = stub
+		badOpts.OutputPath = filepath.Join(work, "bad-"+strconv.Itoa(ver)+".fat")
+		badOpts.Variants = map[string]string{"v1": variants["v1"]}
+		badOpts.FormatVersion = ver
+		badOpts.SkipELFValidation = true
+		badOpts.FsVerity = true
+		_, err := Pack(badOpts)
+		require.ErrorContains(t, err, "--fs-verity requires --format-version 3")
+	}
+
+	// 2. Pack v3 with ELF filter + --prune-redundant + --fs-verity.
+	outFat := filepath.Join(work, "v3-fsverity.fat")
+	opts := DefaultOptions()
+	opts.StubPath = stub
+	opts.OutputPath = outFat
+	opts.Variants = variants
+	opts.FormatVersion = format.FormatVersion3
+	opts.V3PruneRedundant = true
+	opts.FsVerity = true
+	opts.SkipELFValidation = true
+
+	idx, err := Pack(opts)
+	require.NoError(t, err)
+	require.NotNil(t, idx.V3)
+	require.Len(t, idx.Variants, len(variants))
+	for i, v := range idx.V3.Variants {
+		assert.True(t, v.HasFsVerity, "variant %s missing HasFsVerity", v.Level)
+		if v.Level == "v1" || v.Level == "v3" {
+			assert.Equal(t, wantVerityV1, v.FsVeritySHA256)
+			assert.Equal(t, wantVerityV1Hex, idx.Variants[i].FsVeritySHA256)
+		}
+	}
+
+	// VerifyBinary validates both OrigSHA256 and streaming FsVeritySHA256.
+	rawFat, err := os.ReadFile(outFat)
+	require.NoError(t, err)
+	_, verResults, err := VerifyBinary(bytes.NewReader(rawFat), int64(len(rawFat)))
+	require.NoError(t, err)
+	for _, r := range verResults {
+		assert.True(t, r.Valid, "variant %s invalid: %v", r.Level, r.Error)
+	}
+
+	// Corrupting FsVeritySHA256 inside a re-signed V3 index must fail VerifyBinary with ErrPayloadCorrupted.
+	badV3 := *idx.V3
+	badV3.Variants = append([]format.V3VariantMeta(nil), idx.V3.Variants...)
+	badV3.Variants[0].FsVeritySHA256[0] ^= 0xff
+	stubEnd, err := badV3.StubEndOffset()
+	require.NoError(t, err)
+	var badBin bytes.Buffer
+	_, err = badBin.Write(rawFat[:stubEnd])
+	require.NoError(t, err)
+	if badV3.HasDict {
+		_, err = badBin.Write(rawFat[badV3.DictOffset : badV3.DictOffset+uint64(badV3.DictSize)])
+		require.NoError(t, err)
+	}
+	for _, blk := range badV3.Blocks {
+		_, err = badBin.Write(rawFat[blk.Offset : blk.Offset+uint64(blk.CompressedSize)])
+		require.NoError(t, err)
+	}
+	_, err = format.WriteV3IndexAndTrailer(&badBin, &badV3, int64(badBin.Len()))
+	require.NoError(t, err)
+	_, badRes, err := VerifyBinary(bytes.NewReader(badBin.Bytes()), int64(badBin.Len()))
+	require.NoError(t, err)
+	assert.False(t, badRes[0].Valid)
+	require.ErrorIs(t, badRes[0].Error, format.ErrPayloadCorrupted)
+
+	// Trim preserves HasFsVerity and FsVeritySHA256.
+	var trimmed bytes.Buffer
+	trimIdx, err := TrimBinary(bytes.NewReader(rawFat), int64(len(rawFat)), "v1", &trimmed)
+	require.NoError(t, err)
+	require.Len(t, trimIdx.V3.Variants, 1)
+	assert.True(t, trimIdx.V3.Variants[0].HasFsVerity)
+	assert.Equal(t, wantVerityV1, trimIdx.V3.Variants[0].FsVeritySHA256)
+	assert.Equal(t, wantVerityV1Hex, trimIdx.Variants[0].FsVeritySHA256)
+
+	// 3. V3StreamPacker preserves FsVeritySHA256 on unfiltered original bytes before in-place ELF filtering.
+	streamOut := filepath.Join(work, "v3-stream-fsverity.fat")
+	streamOpts := opts
+	streamOpts.OutputPath = streamOut
+	streamOpts.V3PruneRedundant = false
+	sp, err := NewV3StreamPacker(streamOpts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sp.Close() })
+	for lvl, vp := range variants {
+		require.NoError(t, sp.AddVariant(context.Background(), lvl, vp))
+	}
+	streamIdx, err := sp.Finish(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, wantVerityV1, streamIdx.V3.Variants[0].FsVeritySHA256)
+}
+
+func TestPrewarmAndVerifyFsVerityDeduplicationAndConflicts(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("fsverity-dedup-and-conflict-payload-0123456789")
+	orig := sha256.Sum256(payload)
+	origHex := hex.EncodeToString(orig[:])
+	verity := format.ComputeFsVeritySHA256(payload)
+	verityHex := hex.EncodeToString(verity[:])
+	otherVerity := verity
+	otherVerity[0] ^= 0xff
+	otherVerityHex := hex.EncodeToString(otherVerity[:])
+
+	conflictIdx := &format.Index{
+		Version:    format.FormatVersion3,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{
+			{Level: "v1", UncompressedSize: int64(len(payload)), SHA256: origHex, FsVeritySHA256: verityHex},
+			{Level: "v3", UncompressedSize: int64(len(payload)), SHA256: origHex, FsVeritySHA256: otherVerityHex},
+		},
+	}
+
+	require.ErrorIs(t, ValidatePrewarmAdmission(conflictIdx, nil, PrewarmOptions{}), ErrPrewarmAccounting)
+	_, err := VerifyCacheBinaryAtFD(conflictIdx, nil, 0, t.TempDir())
+	require.ErrorIs(t, err, ErrPrewarmAccounting)
+
+	invalidVerityIdx := &format.Index{
+		Version:    format.FormatVersion3,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{
+			{Level: "v1", UncompressedSize: int64(len(payload)), SHA256: origHex, FsVeritySHA256: "bad"},
+		},
+	}
+	require.ErrorIs(t, ValidatePrewarmAdmission(invalidVerityIdx, nil, PrewarmOptions{}), format.ErrInvalidChecksum)
+
+	// Deduplication with matching (SHA256, UncompressedSize, FsVeritySHA256) succeeds and runs once.
+	dupV3 := &format.V3Index{
+		Version:    format.FormatVersion3,
+		AppName:    "dedup",
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Machine:    format.V3MachineNone,
+		Blocks: []format.V3BlockMeta{{
+			Offset:         4,
+			CompressedSize: uint32(len(payload)),
+			RawSize:        uint32(len(payload)),
+			Codec:          format.V3CodecNone,
+			SHA256:         orig,
+		}},
+		Variants: []format.V3VariantMeta{
+			{
+				Level: "v1", HasFsVerity: true, UncompressedSize: uint64(len(payload)),
+				OrigSHA256: orig, FsVeritySHA256: verity,
+				Extents: []format.V3Extent{{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(payload))}},
+			},
+			{
+				Level: "v3", HasFsVerity: true, UncompressedSize: uint64(len(payload)),
+				OrigSHA256: orig, FsVeritySHA256: verity,
+				Extents: []format.V3Extent{{BlockIdx: 0, VariantOffset: 0, Length: uint32(len(payload))}},
+			},
+		},
+	}
+	var bin bytes.Buffer
+	bin.WriteString("STUB")
+	bin.Write(payload)
+	_, err = format.WriteV3IndexAndTrailer(&bin, dupV3, int64(bin.Len()))
+	require.NoError(t, err)
+
+	cacheDir := t.TempDir()
+	require.NoError(t, os.Chmod(cacheDir, 0o700))
+	r := bytes.NewReader(bin.Bytes())
+	_, plan, err := PlanPrewarmBinary(r, int64(bin.Len()), nil, cacheDir, PrewarmOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, plan.UniquePayloadCount)
+
+	_, pwRes, err := PrewarmBinaryWithOptions(r, int64(bin.Len()), nil, cacheDir, PrewarmOptions{})
+	require.NoError(t, err)
+	require.Len(t, pwRes, 2)
+	assert.False(t, pwRes[0].AlreadyCached)
+	assert.True(t, pwRes[1].AlreadyCached)
+
+	_, verRes, err := VerifyCacheBinary(r, int64(bin.Len()), nil, cacheDir)
+	require.NoError(t, err)
+	require.Len(t, verRes, 2)
+	assert.True(t, verRes[0].Valid && verRes[1].Valid)
+}

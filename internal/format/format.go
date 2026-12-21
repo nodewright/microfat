@@ -147,12 +147,13 @@ var (
 
 // VariantEntry describes an individual compressed microarchitecture variant payload.
 type VariantEntry struct {
-	Level            string `json:"level"`             // Microarchitecture level (e.g., "v1", "v2", "v3", "v4")
-	Offset           int64  `json:"offset"`            // Absolute byte offset in the fat binary
-	CompressedSize   int64  `json:"compressed_size"`   // Compressed zstd byte length
-	UncompressedSize int64  `json:"uncompressed_size"` // Raw binary byte length
-	SHA256           string `json:"sha256,omitempty"`  // Checksum of uncompressed payload
-	Compression      string `json:"compression"`       // Compression algorithm (e.g., "zstd")
+	Level            string `json:"level"`                     // Microarchitecture level (e.g., "v1", "v2", "v3", "v4")
+	Offset           int64  `json:"offset"`                    // Absolute byte offset in the fat binary
+	CompressedSize   int64  `json:"compressed_size"`           // Compressed zstd byte length
+	UncompressedSize int64  `json:"uncompressed_size"`         // Raw binary byte length
+	SHA256           string `json:"sha256,omitempty"`          // Checksum of uncompressed payload
+	FsVeritySHA256   string `json:"fsverity_sha256,omitempty"` // Optional fs-verity Merkle root digest
+	Compression      string `json:"compression"`               // Compression algorithm (e.g., "zstd")
 }
 
 // Index holds the manifest of all embedded variants and target platform metadata.
@@ -570,6 +571,9 @@ func (idx *Index) validateVariantBounds(targetArch string, indexOffset int64, la
 		if v.SHA256 == "" || !ValidateChecksum(v.SHA256) {
 			return fmt.Errorf("%w: variant %s missing or invalid sha256 checksum", ErrInvalidChecksum, v.Level)
 		}
+		if !ValidateChecksum(v.FsVeritySHA256) {
+			return fmt.Errorf("%w: variant %s invalid fs-verity sha256 checksum", ErrInvalidChecksum, v.Level)
+		}
 	}
 	return nil
 }
@@ -640,6 +644,9 @@ func MarshalBinaryIndex(idx *Index) ([]byte, error) {
 		}
 		if v.SHA256 == "" || !ValidateChecksum(v.SHA256) {
 			return nil, fmt.Errorf("%w: variant %s missing required SHA-256 digest in Format v2", ErrInvalidChecksum, v.Level)
+		}
+		if v.FsVeritySHA256 != "" {
+			return nil, fmt.Errorf("%w: variant %s fs-verity digest is not supported in Format v2", ErrUnsupportedVersion, v.Level)
 		}
 		if len(v.Level) > 255 || len(v.SHA256) > 255 || len(comp) > 255 {
 			return nil, fmt.Errorf("variant %s field length exceeds binary format limits", v.Level)

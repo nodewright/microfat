@@ -68,11 +68,7 @@ impl<'a> SelectedIndex<'a> {
     pub fn summary(&self) -> DispatchVariant<'_> {
         match self {
             Self::V2(v) => DispatchVariant::from(&v.selected),
-            Self::V3(v) => DispatchVariant {
-                level: v.selected.level,
-                sha256: v.selected.orig_sha256,
-                uncompressed_size: v.selected.uncompressed_size,
-            },
+            Self::V3(v) => DispatchVariant::from(&v.selected),
         }
     }
 }
@@ -484,12 +480,15 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
     };
 
     if exec_mode == ExecMode::Cache {
-        let (warm_status, hit_fd, unsafe_err) =
-            match try_warm_cache(&summary.sha256, summary.uncompressed_size) {
-                Ok(CacheOutcome::Hit(fd)) => (WarmLookupStatus::VerifiedHit, Some(fd), None),
-                Ok(CacheOutcome::Miss) => (WarmLookupStatus::MissingOrCorruptSafe, None, None),
-                Err(err) => (WarmLookupStatus::UnsafeEntry, None, Some(err)),
-            };
+        let (warm_status, hit_fd, unsafe_err) = match try_warm_cache(
+            &summary.sha256,
+            summary.fsverity_sha256.as_ref(),
+            summary.uncompressed_size,
+        ) {
+            Ok(CacheOutcome::Hit(fd)) => (WarmLookupStatus::VerifiedHit, Some(fd), None),
+            Ok(CacheOutcome::Miss) => (WarmLookupStatus::MissingOrCorruptSafe, None, None),
+            Err(err) => (WarmLookupStatus::UnsafeEntry, None, Some(err)),
+        };
         let mut decomp_ns: u64 = 0;
         let mut cold_extract = false;
         let target_fd = match auto_dispatch_step(mode_code, warm_status, false, false) {
@@ -564,12 +563,15 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
 
     let mut warm_hit_exec_failed = false;
     if exec_mode == ExecMode::Auto {
-        let (warm_status, hit_fd, unsafe_err) =
-            match try_warm_cache(&summary.sha256, summary.uncompressed_size) {
-                Ok(CacheOutcome::Hit(fd)) => (WarmLookupStatus::VerifiedHit, Some(fd), None),
-                Ok(CacheOutcome::Miss) => (WarmLookupStatus::MissingOrCorruptSafe, None, None),
-                Err(err) => (WarmLookupStatus::UnsafeEntry, None, Some(err)),
-            };
+        let (warm_status, hit_fd, unsafe_err) = match try_warm_cache(
+            &summary.sha256,
+            summary.fsverity_sha256.as_ref(),
+            summary.uncompressed_size,
+        ) {
+            Ok(CacheOutcome::Hit(fd)) => (WarmLookupStatus::VerifiedHit, Some(fd), None),
+            Ok(CacheOutcome::Miss) => (WarmLookupStatus::MissingOrCorruptSafe, None, None),
+            Err(err) => (WarmLookupStatus::UnsafeEntry, None, Some(err)),
+        };
         match auto_dispatch_step(mode_code, warm_status, true, false) {
             DispatchAction::ExecWarmCache => {
                 if let Some(cached_fd) = hit_fd {

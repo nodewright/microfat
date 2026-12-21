@@ -76,8 +76,12 @@ func selectPrewarmVariants(idx *format.Index, targetLevels []string, opts Prewar
 		}
 	}
 
+	type prewarmIdentity struct {
+		size           int64
+		fsVeritySHA256 string
+	}
 	selected := make([]format.VariantEntry, 0, len(idx.Variants))
-	identities := make(map[string]int64, len(idx.Variants))
+	identities := make(map[string]prewarmIdentity, len(idx.Variants))
 	var total uint64
 	for _, entry := range idx.Variants {
 		if targetSet != nil {
@@ -88,14 +92,22 @@ func selectPrewarmVariants(idx *format.Index, targetLevels []string, opts Prewar
 		if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 			return nil, 0, fmt.Errorf("%w: invalid checksum for variant %s", format.ErrInvalidChecksum, entry.Level)
 		}
+		if !format.ValidateChecksum(entry.FsVeritySHA256) {
+			return nil, 0, fmt.Errorf("%w: invalid fs-verity checksum for variant %s", format.ErrInvalidChecksum, entry.Level)
+		}
 		if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
 			return nil, 0, fmt.Errorf("%w: invalid uncompressed size for variant %s", format.ErrPayloadTooLarge, entry.Level)
 		}
 		entry.SHA256 = strings.ToLower(entry.SHA256)
-		previousSize, seen := identities[entry.SHA256]
-		if seen && previousSize != entry.UncompressedSize {
+		entry.FsVeritySHA256 = strings.ToLower(entry.FsVeritySHA256)
+		previous, seen := identities[entry.SHA256]
+		if seen && previous.size != entry.UncompressedSize {
 			return nil, 0, fmt.Errorf("%w: SHA-256 %s has conflicting declared sizes %d and %d",
-				ErrPrewarmAccounting, entry.SHA256, previousSize, entry.UncompressedSize)
+				ErrPrewarmAccounting, entry.SHA256, previous.size, entry.UncompressedSize)
+		}
+		if seen && previous.fsVeritySHA256 != entry.FsVeritySHA256 {
+			return nil, 0, fmt.Errorf("%w: SHA-256 %s has conflicting declared fs-verity digests %q and %q",
+				ErrPrewarmAccounting, entry.SHA256, previous.fsVeritySHA256, entry.FsVeritySHA256)
 		}
 		if !seen {
 			var err error
@@ -103,7 +115,10 @@ func selectPrewarmVariants(idx *format.Index, targetLevels []string, opts Prewar
 			if err != nil {
 				return nil, 0, err
 			}
-			identities[entry.SHA256] = entry.UncompressedSize
+			identities[entry.SHA256] = prewarmIdentity{
+				size:           entry.UncompressedSize,
+				fsVeritySHA256: entry.FsVeritySHA256,
+			}
 		}
 		selected = append(selected, entry)
 	}
@@ -188,17 +203,22 @@ func PlanPrewarmBinaryWithIndex(
 	}
 
 	plan := &PrewarmPlan{Entries: make([]PrewarmPlanEntry, 0, len(selected)), UniquePayloadBytes: total}
-	observations := make(map[string]cache.VariantObservation, len(selected))
-	preparedLevels := make(map[string]string, len(selected))
+	observations := make(map[verifyCacheDigestKey]cache.VariantObservation, len(selected))
+	preparedLevels := make(map[verifyCacheDigestKey]string, len(selected))
 	for _, entry := range selected {
-		observation, seen := observations[entry.SHA256]
+		key := verifyCacheDigestKey{
+			sha256:         entry.SHA256,
+			size:           entry.UncompressedSize,
+			fsVeritySHA256: entry.FsVeritySHA256,
+		}
+		observation, seen := observations[key]
 		if !seen {
 			if dirFailure != nil {
 				observation = cache.ObserveVariantDirError(*dirFailure, &entry)
 			} else {
 				observation = cache.ObserveVariantAtFD(dirFD, resolvedDir, &entry)
 			}
-			observations[entry.SHA256] = observation
+			observations[key] = observation
 			plan.UniquePayloadCount++
 			// #nosec G115 -- selectPrewarmVariants requires a positive size bounded by format.MaxPayloadSize.
 			size := uint64(entry.UncompressedSize)
@@ -212,12 +232,12 @@ func PlanPrewarmBinaryWithIndex(
 			}
 		}
 		result := describePrewarmEntry(idx, entry, observation)
-		if priorLevel := preparedLevels[entry.SHA256]; priorLevel != "" && observation.Status != cache.ObservationValid {
+		if priorLevel := preparedLevels[key]; priorLevel != "" && observation.Status != cache.ObservationValid {
 			result.CanPrewarm = true
 			result.ReuseAfterLevel = priorLevel
 		}
-		if result.MaterializationPossible && preparedLevels[entry.SHA256] == "" {
-			preparedLevels[entry.SHA256] = entry.Level
+		if result.MaterializationPossible && preparedLevels[key] == "" {
+			preparedLevels[key] = entry.Level
 		}
 		plan.Entries = append(plan.Entries, result)
 	}

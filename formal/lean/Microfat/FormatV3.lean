@@ -17,6 +17,9 @@ namespace Microfat.FormatV3
 
 abbrev indexMagicV3 : List UInt8 := [0x00, 0xFA, 0x4D, 0x33]
 abbrev formatVersion3 : UInt16 := 3
+abbrev v3VariantFlagFiltered : UInt8 := 0x01
+abbrev v3VariantFlagHasFsVerity : UInt8 := 0x02
+abbrev v3VariantAllowedFlagsMask : UInt8 := 0x03
 abbrev v3MaxDictionarySize : Nat := 1024 * 1024
 abbrev v3MaxBlockRawSize : Nat := 4 * 1024 * 1024
 abbrev v3MaxBlocks : Nat := 65536
@@ -157,8 +160,10 @@ structure V3Extent where
 structure V3VariantMeta where
   level            : List UInt8
   filtered         : Bool
+  hasFsVerity      : Bool := false
   uncompressedSize : UInt64
   origSHA256       : List UInt8
+  fsVeritySHA256   : List UInt8 := []
   execRanges       : List V3ExecRange
   extents          : List V3Extent
   deriving DecidableEq, Repr
@@ -190,6 +195,7 @@ def V3VariantMeta.Canonical (machine : UInt16) (v : V3VariantMeta) : Prop :=
   0 < v.level.length ∧ v.level.length < 256 ∧
   0 < v.uncompressedSize.toNat ∧ v.uncompressedSize.toNat ≤ v3MaxPayloadSize ∧
   v.origSHA256.length = 32 ∧
+  (if v.hasFsVerity then v.fsVeritySHA256.length = 32 else v.fsVeritySHA256 = []) ∧
   v.execRanges.length < UInt32.size ∧
   !v.extents.isEmpty ∧ v.extents.length ≤ v3MaxExtentsPerVariant ∧
   ∀ e ∈ v.extents, V3Extent.Canonical machine e
@@ -433,40 +439,86 @@ theorem decodeV3Extents_encodeV3Extents (machine : UInt16) (es : List V3Extent) 
 def encodeV3VariantHeader (v : V3VariantMeta) : Option (List UInt8) :=
   if 0 < v.level.length && v.level.length < 256 then
     Option.bind (encodeFixed32 v.origSHA256) fun shaBytes =>
-    let vFlag : UInt8 := if v.filtered then 1 else 0
-    some (encodeBytes1 v.level ++ [vFlag] ++ encodeU64 v.uncompressedSize ++ shaBytes)
+    let vFlag : UInt8 :=
+      (if v.filtered then v3VariantFlagFiltered else 0) |||
+      (if v.hasFsVerity then v3VariantFlagHasFsVerity else 0)
+    if v.hasFsVerity then
+      Option.bind (encodeFixed32 v.fsVeritySHA256) fun fsShaBytes =>
+      some (encodeBytes1 v.level ++ [vFlag] ++ encodeU64 v.uncompressedSize ++ shaBytes ++ fsShaBytes)
+    else if v.fsVeritySHA256.isEmpty then
+      some (encodeBytes1 v.level ++ [vFlag] ++ encodeU64 v.uncompressedSize ++ shaBytes)
+    else none
   else none
 
-def decodeV3VariantHeader (input : List UInt8) : Option ((List UInt8 × Bool × UInt64 × List UInt8) × List UInt8) :=
+def decodeV3VariantHeader (input : List UInt8) :
+    Option ((List UInt8 × Bool × Bool × UInt64 × List UInt8 × List UInt8) × List UInt8) :=
   Option.bind (decodeBytes1 input) fun (lvl, r1) =>
   if lvl.isEmpty then none else
   Option.bind (decodeU8 r1) fun (vFlag, r2) =>
-  if vFlag != 0 && vFlag != 1 then none else
+  if (vFlag &&& 0xFC) != 0 then none else
+  let flt := (vFlag &&& v3VariantFlagFiltered) != 0
+  let hasVerity := (vFlag &&& v3VariantFlagHasFsVerity) != 0
   Option.bind (decodeU64 r2) fun (uSize, r3) =>
   Option.bind (decodeFixed32 r3) fun (origSha, r4) =>
-  some ((lvl, vFlag == 1, uSize, origSha), r4)
+  if hasVerity then
+    Option.bind (decodeFixed32 r4) fun (fsSha, r5) =>
+    some ((lvl, flt, true, uSize, origSha, fsSha), r5)
+  else
+    some ((lvl, flt, false, uSize, origSha, []), r4)
 
 theorem decodeV3VariantHeader_encodeV3VariantHeader (v : V3VariantMeta) (bs rest : List UInt8)
     (hlvlPos : 0 < v.level.length) (hlvlMax : v.level.length < 256)
     (henc : encodeV3VariantHeader v = some bs) :
-    decodeV3VariantHeader (bs ++ rest) = some ((v.level, v.filtered, v.uncompressedSize, v.origSHA256), rest) := by
+    decodeV3VariantHeader (bs ++ rest) =
+      some ((v.level, v.filtered, v.hasFsVerity, v.uncompressedSize, v.origSHA256, v.fsVeritySHA256), rest) := by
   have hcond : (0 < v.level.length && v.level.length < 256) = true := by simp [hlvlPos, hlvlMax]
-  simp only [encodeV3VariantHeader, hcond, ↓reduceIte, Option.bind_eq_some_iff, Option.some.injEq] at henc
-  rcases henc with ⟨shaBytes, hshaEnc, rfl⟩
   have hlvlNE : v.level.isEmpty = false := by
     cases h : v.level with
     | nil => simp [h] at hlvlPos
     | cons _ _ => rfl
-  have hvf : ((if v.filtered then (1 : UInt8) else 0) != 0 &&
-      (if v.filtered then (1 : UInt8) else 0) != 1) = false := by
-    cases v.filtered <;> decide
-  have hfEq : ((if v.filtered then (1 : UInt8) else 0) == 1) = v.filtered := by
-    cases v.filtered <;> decide
-  simp only [decodeV3VariantHeader, List.append_assoc]
-  rw [decodeBytes1_encodeBytes1 _ _ hlvlMax]; simp only [Option.bind_some, hlvlNE, Bool.false_eq_true, ↓reduceIte]
-  simp only [List.cons_append, List.nil_append, decodeU8, Option.bind_some, hvf, Bool.false_eq_true, ↓reduceIte]
-  rw [decodeU64_encodeU64]; simp only [Option.bind_some]
-  rw [decodeFixed32_encodeFixed32 v.origSHA256 _ shaBytes hshaEnc]; simp only [Option.bind_some, hfEq]
+  simp only [encodeV3VariantHeader, hcond, ↓reduceIte, Option.bind_eq_some_iff] at henc
+  rcases henc with ⟨shaBytes, hshaEnc, hencBody⟩
+  by_cases hv : v.hasFsVerity = true
+  · simp only [hv, ↓reduceIte, Option.bind_eq_some_iff, Option.some.injEq] at hencBody
+    rcases hencBody with ⟨fsShaBytes, hfsShaEnc, rfl⟩
+    have hvf : ((((if v.filtered then v3VariantFlagFiltered else 0) |||
+        v3VariantFlagHasFsVerity) &&& (0xFC : UInt8)) != 0) = false := by
+      cases v.filtered <;> decide
+    have hfEq : ((((if v.filtered then v3VariantFlagFiltered else 0) |||
+        v3VariantFlagHasFsVerity) &&& v3VariantFlagFiltered) != 0) = v.filtered := by
+      cases v.filtered <;> decide
+    have hfsEq : ((((if v.filtered then v3VariantFlagFiltered else 0) |||
+        v3VariantFlagHasFsVerity) &&& v3VariantFlagHasFsVerity) != 0) = true := by
+      cases v.filtered <;> decide
+    simp only [decodeV3VariantHeader, hv, List.append_assoc]
+    rw [decodeBytes1_encodeBytes1 _ _ hlvlMax]; simp only [Option.bind_some, hlvlNE, Bool.false_eq_true, ↓reduceIte]
+    simp only [List.cons_append, List.nil_append, decodeU8, Option.bind_some, hvf, Bool.false_eq_true, ↓reduceIte]
+    rw [decodeU64_encodeU64]; simp only [Option.bind_some]
+    rw [decodeFixed32_encodeFixed32 v.origSHA256 _ shaBytes hshaEnc]; simp only [Option.bind_some]
+    simp only [hfEq, hfsEq, ↓reduceIte]
+    rw [decodeFixed32_encodeFixed32 v.fsVeritySHA256 _ fsShaBytes hfsShaEnc]
+    rfl
+  · have hvF : v.hasFsVerity = false := by cases h : v.hasFsVerity <;> simp_all
+    simp only [hvF, Bool.false_eq_true, ↓reduceIte] at hencBody
+    split at hencBody
+    · rename_i hfsEmpty
+      simp only [Option.some.injEq] at hencBody
+      subst hencBody
+      have hfsNil : v.fsVeritySHA256 = [] := List.eq_nil_of_length_eq_zero (by
+        cases h : v.fsVeritySHA256 <;> simp_all)
+      have hvf : ((((if v.filtered then v3VariantFlagFiltered else 0) ||| (0 : UInt8)) &&& (0xFC : UInt8)) != 0) = false := by
+        cases v.filtered <;> decide
+      have hfEq : ((((if v.filtered then v3VariantFlagFiltered else 0) ||| (0 : UInt8)) &&& v3VariantFlagFiltered) != 0) = v.filtered := by
+        cases v.filtered <;> decide
+      have hfsEq : ((((if v.filtered then v3VariantFlagFiltered else 0) ||| (0 : UInt8)) &&& v3VariantFlagHasFsVerity) != 0) = false := by
+        cases v.filtered <;> decide
+      simp only [decodeV3VariantHeader, hvF, hfsNil, List.append_assoc]
+      rw [decodeBytes1_encodeBytes1 _ _ hlvlMax]; simp only [Option.bind_some, hlvlNE, Bool.false_eq_true, ↓reduceIte]
+      simp only [List.cons_append, List.nil_append, decodeU8, Option.bind_some, hvf, Bool.false_eq_true, ↓reduceIte]
+      rw [decodeU64_encodeU64]; simp only [Option.bind_some]
+      rw [decodeFixed32_encodeFixed32 v.origSHA256 _ shaBytes hshaEnc]; simp only [Option.bind_some]
+      simp only [hfEq, hfsEq, Bool.false_eq_true, ↓reduceIte]
+    · contradiction
 
 def encodeV3Variant (v : V3VariantMeta) : Option (List UInt8) :=
   if v.execRanges.length < UInt32.size && !v.extents.isEmpty && v.extents.length ≤ v3MaxExtentsPerVariant then
@@ -481,7 +533,7 @@ def encodeV3Variant (v : V3VariantMeta) : Option (List UInt8) :=
   else none
 
 def decodeV3Variant (machine : UInt16) (input : List UInt8) : Option (V3VariantMeta × List UInt8) :=
-  Option.bind (decodeV3VariantHeader input) fun ((lvl, flt, uSize, origSha), r4) =>
+  Option.bind (decodeV3VariantHeader input) fun ((lvl, flt, hasVerity, uSize, origSha, fsSha), r4) =>
   Option.bind (decodeU32 r4) fun (rc, r5) =>
   Option.bind (decodeV3ExecRanges rc.toNat r5) fun (ranges, r6) =>
   Option.bind (decodeU32 r6) fun (ec, r7) =>
@@ -490,8 +542,10 @@ def decodeV3Variant (machine : UInt16) (input : List UInt8) : Option (V3VariantM
   some ({
     level := lvl,
     filtered := flt,
+    hasFsVerity := hasVerity,
     uncompressedSize := uSize,
     origSHA256 := origSha,
+    fsVeritySHA256 := fsSha,
     execRanges := ranges,
     extents := exts
   }, r8)
@@ -507,7 +561,7 @@ private theorem if_false_eq_true_step {α : Type} {b : Bool} {t e y : α}
 theorem decodeV3Variant_encodeV3Variant (machine : UInt16) (v : V3VariantMeta) (bs rest : List UInt8)
     (hc : v.Canonical machine) (henc : encodeV3Variant v = some bs) :
     decodeV3Variant machine (bs ++ rest) = some (v, rest) := by
-  rcases hc with ⟨hlvlPos, hlvlMax, _, _, _, hrngMax, hextNE, hextMax, hexts⟩
+  rcases hc with ⟨hlvlPos, hlvlMax, _, _, _, _, hrngMax, hextNE, hextMax, hexts⟩
   have hextNotEmpty : (!v.extents.isEmpty) = true := by simpa using hextNE
   have hextLtU32 : v.extents.length < UInt32.size := by
     have hcap : v3MaxExtentsPerVariant < UInt32.size := by decide

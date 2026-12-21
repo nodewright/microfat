@@ -36,8 +36,8 @@ fi
 
 verus_out="$(verus --crate-type=lib rust/crates/microfat-stub-core/src/lib.rs 2>&1)"
 printf '%s\n' "${verus_out}"
-if ! grep -Fq 'verification results:: 23 verified, 0 errors' <<< "${verus_out}"; then
-    echo 'Verus verification did not report 23 verified, 0 errors' >&2
+if ! grep -Fq 'verification results:: 24 verified, 0 errors' <<< "${verus_out}"; then
+    echo 'Verus verification did not report 24 verified, 0 errors' >&2
     exit 1
 fi
 
@@ -78,4 +78,23 @@ if ! grep -Fq 'postcondition not satisfied' <<< "${proto_mutant_out}"; then
     echo 'Verus protocol mutant failed, but not on expected postcondition violation' >&2
     exit 1
 fi
-printf 'Verus %s verified 23/23 items (21 contracts + 2 loop invariants), confirmed %s dual-build, and rejected 2 mutants.\n' "${verus_ver}" "${RUST_VERSION}"
+
+# Mutant check 3: falling back to linear_sha256_matches on verity digest mismatch must fail Verus protocol proof.
+rm -rf -- "${tmp_dir}/src"
+cp -R rust/crates/microfat-stub-core/src "${tmp_dir}/src"
+sed -i '/pub const fn cache_hash_verified/,/^}/ s/^[[:space:]]*verity_digest_matches$/            verity_digest_matches || linear_sha256_matches/' "${tmp_dir}/src/protocols.rs"
+if cmp -s rust/crates/microfat-stub-core/src/protocols.rs "${tmp_dir}/src/protocols.rs"; then
+    echo 'Verus verity mutant sed did not modify protocols.rs' >&2
+    exit 1
+fi
+if verity_mutant_out="$(verus --crate-type=lib "${tmp_dir}/src/lib.rs" 2>&1)"; then
+    printf '%s\n' "${verity_mutant_out}" >&2
+    echo 'Verus verity mutant regression check unexpectedly passed!' >&2
+    exit 1
+fi
+if ! grep -Fq 'postcondition not satisfied' <<< "${verity_mutant_out}"; then
+    printf '%s\n' "${verity_mutant_out}" >&2
+    echo 'Verus verity mutant failed, but not on expected postcondition violation' >&2
+    exit 1
+fi
+printf 'Verus %s verified 24/24 items (22 contracts + 2 loop invariants), confirmed %s dual-build, and rejected 3 mutants.\n' "${verus_ver}" "${RUST_VERSION}"

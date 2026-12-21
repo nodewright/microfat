@@ -10,7 +10,7 @@ use microfat_stub_core::policy::{encode_hex_sha256, format_u64_decimal};
 use microfat_stub_runtime::cache::{
     inspect_cache_entry_at_fd, materialize_nonexec_in_dir_fd,
     resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path_checked,
-    validate_cache_entry_at_fd, CacheVerifyStatus,
+    validate_cache_entry_at_fd_detailed, CacheVerifyStatus,
 };
 use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use microfat_stub_runtime::extract::DispatchVariant;
@@ -163,7 +163,7 @@ pub fn parse_prewarm_args(
 
 fn check_prewarm_admission(index: &ParsedFullIndex<'_>, targets: &[usize]) -> Result<(), String> {
     let mut total = 0u64;
-    let mut seen: Vec<([u8; 32], u64)> = Vec::with_capacity(targets.len());
+    let mut seen: Vec<([u8; 32], u64, Option<[u8; 32]>)> = Vec::with_capacity(targets.len());
     for &idx in targets {
         let s = index.variant_summary(idx);
         if s.uncompressed_size == 0
@@ -174,17 +174,22 @@ fn check_prewarm_admission(index: &ParsedFullIndex<'_>, targets: &[usize]) -> Re
                 &crate::lossy(s.level),
             ]));
         }
-        if let Some((_, prev_sz)) = seen.iter().find(|(sha, _)| *sha == s.sha256) {
+        if let Some((_, prev_sz, prev_verity)) = seen.iter().find(|(sha, _, _)| *sha == s.sha256) {
             if *prev_sz != s.uncompressed_size {
                 return Err(String::from(
                     "invalid prewarm payload accounting: conflicting declared sizes",
+                ));
+            }
+            if *prev_verity != s.fsverity_sha256 {
+                return Err(String::from(
+                    "invalid prewarm payload accounting: conflicting declared fs-verity digests",
                 ));
             }
             continue;
         }
         total = add_prewarm_bytes(total, s.uncompressed_size)
             .ok_or_else(|| String::from("invalid prewarm payload accounting: uint64 overflow"))?;
-        seen.push((s.sha256, s.uncompressed_size));
+        seen.push((s.sha256, s.uncompressed_size, s.fsverity_sha256));
     }
     if !admit_prewarm_bytes(total, None) {
         return Err(String::from(
@@ -300,6 +305,7 @@ fn log_json_requested() -> bool {
 struct SeenVerifyOutcome {
     sha256: [u8; 32],
     uncompressed_size: u64,
+    fsverity_sha256: Option<[u8; 32]>,
     already_cached: bool,
     valid: bool,
     status: &'static str,
@@ -321,7 +327,7 @@ fn verify_targets_in_dir_fd<'a>(
     index: &'a ParsedFullIndex<'a>,
     targets: &[usize],
     euid: libc::uid_t,
-) -> (Vec<PrewarmResultItem<'a>>, bool) {
+) -> Result<(Vec<PrewarmResultItem<'a>>, bool), String> {
     let mut results = Vec::with_capacity(targets.len());
     let mut all_valid = true;
     let mut seen_verify: Vec<SeenVerifyOutcome> = Vec::with_capacity(targets.len());
@@ -333,29 +339,40 @@ fn verify_targets_in_dir_fd<'a>(
             seen_verify.iter().find(|entry| {
                 entry.sha256 == s.sha256 && entry.uncompressed_size == s.uncompressed_size
             }) {
+            if prev.fsverity_sha256 != s.fsverity_sha256 {
+                return Err(String::from(
+                    "invalid prewarm payload accounting: conflicting declared fs-verity digests",
+                ));
+            }
             if !prev.valid {
                 all_valid = false;
             }
             (prev.already_cached, prev.valid, prev.status, prev.error)
         } else {
-            let outcome =
-                match inspect_cache_entry_at_fd(dir_fd, &s.sha256, s.uncompressed_size, euid) {
-                    CacheVerifyStatus::Valid => (true, true, "valid", ""),
-                    CacheVerifyStatus::Missing(msg) => {
-                        all_valid = false;
-                        (false, false, "missing", msg)
-                    }
-                    CacheVerifyStatus::Corrupted {
-                        already_cached,
-                        msg,
-                    } => {
-                        all_valid = false;
-                        (already_cached, false, "corrupted", msg)
-                    }
-                };
+            let outcome = match inspect_cache_entry_at_fd(
+                dir_fd,
+                &s.sha256,
+                s.fsverity_sha256.as_ref(),
+                s.uncompressed_size,
+                euid,
+            ) {
+                CacheVerifyStatus::Valid => (true, true, "valid", ""),
+                CacheVerifyStatus::Missing(msg) => {
+                    all_valid = false;
+                    (false, false, "missing", msg)
+                }
+                CacheVerifyStatus::Corrupted {
+                    already_cached,
+                    msg,
+                } => {
+                    all_valid = false;
+                    (already_cached, false, "corrupted", msg)
+                }
+            };
             seen_verify.push(SeenVerifyOutcome {
                 sha256: s.sha256,
                 uncompressed_size: s.uncompressed_size,
+                fsverity_sha256: s.fsverity_sha256,
                 already_cached: outcome.0,
                 valid: outcome.1,
                 status: outcome.2,
@@ -375,7 +392,7 @@ fn verify_targets_in_dir_fd<'a>(
             error,
         });
     }
-    (results, all_valid)
+    Ok((results, all_valid))
 }
 
 fn materialize_targets_in_dir_fd<'a>(
@@ -390,15 +407,21 @@ fn materialize_targets_in_dir_fd<'a>(
     let euid = ctx.euid;
     let cgroup_limits = ctx.cgroup_limits;
     let mut results = Vec::with_capacity(targets.len());
-    let mut seen_digests: Vec<([u8; 32], u64)> = Vec::with_capacity(targets.len());
+    let mut seen_digests: Vec<([u8; 32], u64, Option<[u8; 32]>)> =
+        Vec::with_capacity(targets.len());
     for &idx in targets {
         let s = index.variant_summary(idx);
         let sha_hex = encode_hex_sha256(&s.sha256);
         let cached_path = join_cache_path(cache_dir, &sha_hex);
-        if seen_digests
+        if let Some(&(_, _, prev_verity)) = seen_digests
             .iter()
-            .any(|&(sha, sz)| sha == s.sha256 && sz == s.uncompressed_size)
+            .find(|&&(sha, sz, _)| sha == s.sha256 && sz == s.uncompressed_size)
         {
+            if prev_verity != s.fsverity_sha256 {
+                return Err(String::from(
+                    "invalid prewarm payload accounting: conflicting declared fs-verity digests",
+                ));
+            }
             results.push(PrewarmResultItem {
                 level: s.level,
                 sha256_hex: sha_hex,
@@ -412,34 +435,43 @@ fn materialize_targets_in_dir_fd<'a>(
             });
             continue;
         }
-        let already = validate_cache_entry_at_fd(dir_fd, &s.sha256, s.uncompressed_size, euid)
-            .map_err(|err| {
-                crate::join_strs(&[
-                    "refusal to prewarm over symlink or non-regular file at ",
-                    &crate::lossy(&cached_path),
-                    ": ",
-                    err.msg(),
-                ])
-            })?;
-        if already.is_some() {
-            seen_digests.push((s.sha256, s.uncompressed_size));
-            results.push(PrewarmResultItem {
-                level: s.level,
-                sha256_hex: sha_hex,
-                uncompressed_size: s.uncompressed_size,
-                cached_path,
-                already_cached: true,
-                decompression_us: 0,
-                valid: true,
-                status: "already_cached",
-                error: "",
-            });
-            continue;
+        let already = validate_cache_entry_at_fd_detailed(
+            dir_fd,
+            &s.sha256,
+            s.fsverity_sha256.as_ref(),
+            s.uncompressed_size,
+            euid,
+        )
+        .map_err(|err| {
+            crate::join_strs(&[
+                "refusal to prewarm over symlink or non-regular file at ",
+                &crate::lossy(&cached_path),
+                ": ",
+                err.msg(),
+            ])
+        })?;
+        if let Some((_, needs_verity_upgrade)) = already {
+            if !needs_verity_upgrade {
+                seen_digests.push((s.sha256, s.uncompressed_size, s.fsverity_sha256));
+                results.push(PrewarmResultItem {
+                    level: s.level,
+                    sha256_hex: sha_hex,
+                    uncompressed_size: s.uncompressed_size,
+                    cached_path,
+                    already_cached: true,
+                    decompression_us: 0,
+                    valid: true,
+                    status: "already_cached",
+                    error: "",
+                });
+                continue;
+            }
         }
 
         let summary = DispatchVariant {
             level: s.level,
             sha256: s.sha256,
+            fsverity_sha256: s.fsverity_sha256,
             uncompressed_size: s.uncompressed_size,
         };
         let selected_idx = match index.variant_ref(idx) {
@@ -488,7 +520,7 @@ fn materialize_targets_in_dir_fd<'a>(
             },
         )?;
         let decomp_us = monotonic_ns().saturating_sub(t0) / 1000;
-        seen_digests.push((s.sha256, s.uncompressed_size));
+        seen_digests.push((s.sha256, s.uncompressed_size, s.fsverity_sha256));
         results.push(PrewarmResultItem {
             level: s.level,
             sha256_hex: sha_hex,
@@ -536,7 +568,7 @@ pub fn run_prewarm(
             ));
         }
         let (results, all_valid) =
-            verify_targets_in_dir_fd(dir_fd.as_raw_fd(), &cache_dir, index, &targets, euid);
+            verify_targets_in_dir_fd(dir_fd.as_raw_fd(), &cache_dir, index, &targets, euid)?;
         if emit_json {
             emit_prewarm_json(index.app_name(), &cache_dir, &results)?;
         } else {
@@ -998,7 +1030,8 @@ mod tests {
             &index,
             &[0, 1],
             euid,
-        );
+        )
+        .expect("verify aliased targets");
         assert!(all_ok);
         assert_eq!(v_res[0].status, "valid");
         assert_eq!(v_res[1].status, "valid");
@@ -1014,10 +1047,159 @@ mod tests {
             &index,
             &[0, 1],
             euid,
-        );
+        )
+        .expect("verify missing aliased targets");
         assert!(!miss_ok);
         assert_eq!(v_miss[0].status, "missing");
         assert_eq!(v_miss[1].status, "missing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_dedups_and_rejects_conflicting_fsverity_digests() {
+        use microfat_stub_core::format_v3::{
+            parse_v3_index_all, V3BlockCodec, V3_VARIANT_FLAG_FSVERITY,
+        };
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly, OwnedFd};
+        use microfat_stub_runtime::sha256_hw::FastSha256;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let build_v3 = |verity0: Option<[u8; 32]>,
+                        verity1: Option<[u8; 32]>,
+                        payload_len: u32,
+                        sha: [u8; 32]| {
+            let mut raw = Vec::new();
+            crate::test_fixtures::push_v3_index_header(&mut raw, b"demo", None);
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            crate::test_fixtures::push_v3_block(
+                &mut raw,
+                0,
+                payload_len,
+                payload_len,
+                V3BlockCodec::None,
+                sha,
+            );
+            raw.extend_from_slice(&2u32.to_le_bytes());
+            for (lvl, verity) in [(b"v1".as_slice(), verity0), (b"v2".as_slice(), verity1)] {
+                raw.push(lvl.len() as u8);
+                raw.extend_from_slice(lvl);
+                raw.push(if verity.is_some() {
+                    V3_VARIANT_FLAG_FSVERITY
+                } else {
+                    0
+                });
+                raw.extend_from_slice(&u64::from(payload_len).to_le_bytes());
+                raw.extend_from_slice(&sha);
+                if let Some(v) = verity {
+                    raw.extend_from_slice(&v);
+                }
+                raw.extend_from_slice(&0u32.to_le_bytes());
+                raw.extend_from_slice(&1u32.to_le_bytes());
+                raw.extend_from_slice(&0u32.to_le_bytes());
+                raw.extend_from_slice(&0u64.to_le_bytes());
+                raw.extend_from_slice(&payload_len.to_le_bytes());
+                raw.push(0);
+            }
+            raw
+        };
+
+        let payload = b"#!/bin/sh\necho prewarm-fsverity\n";
+        let sha = FastSha256::digest(payload);
+        let v_a = [0xAA; 32];
+        let v_b = [0xBB; 32];
+        let plen = u32::try_from(payload.len()).unwrap();
+
+        // Conflicting fsverity_sha256 on identical (sha256, uncompressed_size) must fail closed.
+        let conflict_raw = build_v3(Some(v_a), Some(v_b), plen, sha);
+        let mut conflict_vars = Vec::new();
+        let conflict_parsed =
+            parse_v3_index_all(&conflict_raw, u64::from(plen), |v| conflict_vars.push(v)).unwrap();
+        let conflict_idx = ParsedFullIndex::V3 {
+            parsed: conflict_parsed,
+            variants: conflict_vars,
+        };
+        let err = check_prewarm_admission(&conflict_idx, &[0, 1])
+            .expect_err("conflicting fsverity digests must fail admission");
+        assert!(err.contains("fs-verity"));
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-prewarm-verity-{}-{nanos}",
+            std::process::id()
+        ));
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src_path = dir.join("src.bin");
+        std::fs::write(&src_path, payload).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let cache_c = bytes_to_cstr(cache_dir.as_os_str().as_bytes()).unwrap();
+        let dir_raw = unsafe {
+            libc::open(
+                cache_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_raw >= 0);
+        let dir_fd = OwnedFd::from_raw(dir_raw);
+        let euid = unsafe { libc::geteuid() };
+
+        assert!(verify_targets_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            cache_dir.as_os_str().as_bytes(),
+            &conflict_idx,
+            &[0, 1],
+            euid,
+        )
+        .is_err());
+
+        let same_raw = build_v3(Some(v_a), Some(v_a), plen, sha);
+        let mut same_vars = Vec::new();
+        let same_parsed =
+            parse_v3_index_all(&same_raw, u64::from(plen), |v| same_vars.push(v)).unwrap();
+        let same_idx = ParsedFullIndex::V3 {
+            parsed: same_parsed,
+            variants: same_vars,
+        };
+        assert!(check_prewarm_admission(&same_idx, &[0, 1]).is_ok());
+
+        // Read-only --verify does not materialize on miss.
+        let (v_missing, ok_missing) = verify_targets_in_dir_fd(
+            dir_fd.as_raw_fd(),
+            cache_dir.as_os_str().as_bytes(),
+            &same_idx,
+            &[0, 1],
+            euid,
+        )
+        .expect("verify missing");
+        assert!(!ok_missing);
+        assert_eq!(v_missing[0].status, "missing");
+
+        // Prewarm materializes (falling back cleanly on tmpfs) and deduplicates second tier.
+        let mat_ctx = MaterializeTargetsCtx {
+            dir_fd: dir_fd.as_raw_fd(),
+            cache_dir: cache_dir.as_os_str().as_bytes(),
+            src_fd: src_fd.as_raw_fd(),
+            mapped: None,
+            euid,
+            cgroup_limits: None,
+        };
+        let m1 = materialize_targets_in_dir_fd(&mat_ctx, &same_idx, &[0, 1])
+            .expect("materialize matching verity tiers");
+        assert_eq!(m1[0].status, "extracted");
+        assert_eq!(m1[1].status, "already_cached");
+
+        // Second prewarm on non-verity mount returns already_cached without re-extracting.
+        let m2 = materialize_targets_in_dir_fd(&mat_ctx, &same_idx, &[0])
+            .expect("second prewarm on non-verity mount");
+        assert_eq!(m2[0].status, "already_cached");
+        assert!(m2[0].already_cached);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

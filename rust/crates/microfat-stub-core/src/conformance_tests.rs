@@ -283,14 +283,33 @@ fn lean_conformance_format_v3() {
         let valid_index = obj["valid_index"].as_bool();
         let bounds_valid = obj["bounds_valid"].as_bool();
 
-        let res = crate::format_v3::parse_v3_index_all(&wire, index_offset, |_| {});
+        let mut variants = Vec::new();
+        let res = crate::format_v3::parse_v3_index_all(&wire, index_offset, |v| variants.push(v));
         if valid_index && bounds_valid {
             assert!(
                 res.is_ok(),
                 "{name}: expected valid v3 index+bounds, got {res:?}"
             );
+            if name == "v3_amd64_filtered_fsverity" {
+                assert_eq!(variants.len(), 2);
+                assert_eq!(variants[0].fsverity_sha256, Some([b'V'; 32]));
+                assert_eq!(variants[1].fsverity_sha256, Some([b'W'; 32]));
+            } else {
+                assert!(variants.iter().all(|v| v.fsverity_sha256.is_none()));
+            }
         } else {
             assert!(res.is_err(), "{name}: expected v3 rejection, got Ok");
+            if name == "v3_reject_reserved_variant_flag" {
+                assert_eq!(
+                    res.unwrap_err(),
+                    crate::format_v3::V3FormatError::InvalidFlags
+                );
+            } else if name == "v3_reject_truncated_fsverity_digest" {
+                assert_eq!(
+                    res.unwrap_err(),
+                    crate::format_v3::V3FormatError::TruncatedIndex
+                );
+            }
         }
     }
 }

@@ -40,6 +40,11 @@ func IsSymlinkErr(err error) bool {
 	return false
 }
 
+// IsFsVerityMissingOnFD reports false on non-Unix platforms without kernel fs-verity.
+func IsFsVerityMissingOnFD(_ int) bool {
+	return false
+}
+
 func isNotExistErr(err error) bool {
 	return errors.Is(err, os.ErrNotExist)
 }

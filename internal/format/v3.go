@@ -24,6 +24,12 @@ const (
 	// V3VariantFlagFiltered indicates at least one extent in the variant uses ISA filtering.
 	V3VariantFlagFiltered uint8 = 0x01
 
+	// V3VariantFlagHasFsVerity indicates an optional 32-byte fs-verity Merkle root digest follows OrigSHA256.
+	V3VariantFlagHasFsVerity uint8 = 0x02
+
+	// V3VariantFlagsAllowedMask is the bitmask of defined Format v3 variant flags.
+	V3VariantFlagsAllowedMask uint8 = V3VariantFlagFiltered | V3VariantFlagHasFsVerity
+
 	// V3ExtentFlagFiltered indicates an extent requires inverse ISA filtering after block decode.
 	V3ExtentFlagFiltered uint8 = 0x01
 
@@ -64,8 +70,10 @@ type V3Extent struct {
 type V3VariantMeta struct {
 	Level            string
 	Filtered         bool
+	HasFsVerity      bool
 	UncompressedSize uint64
 	OrigSHA256       [HashLen]byte
+	FsVeritySHA256   [HashLen]byte
 	ExecRanges       []V3ExecRange
 	Extents          []V3Extent
 }
@@ -332,12 +340,17 @@ func (v3 *V3Index) summarizeVariant(v V3VariantMeta) VariantEntry {
 		// #nosec G115 -- bounded <= V3MaxPayloadSize <= math.MaxInt64
 		uncomp = int64(v.UncompressedSize)
 	}
+	var fsVerityHex string
+	if v.HasFsVerity {
+		fsVerityHex = hex.EncodeToString(v.FsVeritySHA256[:])
+	}
 	return VariantEntry{
 		Level:            NormalizeVariant(v.Level),
 		Offset:           minOffset,
 		CompressedSize:   compressedSize,
 		UncompressedSize: uncomp,
 		SHA256:           hex.EncodeToString(v.OrigSHA256[:]),
+		FsVeritySHA256:   fsVerityHex,
 		Compression:      compName,
 	}
 }
@@ -430,15 +443,24 @@ func marshalV3Variant(buf *bytes.Buffer, machine uint16, v V3VariantMeta) error 
 	if len(v.Extents) == 0 || int64(len(v.Extents)) > V3MaxExtentsPerVariant {
 		return fmt.Errorf("%w: variant %q extent count %d out of range", ErrInvalidV3Index, v.Level, len(v.Extents))
 	}
+	if !v.HasFsVerity && v.FsVeritySHA256 != [HashLen]byte{} {
+		return fmt.Errorf("%w: variant %q has non-zero FsVeritySHA256 without HasFsVerity", ErrInvalidV3Index, v.Level)
+	}
 	buf.WriteByte(byte(len(v.Level))) // #nosec G115 -- checked 1..255
 	buf.WriteString(v.Level)
 	var vFlags byte
 	if v.Filtered {
 		vFlags |= V3VariantFlagFiltered
 	}
+	if v.HasFsVerity {
+		vFlags |= V3VariantFlagHasFsVerity
+	}
 	buf.WriteByte(vFlags)
 	writeU64(buf, v.UncompressedSize)
 	buf.Write(v.OrigSHA256[:])
+	if v.HasFsVerity {
+		buf.Write(v.FsVeritySHA256[:])
+	}
 
 	writeU32(buf, uint32(len(v.ExecRanges))) // #nosec G115 -- slice length fits uint32 in <=16MiB index
 	for _, er := range v.ExecRanges {
@@ -603,7 +625,7 @@ func parseV3Variants(data []byte, off *int, idx *V3Index) error {
 		if err != nil {
 			return err
 		}
-		if (vFlags &^ V3VariantFlagFiltered) != 0 {
+		if (vFlags &^ V3VariantFlagsAllowedMask) != 0 {
 			return fmt.Errorf("%w: nonzero reserved variant flags 0x%02x", ErrInvalidV3Index, vFlags)
 		}
 		uncompSize, err := v3ReadU64(data, off)
@@ -613,6 +635,14 @@ func parseV3Variants(data []byte, off *int, idx *V3Index) error {
 		origSHA, err := v3ReadBytes(data, off, HashLen)
 		if err != nil {
 			return err
+		}
+		hasFsVerity := (vFlags & V3VariantFlagHasFsVerity) != 0
+		var fsVeritySHA []byte
+		if hasFsVerity {
+			fsVeritySHA, err = v3ReadBytes(data, off, HashLen)
+			if err != nil {
+				return err
+			}
 		}
 
 		execRanges, err := parseV3ExecRanges(data, off)
@@ -627,11 +657,15 @@ func parseV3Variants(data []byte, off *int, idx *V3Index) error {
 		vm := V3VariantMeta{
 			Level:            lvl,
 			Filtered:         (vFlags & V3VariantFlagFiltered) != 0,
+			HasFsVerity:      hasFsVerity,
 			UncompressedSize: uncompSize,
 			ExecRanges:       execRanges,
 			Extents:          extents,
 		}
 		copy(vm.OrigSHA256[:], origSHA)
+		if hasFsVerity {
+			copy(vm.FsVeritySHA256[:], fsVeritySHA)
+		}
 		idx.Variants = append(idx.Variants, vm)
 	}
 	return nil

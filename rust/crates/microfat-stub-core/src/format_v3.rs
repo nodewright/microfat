@@ -21,6 +21,8 @@ pub const V3_MAX_EXTENTS_PER_VARIANT: u32 = 65_536;
 
 pub const V3_FLAG_HAS_DICT: u8 = 0x01;
 pub const V3_VARIANT_FLAG_FILTERED: u8 = 0x01;
+pub const V3_VARIANT_FLAG_FSVERITY: u8 = 0x02;
+pub const V3_VARIANT_FLAGS_ALLOWED_MASK: u8 = V3_VARIANT_FLAG_FILTERED | V3_VARIANT_FLAG_FSVERITY;
 pub const V3_EXTENT_FLAG_FILTERED: u8 = 0x01;
 
 pub const V3_MACHINE_NONE: u16 = 0;
@@ -136,6 +138,7 @@ pub struct V3SelectedVariant<'a> {
     pub filtered: bool,
     pub uncompressed_size: u64,
     pub orig_sha256: [u8; 32],
+    pub fsverity_sha256: Option<[u8; 32]>,
     pub exec_range_count: u32,
     pub exec_ranges_bytes: &'a [u8],
     pub extent_count: u32,
@@ -165,6 +168,7 @@ impl<'a> V3ParsedIndex<'a> {
                 filtered: false,
                 uncompressed_size: 0,
                 orig_sha256: [0u8; 32],
+                fsverity_sha256: None,
                 exec_range_count: 0,
                 exec_ranges_bytes: b"",
                 extent_count: 0,
@@ -650,15 +654,21 @@ fn parse_v3_index_internal<'a, F: FnMut(V3SelectedVariant<'a>)>(
         seen_ranks[v_idx] = rank;
 
         let v_flags = cur.u8()?;
-        if (v_flags & !V3_VARIANT_FLAG_FILTERED) != 0 {
+        if (v_flags & !V3_VARIANT_FLAGS_ALLOWED_MASK) != 0 {
             return Err(V3FormatError::InvalidFlags);
         }
         let v_filtered = (v_flags & V3_VARIANT_FLAG_FILTERED) != 0;
+        let v_has_fsverity = (v_flags & V3_VARIANT_FLAG_FSVERITY) != 0;
         let uncompressed_size = cur.u64_le()?;
         if uncompressed_size == 0 || uncompressed_size > V3_MAX_PAYLOAD_SIZE {
             return Err(V3FormatError::InvalidVariantBounds);
         }
         let orig_sha256 = cur.hash32()?;
+        let fsverity_sha256 = if v_has_fsverity {
+            Some(cur.hash32()?)
+        } else {
+            None
+        };
 
         let exec_range_count = cur.u32_le()?;
         let exec_ranges_start = cur.pos;
@@ -711,6 +721,7 @@ fn parse_v3_index_internal<'a, F: FnMut(V3SelectedVariant<'a>)>(
             filtered: v_filtered,
             uncompressed_size,
             orig_sha256,
+            fsverity_sha256,
             exec_range_count,
             exec_ranges_bytes,
             extent_count,
@@ -822,6 +833,7 @@ mod tests {
         flags: u8,
         uncompressed_size: u64,
         orig_sha256: [u8; 32],
+        fsverity_sha256: Option<[u8; 32]>,
         exec_ranges: &'a [(u64, u64)],
         extents: &'a [(u32, u64, u32, u8, u32)],
     }
@@ -870,6 +882,9 @@ mod tests {
             out.push(v.flags);
             out.extend_from_slice(&v.uncompressed_size.to_le_bytes());
             out.extend_from_slice(&v.orig_sha256);
+            if let Some(fsverity_sha) = v.fsverity_sha256 {
+                out.extend_from_slice(&fsverity_sha);
+            }
             out.extend_from_slice(&(v.exec_ranges.len() as u32).to_le_bytes());
             for &(s, e) in v.exec_ranges {
                 out.extend_from_slice(&s.to_le_bytes());
@@ -922,6 +937,7 @@ mod tests {
                 flags: 0,
                 uncompressed_size: 1024,
                 orig_sha256: [0x44; 32],
+                fsverity_sha256: None,
                 exec_ranges: &[(0, 512)],
                 extents: &[(0, 0, 1024, 0, 0)],
             },
@@ -930,6 +946,7 @@ mod tests {
                 flags: V3_VARIANT_FLAG_FILTERED,
                 uncompressed_size: 1536,
                 orig_sha256: [0x55; 32],
+                fsverity_sha256: None,
                 exec_ranges: &[(0, 1024)],
                 extents: &[
                     (0, 0, 1024, V3_EXTENT_FLAG_FILTERED, 4096),
@@ -1005,6 +1022,7 @@ mod tests {
             flags: 0,
             uncompressed_size: 128,
             orig_sha256: [0x22; 32],
+            fsverity_sha256: None,
             exec_ranges: &[],
             extents: &[(0, 0, 128, 0, 0)],
         }];
@@ -1027,6 +1045,7 @@ mod tests {
             flags: 0,
             uncompressed_size: 128,
             orig_sha256: [0x22; 32],
+            fsverity_sha256: None,
             exec_ranges: &[],
             extents: &[(0, 0, 128, V3_EXTENT_FLAG_FILTERED, 0)],
         }];
@@ -1085,6 +1104,7 @@ mod tests {
             flags: 0,
             uncompressed_size: 128,
             orig_sha256: [0x22; 32],
+            fsverity_sha256: None,
             exec_ranges: &[(0, 64)],
             extents: &[(0, 0, 128, 0, 0)],
         }];
@@ -1130,6 +1150,88 @@ mod tests {
                 &SelectionPolicy::default_none()
             ),
             Err(V3FormatError::NoCompatibleVariant)
+        );
+    }
+
+    #[test]
+    fn v3_fsverity_flag_and_reserved_bits() {
+        let blocks = [BlockSpec {
+            offset: 256,
+            compressed_size: 128,
+            raw_size: 128,
+            codec: V3BlockCodec::None.to_byte(),
+            sha256: [0x11; 32],
+        }];
+        let variants = [
+            VariantSpec {
+                level: b"v1",
+                flags: V3_VARIANT_FLAG_FSVERITY,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: Some([0x77; 32]),
+                exec_ranges: &[(0, 64)],
+                extents: &[(0, 0, 128, 0, 0)],
+            },
+            VariantSpec {
+                level: b"v3",
+                flags: V3_VARIANT_FLAG_FILTERED | V3_VARIANT_FLAG_FSVERITY,
+                uncompressed_size: 128,
+                orig_sha256: [0x33; 32],
+                fsverity_sha256: Some([0x88; 32]),
+                exec_ranges: &[(0, 64)],
+                extents: &[(0, 0, 128, V3_EXTENT_FLAG_FILTERED, 4096)],
+            },
+        ];
+        let idx = build_test_v3_index(b"amd64", V3_MACHINE_X86_64, 0, None, &blocks, &variants);
+        let mut all = Vec::new();
+        parse_v3_index_all(&idx, 1024, |v| all.push(v)).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(!all[0].filtered);
+        assert_eq!(all[0].fsverity_sha256, Some([0x77; 32]));
+        assert!(all[1].filtered);
+        assert_eq!(all[1].fsverity_sha256, Some([0x88; 32]));
+
+        for reserved in [0x04u8, 0x05u8, 0x80u8, 0xFCu8] {
+            let bad_variants = [VariantSpec {
+                level: b"v1",
+                flags: reserved,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            }];
+            let bad_idx =
+                build_test_v3_index(b"amd64", V3_MACHINE_NONE, 0, None, &blocks, &bad_variants);
+            assert_eq!(
+                parse_v3_index_all(&bad_idx, 1024, |_| {}),
+                Err(V3FormatError::InvalidFlags)
+            );
+        }
+
+        // Truncated fs-verity digest inside variant header must fail closed.
+        let truncated_variants = [VariantSpec {
+            level: b"v1",
+            flags: V3_VARIANT_FLAG_FSVERITY,
+            uncompressed_size: 128,
+            orig_sha256: [0x22; 32],
+            fsverity_sha256: Some([0x77; 32]),
+            exec_ranges: &[],
+            extents: &[(0, 0, 128, 0, 0)],
+        }];
+        let mut trunc_idx = build_test_v3_index(
+            b"amd64",
+            V3_MACHINE_NONE,
+            0,
+            None,
+            &blocks,
+            &truncated_variants,
+        );
+        // Header+block+variant prefix ends before extents; truncate mid-fsverity_sha256.
+        trunc_idx.truncate(trunc_idx.len() - 32);
+        assert_eq!(
+            parse_v3_index_all(&trunc_idx, 1024, |_| {}),
+            Err(V3FormatError::TruncatedIndex)
         );
     }
 }
