@@ -252,10 +252,10 @@ func TestCLICacheGCValidationAndPolicies(t *testing.T) {
 			want string
 		}{
 			{name: "positional_arg", args: []string{"gc", "extra"}, want: "unknown command"},
-			{name: "empty_cache_dir", args: []string{"gc", flagCacheDir, "", "--max-age", "1h"}, want: "flag --cache-dir cannot be empty"},
+			{name: "empty_cache_dir", args: []string{"gc", flagCacheDir, "", flagMaxAge, "1h"}, want: "flag --cache-dir cannot be empty"},
 			{name: "missing_policy", args: []string{"gc", flagCacheDir, cacheDir}, want: "specify at least one of --keep-for"},
 			{name: "empty_keep_for", args: []string{"gc", flagCacheDir, cacheDir, "--keep-for", ""}, want: "cannot contain empty paths"},
-			{name: "negative_max_age", args: []string{"gc", flagCacheDir, cacheDir, "--max-age", "-1s"}, want: "invalid --max-age"},
+			{name: "negative_max_age", args: []string{"gc", flagCacheDir, cacheDir, flagMaxAge, "-1s"}, want: "invalid --max-age"},
 			{name: "bad_max_bytes", args: []string{"gc", flagCacheDir, cacheDir, "--max-bytes", "not-a-size"}, want: "invalid --max-bytes"},
 			{
 				name: "missing_keep_for_bin",
@@ -417,7 +417,7 @@ func TestCLICacheGCValidationAndPolicies(t *testing.T) {
 		out, err := runRootCacheCLI(
 			"gc", flagCacheDir, cacheDir,
 			"--keep-for", fatV2,
-			"--max-age", "1d",
+			flagMaxAge, "1d",
 			"--max-bytes", "60B",
 			flagJSON,
 		)
@@ -438,7 +438,7 @@ func TestCLICacheGCValidationAndPolicies(t *testing.T) {
 	t.Run("missing_cache_dir_and_text_output", func(t *testing.T) {
 		t.Parallel()
 		missing := filepath.Join(t.TempDir(), "missing")
-		textOut, err := runRootCacheCLI("gc", flagCacheDir, missing, "--max-age", "7d")
+		textOut, err := runRootCacheCLI("gc", flagCacheDir, missing, flagMaxAge, "7d")
 		require.NoError(t, err)
 		assert.Contains(t, textOut, "Exists:          false")
 		assert.Contains(t, textOut, "nothing to prune")
@@ -462,8 +462,8 @@ func TestCLICacheGCValidationAndPolicies(t *testing.T) {
 		t.Parallel()
 		missing := filepath.Join(t.TempDir(), "missing")
 		for _, args := range [][]string{
-			{"gc", flagCacheDir, missing, "--max-age", "1h"},
-			{"gc", flagCacheDir, missing, "--max-age", "1h", flagJSON},
+			{"gc", flagCacheDir, missing, flagMaxAge, "1h"},
+			{"gc", flagCacheDir, missing, flagMaxAge, "1h", flagJSON},
 		} {
 			cmd := newRootCmd()
 			cmd.SilenceErrors, cmd.SilenceUsage = true, true
@@ -490,7 +490,7 @@ func TestCLICacheGCUnlinkFailureEmitsPartialJSON(t *testing.T) {
 		_ = os.Chmod(cacheDir, 0o700)
 	})
 
-	out, err := runRootCacheCLI("gc", flagCacheDir, cacheDir, "--max-age", "0", flagJSON)
+	out, err := runRootCacheCLI("gc", flagCacheDir, cacheDir, flagMaxAge, "0", flagJSON)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "cache gc failed")
 
@@ -522,7 +522,7 @@ func TestCLICacheNonUTF8JSONNeverEmitsTruncatedOutput(t *testing.T) {
 		require.ErrorContains(t, err, "encoding cache status json")
 		assert.Empty(t, statusOut)
 
-		gcOut, err := runRootCacheCLI("gc", flagCacheDir, cacheDir, "--max-age", "0", "--dry-run", flagJSON)
+		gcOut, err := runRootCacheCLI("gc", flagCacheDir, cacheDir, flagMaxAge, "0", "--dry-run", flagJSON)
 		require.ErrorContains(t, err, "encoding cache gc json")
 		assert.Empty(t, gcOut)
 	})
@@ -536,8 +536,53 @@ func TestCLICacheNonUTF8JSONNeverEmitsTruncatedOutput(t *testing.T) {
 		require.ErrorContains(t, err, "encoding cache status json")
 		assert.Empty(t, statusOut)
 
-		gcOut, err := runRootCacheCLI("gc", flagCacheDir, badDir, "--max-age", "0", flagJSON)
+		gcOut, err := runRootCacheCLI("gc", flagCacheDir, badDir, flagMaxAge, "0", flagJSON)
 		require.ErrorContains(t, err, "encoding cache gc json")
 		assert.Empty(t, gcOut)
 	})
+}
+
+func TestCLICacheHelpersAndErrorBranches(t *testing.T) {
+	t.Parallel()
+
+	assert.Nil(t, collectIndexVariantDigests(nil))
+	assert.Nil(t, collectIndexVariantDigests(&format.Index{}))
+
+	err := writeCLIJSON(&prewarmNewlineErrorWriter{}, map[string]string{"ok": "1"}, "cache test")
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+
+	// Corrupt index with valid 56-byte trailer fails inside ReadTrailerAndIndex on --keep-for.
+	tmpDir := t.TempDir()
+	corruptFat, _ := makeCacheTestFatBinary(t, tmpDir, "corrupt.fat", format.FormatVersion2, map[string][]byte{
+		"v1": []byte("payload"),
+	})
+	rawFat, err := os.ReadFile(corruptFat)
+	require.NoError(t, err)
+	rawFat[len(rawFat)-format.TrailerSize-1] ^= 0xff
+	require.NoError(t, os.WriteFile(corruptFat, rawFat, 0o600))
+	_, err = readBinaryVariantDigests(corruptFat)
+	require.ErrorContains(t, err, "reading manifest from --keep-for binary")
+
+	if os.PathSeparator != '\\' && os.Geteuid() != 0 {
+		roCache := filepath.Join(t.TempDir(), "ro-write-fail")
+		require.NoError(t, os.MkdirAll(roCache, 0o700))
+		victim := cacheTestDigestHex([]byte("victim"))
+		require.NoError(t, os.WriteFile(filepath.Join(roCache, victim), []byte("victim"), 0o700))
+		require.NoError(t, os.Chmod(roCache, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(roCache, 0o700) })
+
+		for _, args := range [][]string{
+			{"gc", flagCacheDir, roCache, flagMaxAge, "0", flagJSON},
+			{"gc", flagCacheDir, roCache, flagMaxAge, "0"},
+		} {
+			cmd := newRootCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetOut(prewarmErrorWriter{})
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"cache"}, args...))
+			runErr := cmd.Execute()
+			require.ErrorContains(t, runErr, "cache gc failed")
+			require.ErrorIs(t, runErr, io.ErrClosedPipe)
+		}
+	}
 }

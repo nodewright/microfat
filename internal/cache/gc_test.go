@@ -326,3 +326,13 @@ func TestCacheReportJSONSchemas(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(rawWithPrune), `"prune":{"event":"cache_gc"`)
 }
+
+func TestParseMaxAge_AdditionalEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	_, err := ParseMaxAge("-1h")
+	require.ErrorContains(t, err, "cannot be negative")
+
+	_, err = parseExtendedDuration("+", "+")
+	require.ErrorContains(t, err, "invalid max-age duration")
+}

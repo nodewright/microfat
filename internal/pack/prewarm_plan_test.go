@@ -521,6 +521,26 @@ func TestPrewarmAndVerifyDuplicateDigestDeduplication(t *testing.T) {
 	require.ErrorContains(t, err, "nil binary reader")
 	_, err = PrewarmBinaryWithIndex(reader, idx, nil, "/dev/null/invalid-cache", PrewarmOptions{})
 	require.ErrorContains(t, err, "resolving cache directory")
+	_, err = PrewarmBinaryAtFDWithIndex(nil, idx, nil, -1, cacheDir, PrewarmOptions{})
+	require.ErrorContains(t, err, "nil binary reader")
+	_, err = PrewarmBinaryAtFDWithIndex(reader, idx, []string{testLevelMissing}, -1, cacheDir, PrewarmOptions{})
+	require.ErrorContains(t, err, "not found in binary manifest")
+	badDictIdx := *idx
+	badDictIdx.DictionarySize = 1
+	badDictIdx.DictionaryOffset = -1
+	_, err = PrewarmBinaryAtFDWithIndex(reader, &badDictIdx, nil, -1, cacheDir, PrewarmOptions{})
+	require.ErrorIs(t, err, format.ErrInvalidDictionary)
+	_, err = PrewarmBinaryAtFDWithIndex(reader, idx, nil, -1, "   ", PrewarmOptions{})
+	require.ErrorIs(t, err, format.ErrCacheWrite)
+	atFDDir := filepath.Join(t.TempDir(), "atfd-cache")
+	dirFD, resolvedAtFD, fdErr := format.ResolveCacheDirFD(atFDDir)
+	require.NoError(t, fdErr)
+	t.Cleanup(func() { _ = cache.CloseFD(dirFD) })
+	atFDRes, err := PrewarmBinaryAtFDWithIndex(reader, idx, nil, dirFD, resolvedAtFD, PrewarmOptions{})
+	require.NoError(t, err)
+	require.Len(t, atFDRes, 2)
+	assert.Equal(t, format.PrewarmStatusExtracted, atFDRes[0].Status)
+	assert.Equal(t, format.PrewarmStatusAlreadyCached, atFDRes[1].Status)
 	_, err = PlanPrewarmBinaryWithIndex(nil, idx, nil, cacheDir, PrewarmOptions{})
 	require.ErrorContains(t, err, "nil binary reader")
 	_, _, err = VerifyCacheBinary(bytes.NewReader(nil), 0, nil, cacheDir)
@@ -529,7 +549,7 @@ func TestPrewarmAndVerifyDuplicateDigestDeduplication(t *testing.T) {
 	require.ErrorContains(t, err, "nil binary index")
 	_, err = VerifyCacheBinaryWithIndex(nil, nil, "")
 	require.ErrorContains(t, err, "nil binary index")
-	_, err = VerifyCacheBinaryWithIndex(idx, []string{"v99"}, filepath.Join(cacheDir, "missing-subdir"))
+	_, err = VerifyCacheBinaryWithIndex(idx, []string{testLevelMissing}, filepath.Join(cacheDir, "missing-subdir"))
 	require.ErrorContains(t, err, "not found in binary manifest")
 
 	// Mixed-case SHA-256 hex does not falsely alias to a cached lowercase entry.

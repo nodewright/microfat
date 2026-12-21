@@ -62,7 +62,7 @@ const (
 	cacheGCFillByteSupersededC = byte(0x33)
 )
 
-func runCLICommand(t *testing.T, env []string, args ...string) (string, string, int, error) {
+func runCacheGCCLICommand(t *testing.T, env []string, args ...string) (string, string, int, error) {
 	t.Helper()
 	return executeFatBinary(t, cliPath, env, args...)
 }
@@ -177,7 +177,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 		t.Parallel()
 		absentDir := filepath.Join(t.TempDir(), cacheGCMissingSubdirName)
 
-		out, errOut, code, err := runCLICommand(
+		out, errOut, code, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheGCCmd, cacheGCStatusSubcmd, cacheGCCacheDirFlag, absentDir, cacheExecutableJSON,
 		)
 		require.NoError(t, err, errOut)
@@ -199,7 +199,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 		_, statErr := os.Stat(absentDir)
 		require.True(t, os.IsNotExist(statErr), "status must be read-only and never create missing dir")
 
-		textOut, textErr, textCode, err := runCLICommand(
+		textOut, textErr, textCode, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheGCCmd, cacheGCStatusSubcmd, cacheGCCacheDirFlag, absentDir,
 		)
 		require.NoError(t, err, textErr)
@@ -241,7 +241,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 		require.NoError(t, os.Mkdir(filepath.Join(cacheDir, cacheGCUntrackedDirName), privateDirPerm))
 		require.NoError(t, os.Symlink("/bin/true", filepath.Join(cacheDir, cacheGCUntrackedLinkName)))
 
-		out, errOut, code, err := runCLICommand(
+		out, errOut, code, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheGCCmd, cacheGCStatusSubcmd, cacheGCCacheDirFlag, cacheDir, cacheExecutableJSON,
 		)
 		require.NoError(t, err, errOut)
@@ -303,7 +303,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 		require.Equal(t, format.CacheValidityUnsafe, unsafeFIFOEntry.Validity)
 		require.Zero(t, unsafeFIFOEntry.SizeBytes, "non-regular FIFO must report size_bytes=0")
 
-		textOut, textErr, textCode, err := runCLICommand(
+		textOut, textErr, textCode, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheGCCmd, cacheGCStatusSubcmd, cacheGCCacheDirFlag, cacheDir,
 		)
 		require.NoError(t, err, textErr)
@@ -321,7 +321,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 		require.NoError(t, os.MkdirAll(xdgCache, privateDirPerm))
 		require.NoError(t, os.Chmod(xdgCache, privateDirPerm))
 
-		out, errOut, code, err := runCLICommand(
+		out, errOut, code, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv("XDG_CACHE_HOME="+xdgHome), cacheGCCmd, cacheGCStatusSubcmd, cacheExecutableJSON,
 		)
 		require.NoError(t, err, errOut)
@@ -354,7 +354,7 @@ func TestCacheGCCacheStatus(t *testing.T) {
 			{cacheGCCmd, cacheGCStatusSubcmd, "unexpected-arg"},
 		}
 		for _, args := range badCases {
-			_, _, badCode, badErr := runCLICommand(t, isolatedCLIEnv(), args...)
+			_, _, badCode, badErr := runCacheGCCLICommand(t, isolatedCLIEnv(), args...)
 			require.Error(t, badErr, "expected error for args %v", args)
 			require.Equal(t, exitCodeUnknownError, badCode, "expected exit 1 for args %v", args)
 		}
@@ -384,7 +384,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 			{cacheGCCmd, cacheGCSubcmd, cacheGCCacheDirFlag, cacheDir, cacheGCKeepForFlag, nonFatFile},
 		}
 		for _, args := range badCases {
-			_, _, code, err := runCLICommand(t, isolatedCLIEnv(), args...)
+			_, _, code, err := runCacheGCCLICommand(t, isolatedCLIEnv(), args...)
 			require.Error(t, err, "expected failure for %v", args)
 			require.Equal(t, exitCodeUnknownError, code)
 			requirePathExists(t, keepPath)
@@ -393,7 +393,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 
 		// Missing cache dir succeeds with exists: false and does not create directory.
 		absentDir := filepath.Join(t.TempDir(), cacheGCMissingSubdirName)
-		out, errOut, code, err := runCLICommand(
+		out, errOut, code, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheGCCmd, cacheGCSubcmd, cacheGCCacheDirFlag, absentDir, cacheGCMaxAgeFlag, "1h", cacheExecutableJSON,
 		)
 		require.NoError(t, err, errOut)
@@ -428,7 +428,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 				require.NoError(t, os.Chmod(cacheDir, privateDirPerm))
 
 				// Prewarm selected host variant so an authentic cached executable exists.
-				_, preErr, preCode, err := runCLICommand(
+				_, preErr, preCode, err := runCacheGCCLICommand(
 					t, isolatedCLIEnv(), cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheExecutableJSON,
 				)
 				require.NoError(t, err, preErr)
@@ -466,7 +466,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 				)
 
 				// Dry-run must plan removals without deleting any files.
-				dryOut, dryErr, dryCode, err := runCLICommand(
+				dryOut, dryErr, dryCode, err := runCacheGCCLICommand(
 					t, isolatedCLIEnv(),
 					cacheGCCmd, cacheGCSubcmd,
 					cacheGCCacheDirFlag, cacheDir,
@@ -483,7 +483,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 				requirePathExists(t, staleStagingPath)
 
 				// Real run removes superseded digests + stale staging only.
-				gcOut, gcErr, gcCode, err := runCLICommand(
+				gcOut, gcErr, gcCode, err := runCacheGCCLICommand(
 					t, isolatedCLIEnv(),
 					cacheGCCmd, cacheGCSubcmd,
 					cacheGCCacheDirFlag, cacheDir,
@@ -545,7 +545,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 		require.NoError(t, os.Chmod(cacheDir, privateDirPerm))
 
 		// Prewarm host variant and mark its mtime very old: --keep-for must still protect it!
-		_, preErr, _, err := runCLICommand(
+		_, preErr, _, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(), cacheExecutablePrewarm, fatV3, cacheGCCacheDirFlag, cacheDir, cacheExecutableJSON,
 		)
 		require.NoError(t, err, preErr)
@@ -578,7 +578,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 
 		// Target max-bytes = keptStat.Size() + tieLarge + newest (so agedDigest evicted by max-age, tieSmall evicted by max-bytes).
 		targetMaxBytes := keptStat.Size() + int64(2*cacheGCSizeSmall)
-		gcOut, gcErr, gcCode, err := runCLICommand(
+		gcOut, gcErr, gcCode, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(),
 			cacheGCCmd, cacheGCSubcmd,
 			cacheGCCacheDirFlag, cacheDir,
@@ -607,7 +607,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 		requirePathExists(t, keptPath)
 
 		// Even with --max-bytes=0, --keep-for retains the active binary's variant and evicts all unretained entries.
-		zeroOut, zeroErr, zeroCode, err := runCLICommand(
+		zeroOut, zeroErr, zeroCode, err := runCacheGCCLICommand(
 			t, isolatedCLIEnv(),
 			cacheGCCmd, cacheGCSubcmd,
 			cacheGCCacheDirFlag, cacheDir,
@@ -642,7 +642,7 @@ func TestCacheGCGarbageCollection(t *testing.T) {
 		require.NoError(t, os.Chmod(insecureDir, cacheGCInsecureDirMode))
 
 		for _, dir := range []string{symlinkDir, insecureDir} {
-			_, _, code, err := runCLICommand(
+			_, _, code, err := runCacheGCCLICommand(
 				t, isolatedCLIEnv(), cacheGCCmd, cacheGCSubcmd, cacheGCCacheDirFlag, dir, cacheGCMaxAgeFlag, "0",
 			)
 			require.Error(t, err)
@@ -692,7 +692,7 @@ func runPrewarmPruneParitySuite(t *testing.T, fullStub string) {
 					t, cacheDir, cacheGCUntrackedFileName, []byte("keep"), cacheGCNonExecMode, 0,
 				)
 
-				out, errOut, code, err := runCLICommand(
+				out, errOut, code, err := runCacheGCCLICommand(
 					t, isolatedCLIEnv(),
 					cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheGCPruneFlag, cacheExecutableJSON,
 				)
@@ -724,7 +724,7 @@ func runPrewarmPruneParitySuite(t *testing.T, fullStub string) {
 				requirePathExists(t, unrelatedPath)
 
 				// Text mode second run (already cached, 0 removed).
-				textOut, textErr, textCode, err := runCLICommand(
+				textOut, textErr, textCode, err := runCacheGCCLICommand(
 					t, isolatedCLIEnv(),
 					cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheGCPruneFlag,
 				)
@@ -850,7 +850,7 @@ func runPrewarmPruneParitySuite(t *testing.T, fullStub string) {
 					{cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheGCVerifyFlag, cacheGCPruneFlag},
 					{cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheGCPlanFlag, cacheGCPruneFlag},
 				} {
-					_, _, code, err := runCLICommand(t, isolatedCLIEnv(), conflict...)
+					_, _, code, err := runCacheGCCLICommand(t, isolatedCLIEnv(), conflict...)
 					require.Error(t, err, "expected mutual exclusion failure for %v", conflict)
 					require.Equal(t, exitCodeUnknownError, code)
 					requirePathExists(t, supPath)
@@ -876,7 +876,7 @@ func runPrewarmPruneParitySuite(t *testing.T, fullStub string) {
 				blockerPath := filepath.Join(cacheDir, hostEntry.SHA256)
 				require.NoError(t, os.Symlink("/bin/sh", blockerPath))
 
-				_, _, cliFailCode, cliFailErr := runCLICommand(
+				_, _, cliFailCode, cliFailErr := runCacheGCCLICommand(
 					t, isolatedCLIEnv(), cacheExecutablePrewarm, tc.fatPath, cacheGCCacheDirFlag, cacheDir, cacheGCPruneFlag,
 				)
 				require.Error(t, cliFailErr)
@@ -943,7 +943,7 @@ func TestCacheGCNonUTF8JSONIntegrity(t *testing.T) {
 					t, cacheDir, nonUTF8StagingName, []byte("stale-nonutf8"), cacheGCNonExecMode, cacheGCStaleStagingAge,
 				)
 
-				out, _, code, err := runCLICommand(t, isolatedCLIEnv(), tc.args(cacheDir)...)
+				out, _, code, err := runCacheGCCLICommand(t, isolatedCLIEnv(), tc.args(cacheDir)...)
 				require.Error(t, err)
 				require.Equal(t, exitCodeUnknownError, code)
 				require.True(t, out == "" || json.Valid([]byte(out)),
@@ -962,7 +962,7 @@ func TestCacheGCNonUTF8JSONIntegrity(t *testing.T) {
 			{cacheGCCmd, cacheGCStatusSubcmd, cacheGCCacheDirFlag, badDir, cacheExecutableJSON},
 			{cacheGCCmd, cacheGCSubcmd, cacheGCCacheDirFlag, badDir, cacheGCMaxAgeFlag, "1m", cacheExecutableJSON},
 		} {
-			out, _, code, err := runCLICommand(t, isolatedCLIEnv(), args...)
+			out, _, code, err := runCacheGCCLICommand(t, isolatedCLIEnv(), args...)
 			require.Error(t, err, "args=%v", args)
 			require.Equal(t, exitCodeUnknownError, code, "args=%v", args)
 			require.True(t, out == "" || json.Valid([]byte(out)),
@@ -982,7 +982,7 @@ func TestCacheGCNonUTF8JSONIntegrity(t *testing.T) {
 				name: "GoCLI",
 				exec: func(t *testing.T, cacheDir string) (string, string, int, error) {
 					t.Helper()
-					return runCLICommand(
+					return runCacheGCCLICommand(
 						t, isolatedCLIEnv(),
 						cacheExecutablePrewarm, fatV3, cacheGCCacheDirFlag, cacheDir, cacheGCPruneFlag, cacheExecutableJSON,
 					)

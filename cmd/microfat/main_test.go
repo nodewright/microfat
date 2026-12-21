@@ -38,6 +38,7 @@ const (
 	flagJSON        = "--json"
 	flagLevel       = "--level"
 	flagCacheDir    = "--cache-dir"
+	flagMaxAge      = "--max-age"
 	flagOutput      = "--output"
 	flagSkipELF     = "--skip-elf-validation"
 	flagManifest    = "--manifest"

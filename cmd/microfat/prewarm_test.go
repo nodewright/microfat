@@ -439,4 +439,38 @@ func TestCLIPrewarmNonUTF8JSONNeverEmitsTruncatedOutput(t *testing.T) {
 		require.ErrorContains(t, err, "encoding json")
 		assert.Empty(t, badOut.String())
 	})
+
+	t.Run("cli_prewarm_additional_error_paths", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		source, idx := makeCacheTestFatBinary(t, dir, "extra.fat", format.FormatVersion2, map[string][]byte{
+			"v1": []byte("extra-prewarm-payload"),
+		})
+
+		// Valid rank missing from manifest.
+		opts := &prewarmCommandOptions{targetLevel: "v3"}
+		_, err := opts.selectLevels(idx)
+		require.ErrorContains(t, err, "not found in binary manifest")
+
+		// --prune failing to resolve cache directory.
+		cmd := newPrewarmCmd()
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{source, flagAll, flagCacheDir, "/dev/null/invalid-cache", flagPrune})
+		err = cmd.Execute()
+		require.ErrorContains(t, err, "resolving cache directory")
+
+		// printPrewarmJSONWithPrune fallback body write error.
+		prune := &format.CacheGCReport{
+			Event:    format.EventCacheGC,
+			CacheDir: "/tmp/cache-\xff\xfe",
+			Removed:  []format.CacheGCEntry{},
+			DryRun:   false,
+			Exists:   true,
+		}
+		err = printPrewarmJSONWithPrune(prewarmErrorWriter{}, idx, nil, "/tmp/cache", prune)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.ErrorContains(t, err, "writing fallback prewarm json")
+	})
 }

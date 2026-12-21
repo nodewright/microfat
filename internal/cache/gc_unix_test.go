@@ -699,5 +699,65 @@ func TestGCRealFilesystemSecurityAndErrors(t *testing.T) {
 		t.Cleanup(func() { gcProbeMountExecFn = origProbe })
 		_, err = GCAtFD(dirFD, dir, GCOptions{MaxAge: time.Hour, MaxAgeSet: true})
 		require.ErrorIs(t, err, format.ErrCacheDirNoExec)
+		_, err = GCAtFD(dirFD, dir, GCOptions{})
+		require.Error(t, err)
+	})
+
+	t.Run("gc_error_paths_and_mount_probe_classification", func(t *testing.T) {
+		_, err := GC(GCOptions{})
+		require.Error(t, err)
+
+		// classifyCacheDirOpenError handles ELOOP symlink rejection directly.
+		err = classifyCacheDirOpenError("/tmp/sym-cache", unix.ELOOP)
+		require.ErrorIs(t, err, format.ErrInsecureCacheDir)
+		assert.Contains(t, err.Error(), "symlink")
+
+		// Relative TMPDIR falls back to /tmp and duplicate candidate paths are deduplicated.
+		sameParent := t.TempDir()
+		origGeteuid := gcGeteuidFunc
+		origHome := gcUserHomeDirFunc
+		t.Cleanup(func() {
+			gcGeteuidFunc = origGeteuid
+			gcUserHomeDirFunc = origHome
+		})
+		t.Setenv("TMPDIR", "relative-tmp")
+		t.Setenv("XDG_CACHE_HOME", "/tmp")
+		cands := autoDiscoveryCacheCandidates()
+		assert.NotEmpty(t, cands)
+		assert.Contains(t, cands, filepath.Join("/tmp", fmt.Sprintf(".microfat-%d", gcGeteuidFunc())))
+
+		// Deduplicate identical explicit candidate paths when XDG matches HOME/.cache.
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(sameParent, ".cache"))
+		gcUserHomeDirFunc = func() (string, error) { return sameParent, nil }
+		dupCands := autoDiscoveryCacheCandidates()
+		seen := make(map[string]int, len(dupCands))
+		for _, c := range dupCands {
+			seen[c]++
+			assert.Equal(t, 1, seen[c], "duplicate candidate %s", c)
+		}
+
+		// Two default candidates both reporting ST_NOEXEC close the second descriptor cleanly.
+		d1 := filepath.Join(sameParent, "c1", "microfat")
+		d2 := filepath.Join(sameParent, "c2", ".microfat-"+fmt.Sprintf("%d", gcGeteuidFunc()))
+		require.NoError(t, os.MkdirAll(d1, 0o700))
+		require.NoError(t, os.MkdirAll(d2, 0o700))
+		t.Setenv("XDG_CACHE_HOME", filepath.Join(sameParent, "c1"))
+		t.Setenv("TMPDIR", filepath.Join(sameParent, "c2"))
+		origProbe := gcProbeMountExecFn
+		t.Cleanup(func() { gcProbeMountExecFn = origProbe })
+		gcProbeMountExecFn = func(int) string { return format.MountExecNoExec }
+		_, err = GC(GCOptions{MaxAge: time.Hour, MaxAgeSet: true})
+		require.ErrorIs(t, err, format.ErrCacheDirNoExec)
+
+		// Linux mount probe error and ST_NOEXEC branches.
+		origFstatfs := fstatfsGCFunc
+		t.Cleanup(func() { fstatfsGCFunc = origFstatfs })
+		fstatfsGCFunc = func(_ int, _ *unix.Statfs_t) error { return unix.EIO }
+		assert.Equal(t, format.MountExecUnknown, probeMountExec(-1))
+		fstatfsGCFunc = func(_ int, buf *unix.Statfs_t) error {
+			buf.Flags = unix.ST_NOEXEC
+			return nil
+		}
+		assert.Equal(t, format.MountExecNoExec, probeMountExec(-1))
 	})
 }
