@@ -333,13 +333,19 @@ pub fn encode_v3_trimmed_index(
     write_u32_le(&mut buf, 1);
     buf.push(variant.level.len() as u8);
     buf.extend_from_slice(variant.level);
-    buf.push(if variant.filtered {
-        microfat_stub_core::format_v3::V3_VARIANT_FLAG_FILTERED
-    } else {
-        0
-    });
+    let mut v_flags = 0u8;
+    if variant.filtered {
+        v_flags |= microfat_stub_core::format_v3::V3_VARIANT_FLAG_FILTERED;
+    }
+    if variant.fsverity_sha256.is_some() {
+        v_flags |= microfat_stub_core::format_v3::V3_VARIANT_FLAG_FSVERITY;
+    }
+    buf.push(v_flags);
     write_u64_le(&mut buf, variant.uncompressed_size);
     buf.extend_from_slice(&variant.orig_sha256);
+    if let Some(verity) = variant.fsverity_sha256 {
+        buf.extend_from_slice(&verity);
+    }
     write_u32_le(&mut buf, variant.exec_range_count);
     buf.extend_from_slice(variant.exec_ranges_bytes);
     write_u32_le(&mut buf, variant.extent_count);
@@ -1154,5 +1160,51 @@ mod tests {
         let enospc_err = preallocate_output_with(4096, |_| Err(libc::ENOSPC), |_| unreachable!())
             .expect_err("ENOSPC from fallocate must fail without falling back to sparse ftruncate");
         assert!(enospc_err.contains("fallocate"));
+    }
+
+    #[test]
+    fn v3_trimmed_index_preserves_fsverity_flag_and_digest() {
+        let verity_sha = [0x77u8; 32];
+        let mut raw = Vec::new();
+        crate::test_fixtures::push_v3_index_header(&mut raw, b"demo", None);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        crate::test_fixtures::push_v3_block(
+            &mut raw,
+            4096,
+            128,
+            128,
+            V3BlockCodec::None,
+            [0x22; 32],
+        );
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.push(2);
+        raw.extend_from_slice(b"v3");
+        raw.push(microfat_stub_core::format_v3::V3_VARIANT_FLAG_FSVERITY);
+        raw.extend_from_slice(&128u64.to_le_bytes());
+        raw.extend_from_slice(&[0x44; 32]);
+        raw.extend_from_slice(&verity_sha);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&128u32.to_le_bytes());
+        raw.push(0);
+
+        let mut vars = Vec::new();
+        let parsed = parse_v3_index_all(&raw, 4096 + 128, |v| vars.push(v)).expect("v3");
+        assert_eq!(vars[0].fsverity_sha256, Some(verity_sha));
+        let compacted = compact_v3_block_pool(&parsed, &vars[0]).expect("compact");
+        let out = encode_v3_trimmed_index(
+            &parsed,
+            1000,
+            false,
+            0,
+            &compacted.kept_blocks,
+            &vars[0],
+            &compacted.reindexed_extents,
+        );
+        let mut vars2 = Vec::new();
+        let _ = parse_v3_index_all(&out, 4096 + 128, |v| vars2.push(v)).expect("roundtrip");
+        assert_eq!(vars2[0].fsverity_sha256, Some(verity_sha));
     }
 }

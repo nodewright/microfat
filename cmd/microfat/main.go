@@ -44,6 +44,7 @@ const (
 	flagNameV3ChunkSize          = "v3-chunk-size"
 	flagNamePruneRedundant       = "prune-redundant"
 	flagNamePruneMinUniqueBlocks = "prune-min-unique-blocks"
+	flagNameFsVerity             = "fs-verity"
 	// UTC RFC3339 dates have four-digit years, from 0000 through 9999.
 	minCreationDateUnix int64 = -62167219200
 	maxCreationDateUnix int64 = 253402300799
@@ -801,6 +802,9 @@ func applyDirectPackFlags(opts *pack.Options, flags builder.BuildOptions) {
 	if flags.PruneMinUniqueBlocks > 0 {
 		opts.V3PruneMinUniqueBlocks = flags.PruneMinUniqueBlocks
 	}
+	if flags.FsVerity {
+		opts.FsVerity = true
+	}
 }
 
 func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) error {
@@ -991,6 +995,9 @@ func runDirectPack(
 	if opts.V3AvgChunkSize != 0 && opts.FormatVersion != format.FormatVersion3 {
 		return fmt.Errorf("--%s is only supported with Format v3 (--%s 3)", flagNameV3ChunkSize, flagNameFormatVersion)
 	}
+	if opts.FsVerity && opts.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("--%s requires --%s 3", flagNameFsVerity, flagNameFormatVersion)
+	}
 	opts.WarnFunc = func(format string, args ...any) {
 		var msg string
 		if len(args) == 0 {
@@ -1052,6 +1059,8 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Statically alias higher Format v3 variants with insufficient unique blocks to compatible predecessors")
 	cmd.Flags().IntVar(&flags.PruneMinUniqueBlocks, flagNamePruneMinUniqueBlocks, 0,
 		"Minimum unique blocks required to retain a higher Format v3 tier under --prune-redundant (default: 1)")
+	cmd.Flags().BoolVar(&flags.FsVerity, flagNameFsVerity, false,
+		"Compute and embed Format v3 fs-verity Merkle root digests for O(1) warm-cache verification (requires --format-version 3)")
 	cmd.Flags().BoolVar(&flags.SkipELFValidation, "skip-elf-validation", false,
 		"Skip ELF platform, architecture and executable structure validation")
 	cmd.Flags().BoolVar(&flags.AllowMixedABI, "allow-mixed-abi", false,

@@ -58,6 +58,7 @@ type Manifest struct {
 	V3ChunkSize          int                `json:"v3_chunk_size,omitempty" yaml:"v3_chunk_size,omitempty"`
 	PruneRedundant       bool               `json:"prune_redundant,omitempty" yaml:"prune_redundant,omitempty"`
 	PruneMinUniqueBlocks int                `json:"prune_min_unique_blocks,omitempty" yaml:"prune_min_unique_blocks,omitempty"`
+	FsVerity             bool               `json:"fs_verity,omitempty" yaml:"fs_verity,omitempty"`
 	BuildFlags           []string           `json:"build_flags,omitempty" yaml:"build_flags,omitempty"`
 	Tags                 []string           `json:"tags,omitempty" yaml:"tags,omitempty"`
 	Env                  map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
@@ -214,6 +215,9 @@ func validateManifestFormatAndV3Options(m *Manifest) error {
 	}
 	if m.PruneRedundant && m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
 		return fmt.Errorf("%w: prune_redundant is only supported with format_version 3", ErrInvalidManifest)
+	}
+	if m.FsVerity && m.FormatVersion != 0 && m.FormatVersion != format.FormatVersion3 {
+		return fmt.Errorf("%w: fs_verity is only supported with format_version 3", ErrInvalidManifest)
 	}
 	if m.V3ChunkSize != 0 {
 		if m.V3ChunkSize < pack.V3MinAvgChunkSize || m.V3ChunkSize > pack.V3MaxAvgChunkSize {

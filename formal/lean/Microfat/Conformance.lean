@@ -614,10 +614,36 @@ def formatV3Cases : List FormatV3Case :=
         , mkV3Block (oversizedDictEnd + 100) 80 200 .zstd 'b'
         ] }
 
+  let vAmd1Verity : V3VariantMeta :=
+    { vAmd1 with
+      hasFsVerity := true
+      fsVeritySHA256 := mkRawHash 'V' }
+  let vAmd3Verity : V3VariantMeta :=
+    { vAmd3 with
+      hasFsVerity := true
+      fsVeritySHA256 := mkRawHash 'W' }
+  let amdVerityIdx : V3Index :=
+    { amdV3Idx with variants := [vAmd1Verity, vAmd3Verity] }
+
   let amdBytes := (marshalV3Index amdV3Idx).getD []
+  let amdVerityBytes := (marshalV3Index amdVerityIdx).getD []
   let armDictBytes := (marshalV3Index dictArmV3Idx).getD []
   let badMagicBytes := (UInt8.ofNat 0xFF) :: amdBytes.drop 1
   let trailingBytes := amdBytes ++ [UInt8.ofNat 0x5A]
+  let variant0Prefix :=
+    (encodeV3MetaHeader (idxMetaHeader amdV3Idx)).getD [] ++
+    (encodeV3DictHeader amdV3Idx).getD [] ++
+    encodeU32 (UInt32.ofNat amdV3Idx.blocks.length) ++
+    (encodeV3Blocks amdV3Idx.blocks).getD [] ++
+    encodeU32 (UInt32.ofNat amdV3Idx.variants.length) ++
+    encodeBytes1 vAmd1.level
+  let reservedFlagBytes := amdBytes.set variant0Prefix.length (UInt8.ofNat 0x05)
+  let truncFsVerityBytes :=
+    variant0Prefix ++
+    [UInt8.ofNat 0x03] ++
+    encodeU64 vAmd1Verity.uncompressedSize ++
+    vAmd1Verity.origSHA256 ++
+    vAmd1Verity.fsVeritySHA256.take 16
   let noneMismatchBytes := (marshalV3Index noneMismatchIdx).getD []
   let overlapBytes := (marshalV3Index overlapBlkIdx).getD []
   let covMismatchBytes := (marshalV3Index covMismatchIdx).getD []
@@ -643,9 +669,12 @@ def formatV3Cases : List FormatV3Case :=
       boundsValid := bOK
       compactedBlocksForFirst := compCount }
   [ eval "v3_amd64_filtered_multi_variant" 2000 amdBytes
+  , eval "v3_amd64_filtered_fsverity" 2000 amdVerityBytes
   , eval "v3_arm64_dict_mixed_codecs" 2000 armDictBytes
   , eval "v3_reject_bad_magic" 2000 badMagicBytes
   , eval "v3_reject_trailing_bytes" 2000 trailingBytes
+  , eval "v3_reject_reserved_variant_flag" 2000 reservedFlagBytes
+  , eval "v3_reject_truncated_fsverity_digest" 2000 truncFsVerityBytes
   , eval "v3_reject_none_size_mismatch" 2000 noneMismatchBytes
   , eval "v3_reject_overlapping_blocks" 2000 overlapBytes
   , eval "v3_reject_coverage_mismatch" 2000 covMismatchBytes

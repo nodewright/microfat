@@ -19,7 +19,7 @@ use microfat_stub_core::codec_bounds::{
     ZSTD_FALLBACK_ALLOWANCE, ZSTD_MAX_SKIPPABLE_FRAMES, ZSTD_SKIPPABLE_BASE, ZSTD_SKIPPABLE_MASK,
 };
 use microfat_stub_core::format::{Compression, DictMeta, FormatError, SelectedVariant};
-use microfat_stub_core::format_v3::V3FormatError;
+use microfat_stub_core::format_v3::{V3FormatError, V3SelectedVariant};
 use twox_hash::XxHash32;
 use zrip_core::dict::Dictionary as ZstdDictionary;
 use zrip_core::error::DecompressError as ZstdDecompressError;
@@ -42,6 +42,7 @@ pub const IO_BUF_SIZE: usize = 256 * 1024;
 pub struct DispatchVariant<'a> {
     pub level: &'a [u8],
     pub sha256: [u8; 32],
+    pub fsverity_sha256: Option<[u8; 32]>,
     pub uncompressed_size: u64,
 }
 
@@ -50,6 +51,18 @@ impl<'a> From<&'a SelectedVariant<'a>> for DispatchVariant<'a> {
         Self {
             level: v.level,
             sha256: v.sha256,
+            fsverity_sha256: None,
+            uncompressed_size: v.uncompressed_size,
+        }
+    }
+}
+
+impl<'a> From<&'a V3SelectedVariant<'a>> for DispatchVariant<'a> {
+    fn from(v: &'a V3SelectedVariant<'a>) -> Self {
+        Self {
+            level: v.level,
+            sha256: v.orig_sha256,
+            fsverity_sha256: v.fsverity_sha256,
             uncompressed_size: v.uncompressed_size,
         }
     }

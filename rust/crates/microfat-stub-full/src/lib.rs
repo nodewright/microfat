@@ -114,6 +114,7 @@ pub struct VariantSummary<'a> {
     pub compressed_size: u64,
     pub uncompressed_size: u64,
     pub sha256: [u8; 32],
+    pub fsverity_sha256: Option<[u8; 32]>,
     pub compression: &'static str,
 }
 
@@ -213,6 +214,7 @@ impl<'a> ParsedFullIndex<'a> {
                     compressed_size: v.compressed_size,
                     uncompressed_size: v.uncompressed_size,
                     sha256: v.sha256,
+                    fsverity_sha256: None,
                     compression: v.compression.as_str(),
                 }
             }
@@ -303,6 +305,7 @@ fn summarize_v3_variant<'a>(
         compressed_size: comp_size,
         uncompressed_size: v.uncompressed_size,
         sha256: v.orig_sha256,
+        fsverity_sha256: v.fsverity_sha256,
         compression: comp_name.unwrap_or("zstd"),
     }
 }
@@ -881,6 +884,7 @@ mod tests {
             filtered: false,
             uncompressed_size: u64::from(EXTENT_COUNT) * u64::from(RAW_SIZE),
             orig_sha256: [0xAB; 32],
+            fsverity_sha256: None,
             exec_range_count: 0,
             exec_ranges_bytes: b"",
             extent_count: EXTENT_COUNT,

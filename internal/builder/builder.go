@@ -56,6 +56,7 @@ type BuildOptions struct {
 	PruneRedundant        bool
 	PruneMinUniqueBlocks  int
 	V3PruneReportCallback func(report *pack.V3PruneReport)
+	FsVerity              bool
 	CreatedUnix           *int64             // Optional creation metadata for Pack; nil retains wall-clock time.
 	MemoryBudget          *pack.MemoryBudget // Optional shared memory coordinator; nil uses pack.NewMemoryBudget.
 	Stdout                io.Writer
@@ -108,6 +109,9 @@ func validateBuildOptions(m *Manifest, opts BuildOptions) error {
 		return err
 	}
 	if err := validateV3ChunkSizeBuildOptions(m, opts); err != nil {
+		return err
+	}
+	if err := validateFsVerityBuildOptions(m, opts); err != nil {
 		return err
 	}
 	effProfile, effAlgo, effLevel := resolveEffectiveCompression(m, opts)
@@ -174,6 +178,17 @@ func validateV3ChunkSizeBuildOptions(m *Manifest, opts BuildOptions) error {
 	}
 	if opts.V3ChunkSize == 0 && m.V3ChunkSize != 0 && effFormat != format.FormatVersion3 {
 		return errors.New("v3_chunk_size is only supported with Format v3 (--format-version 3)")
+	}
+	return nil
+}
+
+func validateFsVerityBuildOptions(m *Manifest, opts BuildOptions) error {
+	if !(opts.FsVerity || m.FsVerity) {
+		return nil
+	}
+	effFormat := effectiveFormatVersion(opts.FormatVersion, m.FormatVersion)
+	if effFormat != format.FormatVersion3 {
+		return errors.New("--fs-verity requires --format-version 3")
 	}
 	return nil
 }
@@ -739,18 +754,7 @@ func assemblePackOptions(
 	if opts.FormatVersion != 0 {
 		packOpts.FormatVersion = opts.FormatVersion
 	}
-	if opts.V3ChunkSize != 0 {
-		packOpts.V3AvgChunkSize = opts.V3ChunkSize
-	} else if m.V3ChunkSize != 0 {
-		packOpts.V3AvgChunkSize = m.V3ChunkSize
-	}
-	packOpts.V3PruneRedundant = opts.PruneRedundant || m.PruneRedundant
-	if opts.PruneMinUniqueBlocks > 0 {
-		packOpts.V3PruneMinUniqueBlocks = opts.PruneMinUniqueBlocks
-	} else if m.PruneMinUniqueBlocks > 0 {
-		packOpts.V3PruneMinUniqueBlocks = m.PruneMinUniqueBlocks
-	}
-	packOpts.V3PruneReportCallback = opts.V3PruneReportCallback
+	applyV3PackOptions(&packOpts, m, opts)
 	if opts.Concurrency > 0 {
 		packOpts.VariantWorkerLimit = opts.Concurrency
 	}
@@ -821,6 +825,22 @@ func assemblePackOptions(
 	}
 
 	return packOpts
+}
+
+func applyV3PackOptions(packOpts *pack.Options, m *Manifest, opts BuildOptions) {
+	if opts.V3ChunkSize != 0 {
+		packOpts.V3AvgChunkSize = opts.V3ChunkSize
+	} else if m.V3ChunkSize != 0 {
+		packOpts.V3AvgChunkSize = m.V3ChunkSize
+	}
+	packOpts.V3PruneRedundant = opts.PruneRedundant || m.PruneRedundant
+	if opts.PruneMinUniqueBlocks > 0 {
+		packOpts.V3PruneMinUniqueBlocks = opts.PruneMinUniqueBlocks
+	} else if m.PruneMinUniqueBlocks > 0 {
+		packOpts.V3PruneMinUniqueBlocks = m.PruneMinUniqueBlocks
+	}
+	packOpts.V3PruneReportCallback = opts.V3PruneReportCallback
+	packOpts.FsVerity = opts.FsVerity || m.FsVerity
 }
 
 func manifestRootCompression(m *Manifest) (profile, algo string) {

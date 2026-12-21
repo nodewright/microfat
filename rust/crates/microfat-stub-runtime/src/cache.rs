@@ -8,9 +8,12 @@ use microfat_stub_core::policy::{
     encode_hex_8, encode_hex_sha256, format_u64_decimal, is_noexec_mount_flags,
     is_unsafe_cache_mode_bits, trim_ascii_bytes,
 };
-use microfat_stub_core::protocols::{cache_dir_safe, CacheEntryCheck};
+use microfat_stub_core::protocols::{cache_dir_safe, cache_hash_verified, CacheEntryCheck};
 
 use crate::extract::{hash_fd_stream, DispatchVariant};
+use crate::fsverity::{
+    enable_fsverity, measure_fsverity, EnableVerityOutcome, MeasureVerityOutcome,
+};
 use crate::io::{
     bytes_to_cstr, fstat_fd, getenv_bytes, last_errno, random_bytes_8, CacheError, MappedFile,
     OwnedFd,
@@ -297,12 +300,128 @@ fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
     last_err
 }
 
-pub fn validate_cache_entry_at_fd(
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum CacheDigestCheck {
+    Verified { verity_absent_upgradeable: bool },
+    Corrupted(&'static str),
+}
+
+fn verify_cache_fd_digest_with<M, H>(
+    expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
+    mut measure_fn: M,
+    mut hash_fn: H,
+) -> CacheDigestCheck
+where
+    M: FnMut() -> MeasureVerityOutcome,
+    H: FnMut() -> Result<[u8; 32], &'static str>,
+{
+    let (
+        has_expected_verity,
+        verity_measured_ok,
+        verity_digest_matches,
+        verity_unsupported_or_absent,
+        verity_absent,
+        fail_msg,
+    ) = match expected_fsverity_sha256 {
+        Some(expected_verity) => match measure_fn() {
+            MeasureVerityOutcome::Digest(measured) => (
+                true,
+                true,
+                measured == *expected_verity,
+                false,
+                false,
+                "cached binary fs-verity digest mismatch",
+            ),
+            MeasureVerityOutcome::CorruptMetadata => (
+                true,
+                true,
+                false,
+                false,
+                false,
+                "cached binary fs-verity metadata invalid",
+            ),
+            MeasureVerityOutcome::Absent => (
+                true,
+                false,
+                false,
+                true,
+                true,
+                "cached binary SHA-256 checksum mismatch",
+            ),
+            MeasureVerityOutcome::Unsupported => (
+                true,
+                false,
+                false,
+                true,
+                false,
+                "cached binary SHA-256 checksum mismatch",
+            ),
+            MeasureVerityOutcome::Error(_) => (
+                true,
+                false,
+                false,
+                false,
+                false,
+                "cached binary fs-verity measurement failed",
+            ),
+        },
+        None => (
+            false,
+            false,
+            false,
+            false,
+            false,
+            "cached binary SHA-256 checksum mismatch",
+        ),
+    };
+
+    let linear_sha256_matches =
+        if !has_expected_verity || (!verity_measured_ok && verity_unsupported_or_absent) {
+            match hash_fn() {
+                Ok(actual_sha) => actual_sha == *expected_sha256,
+                Err(_) => return CacheDigestCheck::Corrupted("unable to hash cached binary"),
+            }
+        } else {
+            false
+        };
+
+    if cache_hash_verified(
+        has_expected_verity,
+        verity_measured_ok,
+        verity_digest_matches,
+        verity_unsupported_or_absent,
+        linear_sha256_matches,
+    ) {
+        CacheDigestCheck::Verified {
+            verity_absent_upgradeable: verity_absent,
+        }
+    } else {
+        CacheDigestCheck::Corrupted(fail_msg)
+    }
+}
+
+fn verify_cache_fd_digest(
+    fd: libc::c_int,
+    expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
+    expected_size: u64,
+) -> CacheDigestCheck {
+    verify_cache_fd_digest_with(
+        expected_sha256,
+        expected_fsverity_sha256,
+        || measure_fsverity(fd),
+        || hash_fd_stream(fd, expected_size),
+    )
+}
+
+pub fn validate_cache_entry_at_fd_detailed(
     dir_fd: libc::c_int,
     expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
     expected_size: u64,
     euid: libc::uid_t,
-) -> Result<Option<OwnedFd>, CacheError> {
+) -> Result<Option<(OwnedFd, bool)>, CacheError> {
     let Ok(expected_size_i64) = i64::try_from(expected_size) else {
         return Ok(None);
     };
@@ -356,8 +475,16 @@ pub fn validate_cache_entry_at_fd(
     if !owner_exec_set || !size_matches {
         return Ok(None);
     }
-    let Ok(actual_sha) = hash_fd_stream(entry_fd.as_raw_fd(), expected_size) else {
-        return Ok(None);
+    let (sha256_matches, verity_absent_upgradeable) = match verify_cache_fd_digest(
+        entry_fd.as_raw_fd(),
+        expected_sha256,
+        expected_fsverity_sha256,
+        expected_size,
+    ) {
+        CacheDigestCheck::Verified {
+            verity_absent_upgradeable,
+        } => (true, verity_absent_upgradeable),
+        CacheDigestCheck::Corrupted(_) => (false, false),
     };
     #[allow(clippy::unnecessary_cast)]
     let check = CacheEntryCheck {
@@ -372,12 +499,29 @@ pub fn validate_cache_entry_at_fd(
         ),
         owner_exec_set,
         size_matches,
-        sha256_matches: actual_sha == *expected_sha256,
+        sha256_matches,
     };
     if !check.exec_allowed() {
         return Ok(None);
     }
-    Ok(Some(entry_fd))
+    Ok(Some((entry_fd, verity_absent_upgradeable)))
+}
+
+pub fn validate_cache_entry_at_fd(
+    dir_fd: libc::c_int,
+    expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
+    expected_size: u64,
+    euid: libc::uid_t,
+) -> Result<Option<OwnedFd>, CacheError> {
+    validate_cache_entry_at_fd_detailed(
+        dir_fd,
+        expected_sha256,
+        expected_fsverity_sha256,
+        expected_size,
+        euid,
+    )
+    .map(|opt| opt.map(|(fd, _)| fd))
 }
 
 fn validate_cache_replacement_at(
@@ -525,6 +669,7 @@ fn cache_dir_candidates(euid: libc::uid_t) -> Result<(Vec<Vec<u8>>, bool), Cache
 
 pub fn try_warm_cache(
     expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
     expected_size: u64,
 ) -> Result<CacheOutcome, CacheError> {
     // SAFETY: `libc::geteuid` takes no pointers and cannot fail.
@@ -543,9 +688,13 @@ pub fn try_warm_cache(
                 continue;
             }
         };
-        if let Some(entry_fd) =
-            validate_cache_entry_at_fd(dir_fd.as_raw_fd(), expected_sha256, expected_size, euid)?
-        {
+        if let Some(entry_fd) = validate_cache_entry_at_fd(
+            dir_fd.as_raw_fd(),
+            expected_sha256,
+            expected_fsverity_sha256,
+            expected_size,
+            euid,
+        )? {
             return Ok(CacheOutcome::Hit(entry_fd));
         }
         if explicit {
@@ -558,6 +707,7 @@ pub fn try_warm_cache(
 pub fn inspect_cache_entry_at_fd(
     dir_fd: libc::c_int,
     expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
     expected_size: u64,
     euid: libc::uid_t,
 ) -> CacheVerifyStatus {
@@ -619,19 +769,18 @@ pub fn inspect_cache_entry_at_fd(
             msg: "cached binary size mismatch",
         };
     }
-    let Ok(actual_sha) = hash_fd_stream(entry_fd.as_raw_fd(), expected_size) else {
-        return CacheVerifyStatus::Corrupted {
+    match verify_cache_fd_digest(
+        entry_fd.as_raw_fd(),
+        expected_sha256,
+        expected_fsverity_sha256,
+        expected_size,
+    ) {
+        CacheDigestCheck::Verified { .. } => CacheVerifyStatus::Valid,
+        CacheDigestCheck::Corrupted(msg) => CacheVerifyStatus::Corrupted {
             already_cached: true,
-            msg: "unable to hash cached binary",
-        };
-    };
-    if actual_sha != *expected_sha256 {
-        return CacheVerifyStatus::Corrupted {
-            already_cached: true,
-            msg: "cached binary SHA-256 checksum mismatch",
-        };
+            msg,
+        },
     }
-    CacheVerifyStatus::Valid
 }
 
 pub fn resolve_existing_cache_dir_for_verify(
@@ -920,7 +1069,61 @@ fn stage_and_rename_in_dir_fd(
         });
     }
     let staged_st = fstat_fd(tmp_fd.as_raw_fd());
-    drop(tmp_fd);
+    if let Some(expected_verity) = variant.fsverity_sha256 {
+        let Some(staged_stat) = staged_st else {
+            return Err(CacheMaterializeError::Extract {
+                msg: "cannot fstat staged temp cache file for fs-verity",
+                errno: 0,
+            });
+        };
+        let ro_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let ro_raw = retry_eintr(|| {
+            // SAFETY: `dir_fd` is a validated open directory fd and `tmp_name` is NUL-terminated.
+            let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), ro_flags) };
+            if fd >= 0 {
+                Ok(fd)
+            } else {
+                Err(last_errno())
+            }
+        })
+        .map_err(|errno| CacheMaterializeError::Extract {
+            msg: "cannot reopen temp cache file read-only for fs-verity",
+            errno,
+        })?;
+        let ro_fd = OwnedFd::from_raw(ro_raw);
+        let Some(ro_st) = fstat_fd(ro_fd.as_raw_fd()) else {
+            return Err(CacheMaterializeError::Extract {
+                msg: "cannot fstat read-only temp cache file for fs-verity",
+                errno: 0,
+            });
+        };
+        validate_stat_metadata(&ro_st, euid, false).map_err(|e| {
+            CacheMaterializeError::Extract {
+                msg: e.msg(),
+                errno: e.errno(),
+            }
+        })?;
+        #[allow(clippy::unnecessary_cast)]
+        let same_staged = (ro_st.st_dev as u64) == (staged_stat.st_dev as u64)
+            && (ro_st.st_ino as u64) == (staged_stat.st_ino as u64);
+        if !same_staged {
+            return Err(CacheMaterializeError::Extract {
+                msg: "staged temp cache file inode changed before fs-verity",
+                errno: 0,
+            });
+        }
+        // Drop writable descriptor so kernel `i_writecount == 0` before `FS_IOC_ENABLE_VERITY`.
+        drop(tmp_fd);
+        match enable_fsverity(ro_fd.as_raw_fd(), &expected_verity) {
+            EnableVerityOutcome::Enabled | EnableVerityOutcome::FallbackUnsupported => {}
+            EnableVerityOutcome::Failed { msg, errno } => {
+                return Err(CacheMaterializeError::Extract { msg, errno });
+            }
+        }
+        drop(ro_fd);
+    } else {
+        drop(tmp_fd);
+    }
 
     if let Err(err) = retry_eintr(|| {
         // SAFETY: atomic POSIX publication within the same verified `dir_fd`.
@@ -966,7 +1169,13 @@ pub fn materialize_and_open_in_dir_fd(
     let _staged_st =
         stage_and_rename_in_dir_fd(dir_fd, euid, src_fd, mapped, variant, source, &mut name_buf)?;
 
-    match validate_cache_entry_at_fd(dir_fd, &variant.sha256, variant.uncompressed_size, euid) {
+    match validate_cache_entry_at_fd(
+        dir_fd,
+        &variant.sha256,
+        variant.fsverity_sha256.as_ref(),
+        variant.uncompressed_size,
+        euid,
+    ) {
         Ok(Some(fd)) => Ok(fd),
         Ok(None) => {
             // SAFETY: remove freshly published regular target whose post-publish verification failed.
@@ -1001,6 +1210,7 @@ pub fn materialize_nonexec_in_dir_fd(
         dir_fd,
         &name_buf,
         &variant.sha256,
+        variant.fsverity_sha256.as_ref(),
         variant.uncompressed_size,
         euid,
         staged_st,
@@ -1011,6 +1221,7 @@ fn verify_nonexec_published_entry(
     dir_fd: libc::c_int,
     name_buf: &[u8; 65],
     expected_sha256: &[u8; 32],
+    expected_fsverity_sha256: Option<&[u8; 32]>,
     expected_size: u64,
     euid: libc::uid_t,
     staged_st: Option<libc::stat>,
@@ -1095,8 +1306,15 @@ fn verify_nonexec_published_entry(
         return Ok(());
     }
 
-    let hash_ok = hash_fd_stream(entry_fd.as_raw_fd(), expected_size)
-        .is_ok_and(|actual| actual == *expected_sha256);
+    let hash_ok = matches!(
+        verify_cache_fd_digest(
+            entry_fd.as_raw_fd(),
+            expected_sha256,
+            expected_fsverity_sha256,
+            expected_size,
+        ),
+        CacheDigestCheck::Verified { .. }
+    );
     if !hash_ok {
         // SAFETY: remove own-UID safe regular target whose fallback checksum verification failed.
         unsafe {
@@ -1210,8 +1428,13 @@ mod tests {
         let Some(dir_fd) = open_secure_cache_dir(dir.as_os_str().as_bytes(), euid, false)? else {
             return Ok(CacheOutcome::Miss);
         };
-        match validate_cache_entry_at_fd(dir_fd.as_raw_fd(), expected_sha256, expected_size, euid)?
-        {
+        match validate_cache_entry_at_fd(
+            dir_fd.as_raw_fd(),
+            expected_sha256,
+            None,
+            expected_size,
+            euid,
+        )? {
             Some(fd) => Ok(CacheOutcome::Hit(fd)),
             None => Ok(CacheOutcome::Miss),
         }
@@ -1594,6 +1817,7 @@ mod tests {
             fixture.dir_fd.as_raw_fd(),
             &name_buf,
             &fixture.sha,
+            None,
             payload.len() as u64,
             euid,
             stale_staged,
@@ -1611,6 +1835,7 @@ mod tests {
             fixture.dir_fd.as_raw_fd(),
             &name_buf,
             &fixture.sha,
+            None,
             payload.len() as u64,
             euid,
             None,
@@ -1629,6 +1854,7 @@ mod tests {
             fixture.dir_fd.as_raw_fd(),
             &name_buf,
             &fixture.sha,
+            None,
             payload.len() as u64,
             euid,
             None,
@@ -1639,6 +1865,140 @@ mod tests {
             "unsafe mode target must not be unlinked"
         );
 
+        let _ = fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn verify_cache_fd_digest_enforces_o1_verity_and_no_fallback_on_mismatch() {
+        let sha = [0x11u8; 32];
+        let verity = [0x22u8; 32];
+        let other = [0x33u8; 32];
+
+        // 1. Verity hit skips linear hashing completely.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Digest(verity),
+                || panic!("linear hash must be skipped on O(1) verity hit"),
+            ),
+            CacheDigestCheck::Verified {
+                verity_absent_upgradeable: false
+            }
+        );
+
+        // 2. Verity digest mismatch fails closed WITHOUT linear fallback.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Digest(other),
+                || panic!("must not fall back to linear hash on verity mismatch"),
+            ),
+            CacheDigestCheck::Corrupted("cached binary fs-verity digest mismatch")
+        );
+
+        // 3. Corrupt verity metadata fails closed WITHOUT linear fallback.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::CorruptMetadata,
+                || panic!("must not fall back to linear hash on corrupt verity metadata"),
+            ),
+            CacheDigestCheck::Corrupted("cached binary fs-verity metadata invalid")
+        );
+
+        // 4. Hard ioctl error fails closed WITHOUT linear fallback.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Error(libc::EIO),
+                || panic!("must not fall back to linear hash on ioctl error"),
+            ),
+            CacheDigestCheck::Corrupted("cached binary fs-verity measurement failed")
+        );
+
+        // 5. ENODATA (Absent) falls back to linear hash and marks upgradeable when valid.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Absent,
+                || Ok(sha),
+            ),
+            CacheDigestCheck::Verified {
+                verity_absent_upgradeable: true
+            }
+        );
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Absent,
+                || Ok(other),
+            ),
+            CacheDigestCheck::Corrupted("cached binary SHA-256 checksum mismatch")
+        );
+
+        // 6. Unsupported mount falls back to linear hash and does not mark upgradeable.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                Some(&verity),
+                || MeasureVerityOutcome::Unsupported,
+                || Ok(sha),
+            ),
+            CacheDigestCheck::Verified {
+                verity_absent_upgradeable: false
+            }
+        );
+
+        // 7. None expected verity skips measure ioctl and uses linear hash.
+        assert_eq!(
+            verify_cache_fd_digest_with(
+                &sha,
+                None,
+                || panic!("measure must not be called when expected verity is None"),
+                || Ok(sha),
+            ),
+            CacheDigestCheck::Verified {
+                verity_absent_upgradeable: false
+            }
+        );
+    }
+
+    #[test]
+    fn materialize_with_fsverity_publishes_and_inspects_cleanly() {
+        let euid = unsafe { libc::geteuid() };
+        let payload = b"#!/bin/sh\necho microfat-fsverity-materialize\n";
+        let fixture = CacheV2Fixture::new("verity-mat", payload);
+        let verity = crate::fsverity::tests::compute_fsverity_sha256_for_test(payload);
+        let mut summary = fixture.summary();
+        summary.fsverity_sha256 = Some(verity);
+
+        let mat_fd = materialize_and_open_in_dir_fd(
+            fixture.dir_fd.as_raw_fd(),
+            euid,
+            fixture.src_fd.as_raw_fd(),
+            None,
+            &summary,
+            fixture.source(),
+        )
+        .expect("materialize with fs-verity fallback/enable must succeed");
+        drop(mat_fd);
+
+        assert_eq!(
+            inspect_cache_entry_at_fd(
+                fixture.dir_fd.as_raw_fd(),
+                &fixture.sha,
+                Some(&verity),
+                payload.len() as u64,
+                euid,
+            ),
+            CacheVerifyStatus::Valid
+        );
         let _ = fs::remove_dir_all(&fixture.dir);
     }
 }

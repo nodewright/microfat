@@ -87,7 +87,8 @@ func observeVariantWithOpener(
 	cacheDir string,
 	opener func(int, string) (int, error),
 ) VariantObservation {
-	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
+	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) ||
+		!format.ValidateChecksum(entry.FsVeritySHA256) || entry.UncompressedSize < 0 {
 		return invalidObserveVariant(entry)
 	}
 
@@ -116,7 +117,8 @@ func observeVariantAtFDWithOpener(
 	entry *format.VariantEntry,
 	opener func(int, string) (int, error),
 ) VariantObservation {
-	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) || entry.UncompressedSize < 0 {
+	if entry == nil || entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) ||
+		!format.ValidateChecksum(entry.FsVeritySHA256) || entry.UncompressedSize < 0 {
 		return invalidObserveVariant(entry)
 	}
 	if resolvedDir == "" || (requiresCacheDirFD && dirFD < 0 && opener == nil) {

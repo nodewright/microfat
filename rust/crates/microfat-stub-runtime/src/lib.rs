@@ -13,6 +13,7 @@ pub mod cgroup_linux;
 pub mod cpuid;
 pub mod env;
 pub mod extract;
+pub mod fsverity;
 pub mod io;
 pub mod launcher;
 pub mod memfd;

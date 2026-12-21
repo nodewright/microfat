@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nodewright/microfat/internal/format"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +28,8 @@ func TestVerifyCachedFDDoesNotAllocate(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, file.Close()) })
 	sum := sha256.Sum256(payload)
 	digest := hex.EncodeToString(sum[:])
+	veritySum := format.ComputeFsVeritySHA256(payload)
+	verityDigest := hex.EncodeToString(veritySum[:])
 	fd := int(file.Fd())
 	verified := true
 	allocations := testing.AllocsPerRun(runs, func() {
@@ -34,4 +37,15 @@ func TestVerifyCachedFDDoesNotAllocate(t *testing.T) {
 	})
 	require.True(t, verified)
 	require.Zero(t, allocations, "descriptor verification must keep scratch and digest buffers on the stack")
+
+	verityAllocs := testing.AllocsPerRun(runs, func() {
+		_, _, _, _ = measureFsVerityFD(fd)
+	})
+	require.Zero(t, verityAllocs, "fs-verity measure ioctl must keep digest buffer on the stack")
+
+	variantAllocs := testing.AllocsPerRun(runs, func() {
+		verified = verifyCachedVariantFD(fd, digest, verityDigest) && verified
+	})
+	require.True(t, verified)
+	require.Zero(t, variantAllocs, "verity-aware descriptor verification must not allocate")
 }
