@@ -6,6 +6,7 @@
 [![CodeQL](https://img.shields.io/github/actions/workflow/status/nodewright/microfat/codeql.yml?branch=main&logo=github&label=CodeQL)](https://github.com/nodewright/microfat/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nodewright/microfat/badge)](https://scorecard.dev/viewer/?uri=github.com/nodewright/microfat)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18488/badge)](https://www.bestpractices.dev/projects/18488)
+[![OpenSSF Baseline](https://www.bestpractices.dev/projects/18488/baseline)](https://www.bestpractices.dev/projects/18488/baseline-1)
 [![CodeFactor](https://www.codefactor.io/repository/github/nodewright/microfat/badge)](https://www.codefactor.io/repository/github/nodewright/microfat)
 [![codecov](https://codecov.io/gh/nodewright/microfat/branch/main/graph/badge.svg)](https://codecov.io/gh/nodewright/microfat/branch/main/graph/badge.svg)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
