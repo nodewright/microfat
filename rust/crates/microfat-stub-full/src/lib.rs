@@ -9,6 +9,7 @@ pub mod info;
 pub mod lifecycle;
 pub mod prewarm;
 pub mod trim;
+pub mod verify;
 
 #[cfg(test)]
 pub(crate) mod test_fixtures;
@@ -93,6 +94,7 @@ use microfat_stub_runtime::telemetry::{fatal, push_json_escaped, realtime_ns};
 
 const FLAG_HELP: &[u8] = b"--microfat:help";
 const FLAG_INFO: &[u8] = b"--microfat:info";
+const FLAG_VERIFY: &[u8] = b"--microfat:verify";
 const FLAG_PREWARM: &[u8] = b"--microfat:prewarm";
 const FLAG_TRIM: &[u8] = b"--microfat:trim";
 const FLAG_SPECIALIZE: &[u8] = b"--microfat:specialize";
@@ -467,6 +469,14 @@ fn handle_meta_dispatch(
             }
             exit_ok();
         }
+        if lifecycle::is_prefix_or_exact(arg1, FLAG_VERIFY) {
+            if let Err(e) =
+                verify::run_verify(exe_fd, mapped, index, None, Some(sel_err), arg1, rest_args)
+            {
+                emit_meta_error_and_exit(&e);
+            }
+            exit_ok();
+        }
         if !lifecycle::is_image_mutation(arg1) && arg1.starts_with(b"--microfat:") {
             emit_meta_error_and_exit(&join_strs(&[
                 "unrecognized microfat meta-command \"",
@@ -526,6 +536,14 @@ fn handle_meta_dispatch(
     if lifecycle::is_prefix_or_exact(arg1, FLAG_PREWARM) {
         let def_lvl = index.variant_level(sel_idx);
         if let Err(e) = prewarm::run_prewarm(exe_fd, mapped, index, Some(def_lvl), arg1, rest_args)
+        {
+            emit_meta_error_and_exit(&e);
+        }
+        exit_ok();
+    }
+    if lifecycle::is_prefix_or_exact(arg1, FLAG_VERIFY) {
+        if let Err(e) =
+            verify::run_verify(exe_fd, mapped, index, Some(sel_idx), None, arg1, rest_args)
         {
             emit_meta_error_and_exit(&e);
         }

@@ -11,7 +11,7 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## Scope & Terminology
 
-This specification defines runtime self-dispatch semantics across shared Go cache/memfd primitives ([`internal/cache`](../../internal/cache/cache_unix.go), [`internal/memfd`](../../internal/memfd/memfd_linux.go)) and production Rust launchers ([`rust/crates/microfat-stub-runtime/src/launcher.rs`](../../rust/crates/microfat-stub-runtime/src/launcher.rs), [`rust/crates/microfat-stub-minimal`](../../rust/crates/microfat-stub-minimal/src/main.rs), [`rust/crates/microfat-stub-full`](../../rust/crates/microfat-stub-full/src/main.rs)), covering security boundaries, `auto`/`memfd`/`cache` state transitions, `memfd` sealing, descriptor-bound cache verification, and minimal (default) vs full stub profiles.
+This specification defines runtime self-dispatch semantics across shared Go cache/memfd primitives ([`internal/cache`](../../internal/cache/cache_unix.go), [`internal/memfd`](../../internal/memfd/memfd_linux.go)) and production Rust launchers ([`rust/crates/microfat-stub-runtime/src/launcher.rs`](../../rust/crates/microfat-stub-runtime/src/launcher.rs), [`rust/crates/microfat-stub-minimal`](../../rust/crates/microfat-stub-minimal/src/main.rs), [`rust/crates/microfat-stub-full`](../../rust/crates/microfat-stub-full/src/main.rs)), covering security boundaries, `auto`/`memfd`/`cache` state transitions, `memfd` sealing, descriptor-bound cache verification, and minimal (default) vs full stub profiles (with full-stub `--microfat:verify` read-only container/payload self-verification specified in [`SPEC-0009`](SPEC-0009-cli-telemetry-and-diagnostics.md) `REQ-0009-11`).
 
 ## Normative Requirements
 

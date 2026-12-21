@@ -412,7 +412,7 @@ is separate from native hardware evidence.
 | Profile | Build Directive | Stub Binary Size | Supported Capabilities | Recommended Use Case |
 | :--- | :--- | :--- | :--- | :--- |
 | **Minimal Stub (Default)** | `task build` (`rust/crates/microfat-stub-minimal`) | `~217–225 KiB` (`230,160 B` `amd64`; `222,496 B` `arm64`) | Fast binary table decoding (Format v2 + v3), cache-first auto/sealed memfd dispatch, cgroup auto-tuning. Meta-commands rejected fail-closed. | Default profile (`--stub-profile=minimal`): production containers, microVMs, CLIs, general cloud services. |
-| **Standard Full Stub** | `task build` (`rust/crates/microfat-stub-full`) | `~285–302 KiB` (`309,504 B` `amd64`; `292,024 B` `arm64`) | Same verified runtime dispatch plus full interactive meta-commands (`--microfat:info`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:specialize`). | Opt-in (`--stub-profile=full`) standalone troubleshooting and on-host inspection/specialization. |
+| **Standard Full Stub** | `task build` (`rust/crates/microfat-stub-full`) | `~285–302 KiB` (`309,504 B` `amd64`; `292,024 B` `arm64`) | Same verified runtime dispatch plus full interactive meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:specialize`). | Opt-in (`--stub-profile=full`) standalone troubleshooting and on-host inspection/specialization. |
 
 ---
 
