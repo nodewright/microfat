@@ -1,6 +1,6 @@
 # NIST SSDF (SP 800-218 v1.1) Technical Self-Attestation
 
-This document records `microfat`'s technical self-attestation mapping against the **NIST Secure Software Development Framework (SSDF, SP 800-218 v1.1)** for the `v0.5.0` release baseline.
+This document records `microfat`'s technical self-attestation mapping against the **NIST Secure Software Development Framework (SSDF, SP 800-218 v1.1)** for the `v0.6.0` release baseline (extending the `v0.5.0` attestation baseline).
 
 > [!IMPORTANT]
 > **Evidentiary Scope**: This is a first-party **technical self-attestation** backed directly by verifiable open-source repository code, CI workflows, cryptographic release evidence, and formal verification artifacts. It is **not** a third-party CPA/C3PAO assessment or statutory federal procurement filing. `microfat` is currently a pre-`1.0.0` single-maintainer project shipping fixes forward from `main` on a best-effort basis while keeping the automated technical controls below; dedicated stable release branches and cherry-picked backports are planned upon reaching `v1.0.0` with user adoption.
@@ -56,4 +56,4 @@ This document records `microfat`'s technical self-attestation mapping against th
 
 ## 5. Attestation Maintenance
 
-This self-attestation is reviewed on every minor/major release (`v0.5.0`, `v0.6.0`, ...) or whenever items in [`docs/security-standards-compliance.md`](security-standards-compliance.md#6-maintenance--review-triggers) change.
+This self-attestation was reviewed for `v0.6.0` and is reviewed on every minor/major release (`v0.5.0`, `v0.6.0`, ...) or whenever items in [`docs/security-standards-compliance.md`](security-standards-compliance.md#6-maintenance--review-triggers) change.
