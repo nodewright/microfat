@@ -10,9 +10,11 @@ CHECK_DIR="$(mktemp -d "${ABS_BIN_DIR}/.demo-check-XXXXXX")"
 trap 'rm -rf "${CHECK_DIR}"' EXIT INT TERM HUP
 "${PACKED}" --microfat:info > /dev/null
 "${PACKED}" --microfat:info=json > /dev/null
+"${PACKED}" --microfat:verify > /dev/null
+"${PACKED}" --microfat:verify=all --json > /dev/null
 MICROFAT_CACHE_DIR="${CHECK_DIR}/cache" "${PACKED}" --microfat:prewarm > /dev/null
 "${PACKED}" "--microfat:optimize-to=${CHECK_DIR}/optimized" > /dev/null
 "${CHECK_DIR}/optimized" --help > /dev/null
 "${PACKED}" "--microfat:trim-to=${CHECK_DIR}/trimmed" > /dev/null
 "${CHECK_DIR}/trimmed" --microfat:info > /dev/null
-printf 'Finished demo info, prewarm, optimize and trim checks passed.\n'
+printf 'Finished demo info, verify, prewarm, optimize and trim checks passed.\n'

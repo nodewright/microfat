@@ -438,6 +438,7 @@ pub fn print_help(
     out.extend_from_slice(
         b"\nMeta-Commands:\n\
   --microfat:info [--json]     Print host CPU capabilities, cgroup auto-tuning limits, and variants\n\
+  --microfat:verify [--all] [--json]  Verify container trailer, index, dictionary, and payload integrity\n\
   --microfat:prewarm[=LVL] [--prune]  Pre-extract optimal (or all) variants into cache (and prune stale entries) and exit\n\
   --microfat:trim              Trim unused variants on disk, keeping launcher stub & cgroup auto-tuning\n\
   --microfat:trim-to PATH      Extract trimmed single-variant fat binary to a specific path\n\
