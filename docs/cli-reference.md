@@ -583,7 +583,7 @@ variants:
   Retains container resource auto-tuning, zero-allocation binary table decoding, in-RAM/cache dispatch, and environment controls such as
   `MICROFAT_FORCE_LEVEL`, `MICROFAT_EXEC_MODE`, and `MICROFAT_GC_PROFILE`, while explicitly rejecting interactive meta-commands (`--microfat:*`).
   Stub size depends on architecture and release profile; measure the selected artifact rather than assuming a fixed size limit.
-- **`full` Profile (`microfat-stub`)**: Opt-in static-musl `#![no_std]` Rust launcher that adds interactive runtime meta-commands (`--microfat:info`, `--microfat:optimize`,
+- **`full` Profile (`microfat-stub`)**: Opt-in static-musl `#![no_std]` Rust launcher that adds interactive runtime meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:optimize`,
   `--microfat:trim`, `--microfat:prewarm`, etc.), alongside identical container resource auto-tuning, zero-allocation binary table decoding, and in-RAM/cache dispatch.
 
 **Resolution & Conflict Contract**:
@@ -1010,33 +1010,74 @@ Every fat binary packaged with the `full` launcher stub (`--stub-profile=full`) 
 ./myapp --microfat:info=json
 ./myapp --microfat:info --json
 
-# 2. Prewarm variant into node cache and exit 0 (optionally pruning stale entries)
+# 2. Verify embedded container and payload integrity strictly read-only
+./myapp --microfat:verify
+./myapp --microfat:verify=all
+./myapp --microfat:verify --all
+./myapp --microfat:verify --json
+./myapp --microfat:verify=all,json
+
+# 3. Prewarm variant into node cache and exit 0 (optionally pruning stale entries)
 ./myapp --microfat:prewarm
 ./myapp --microfat:prewarm=all
 ./myapp --microfat:prewarm=verify
 ./myapp --microfat:prewarm --prune
 ./myapp --microfat:prewarm=all,prune
 
-# 3. In-place trim unneeded variants on disk
+# 4. In-place trim unneeded variants on disk
 ./myapp --microfat:trim
 ./myapp --microfat:specialize
 # With metadata policy options (strict default, strip, or break-hardlinks):
 ./myapp --microfat:trim --microfat:metadata-policy=strip --microfat:break-hardlinks
 
-# 4. Extract single-variant fat binary to a target file
+# 5. Extract single-variant fat binary to a target file
 ./myapp --microfat:trim-to /usr/local/bin/myapp
 ./myapp --microfat:specialize-to /usr/local/bin/myapp
 
-# 5. In-place permanently specialize to raw uncompressed native ELF
+# 6. In-place permanently specialize to raw uncompressed native ELF
 ./myapp --microfat:optimize
 ./myapp --microfat:optimize --microfat:metadata-policy=strip
 
-# 6. Extract raw uncompressed native ELF to a target file
+# 7. Extract raw uncompressed native ELF to a target file
 ./myapp --microfat:optimize-to /usr/local/bin/myapp
 
-# 7. Print launcher stub help message
+# 8. Print launcher stub help message
 ./myapp --microfat:help
 ```
+
+`--microfat:verify` performs strictly read-only, non-executing self-verification of the container: it
+runs the privilege gate, validates the 56-byte EOF trailer, verifies the metadata index SHA-256,
+verifies any embedded shared dictionary SHA-256 (even when targeted variants use `none` or `lz4`),
+and decompresses and SHA-256-verifies either the host-selected variant (default, `scope: "selected"`)
+or every embedded variant (`--all` / `=all`, `scope: "all"`) in memory without calling `execve`,
+`memfd_create`, or creating/modifying/inspecting cache directories or files on disk. Format v2
+`none` and Format v3 verification stream within single-block/buffer cgroup memory budgets; on
+Format v3 containers, `--all` / `=all` additionally verifies every unreferenced block in the block
+pool and reports container-wide failures under top-level `error` (while preserving per-variant
+`variants` results). All `--microfat:verify` forms accept `--json` / `-json` / `=json` (including
+combined `--microfat:verify=json`, `--microfat:verify=all,json`, and `--microfat:verify --all --json`),
+keep stdout human-readable when `MICROFAT_LOG=json` is set without `--json` (while formatting
+stderr `dispatch_error` telemetry as JSON), and ignore lifecycle transformation flags
+(`--microfat:break-hardlinks`, `--microfat:metadata-policy*`) while rejecting unknown flags,
+invalid `=` directives, `--`, or stray positional arguments fail-closed.
+
+When `--json` or `=json` is supplied and the trailer/index parses cleanly, stdout receives
+pretty-printed JSON:
+
+| Field | Meaning |
+| :--- | :--- |
+| `app_name` | Application name from the embedded metadata index. |
+| `valid` | `true` only when the optional dictionary, all targeted `variants`, and (for Format v3 `--all`) all unreferenced blocks pass verification. |
+| `container_format` | Container wire format (`"v2"` or `"v3"`). |
+| `stub_engine` | Launcher stub provenance (`"rust-full"`). |
+| `scope` | Verification scope (`"selected"` or `"all"`). |
+| `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version` | Format v3 container diagnostics (omitted when `0` or empty, e.g., on Format v2). |
+| `error` | Optional container-wide verification failure message (such as shared dictionary corruption or Format v3 unreferenced-block failure under `--all`); omitted when empty. |
+| `variants` | Array of verified variant records (`level`, `compressed_size`, `uncompressed_size`, `sha256`, `compression`, `valid`, and optional `error` when `valid` is `false`). |
+
+Exit codes for `--microfat:verify`:
+- `0`: Privilege check, trailer, index, optional dictionary, every targeted variant, and (for Format v3 `--all`) all unreferenced blocks passed verification.
+- `1`: Any failure (privilege refusal, invalid flags/arguments, host selection failure without `--all`, malformed trailer or index, dictionary SHA-256 mismatch, cgroup/window budget error, decompression/checksum failure, or unreferenced Format v3 block failure). When `--json` emits a dictionary, variant, or unreferenced-block failure object to stdout, the stub reports the error on stderr and still exits `1`.
 
 `info` reports the requested execution policy before application dispatch. Its JSON `exec_mode`
 is `auto`, `cache`, or `memfd`; `auto` lists separate prospective cache and memfd plans under
@@ -1056,9 +1097,11 @@ files (`age >= 5m`, `reason: "stale_staging"`). Text mode appends
 If pruning fails after materialization succeeds, completed prewarm results are emitted to stdout
 before exiting `1`.
 
-Help and info remain available when CPU compatibility or selection policy excludes every payload.
-JSON info then leaves `selected_variant` empty, reports `selection_error`, and omits prospective
-runtime candidates. Explicit `prewarm=all` or `prewarm=LEVEL` can stage payloads without a host-selected
+Help, `info`, and `--microfat:verify=all` / `--microfat:verify --all` remain available when CPU
+compatibility or selection policy excludes every payload. JSON `info` then leaves `selected_variant`
+empty, reports `selection_error`, and omits prospective runtime candidates; default
+`--microfat:verify` (without `--all`) fails closed with an actionable `--all` hint on selection
+failure. Explicit `prewarm=all` or `prewarm=LEVEL` can stage payloads without a host-selected
 variant; plain prewarm and host-selected transformations still require compatible selection.
 
 Each candidate separates computed tuning from `effective_environment`, which describes the

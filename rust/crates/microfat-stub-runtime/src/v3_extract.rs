@@ -9,10 +9,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use microfat_stub_core::cgroup::{
-    admit_v3_decode_workers, compute_v3_worker_cpu_cap, parse_v3_workers_override,
-    zstd_decoder_memory, DEFAULT_MIN_HEADROOM_BYTES, DEFAULT_ZSTD_MAX_DECODER_MEMORY,
-    DEFAULT_ZSTD_MAX_WINDOW, DEFAULT_ZSTD_OVERHEAD_BYTES, UNLIMITED_CGROUP_V1_THRESHOLD,
-    V3_WORKER_STACK_BYTES,
+    admit_v3_decode_workers, compute_v3_worker_cpu_cap, extraction_memory,
+    parse_v3_workers_override, zstd_decoder_memory, DEFAULT_MIN_HEADROOM_BYTES,
+    DEFAULT_ZSTD_MAX_DECODER_MEMORY, DEFAULT_ZSTD_MAX_WINDOW, DEFAULT_ZSTD_OVERHEAD_BYTES,
+    UNLIMITED_CGROUP_V1_THRESHOLD, V3_WORKER_STACK_BYTES,
 };
 use microfat_stub_core::codec_bounds::{
     compute_extraction_zstd_max_window, LZ4_DECODER_ALLOWANCE, MAX_ZSTD_WINDOW, MIN_ZSTD_WINDOW,
@@ -20,8 +20,8 @@ use microfat_stub_core::codec_bounds::{
 use microfat_stub_core::elffilter::{transform_arm64, transform_x86_64};
 use microfat_stub_core::format::{DictMeta, SelectedVariant};
 use microfat_stub_core::format_v3::{
-    V3BlockCodec, V3BlockMeta, V3DictMeta, V3Extent, V3ValidatedIndex, V3_MACHINE_AARCH64,
-    V3_MACHINE_X86_64, V3_MAX_BLOCK_RAW_SIZE,
+    V3BlockCodec, V3BlockMeta, V3DictMeta, V3Extent, V3ParsedIndex, V3SelectedVariant,
+    V3ValidatedIndex, V3_MACHINE_AARCH64, V3_MACHINE_X86_64, V3_MAX_BLOCK_RAW_SIZE,
 };
 use zrip_decode::DecompressContext as ZstdDecompressContext;
 
@@ -227,6 +227,292 @@ pub fn plan_v3_extraction(
     )
 }
 
+struct V3BlockScan {
+    unique_blocks: usize,
+    max_block_raw_size: usize,
+    uses_zstd: bool,
+    uses_lz4: bool,
+    has_inspected_zstd_win: bool,
+    has_uninspected_zstd: bool,
+    max_inspected_win: u64,
+}
+
+impl V3BlockScan {
+    const fn new() -> Self {
+        Self {
+            unique_blocks: 0,
+            max_block_raw_size: 0,
+            uses_zstd: false,
+            uses_lz4: false,
+            has_inspected_zstd_win: false,
+            has_uninspected_zstd: false,
+            max_inspected_win: 0,
+        }
+    }
+
+    fn inspect_block(
+        &mut self,
+        self_fd: libc::c_int,
+        mapped: Option<&MappedFile>,
+        meta: &V3BlockMeta,
+    ) -> Result<(), &'static str> {
+        self.unique_blocks += 1;
+        self.max_block_raw_size = cmp::max(self.max_block_raw_size, meta.raw_size as usize);
+        match meta.codec {
+            V3BlockCodec::None => {}
+            V3BlockCodec::Lz4 => {
+                self.uses_lz4 = true;
+            }
+            V3BlockCodec::Zstd => {
+                self.uses_zstd = true;
+                match inspect_zstd_frame_window_at(
+                    self_fd,
+                    mapped,
+                    meta.offset,
+                    u64::from(meta.compressed_size),
+                )? {
+                    Some(w) => {
+                        self.has_inspected_zstd_win = true;
+                        self.max_inspected_win = cmp::max(self.max_inspected_win, w);
+                    }
+                    None => {
+                        self.has_uninspected_zstd = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    const fn inspected_win(&self) -> Option<u64> {
+        if self.uses_zstd && self.has_inspected_zstd_win && !self.has_uninspected_zstd {
+            Some(self.max_inspected_win)
+        } else {
+            None
+        }
+    }
+}
+
+fn scan_v3_variant_blocks(
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+) -> Result<V3BlockScan, &'static str> {
+    let word_count = (index.block_count as usize).div_ceil(64);
+    let mut seen = vec![0u64; word_count];
+    let mut scan = V3BlockScan::new();
+    for ext_res in index.selected.extents(index.header.machine) {
+        let ext = ext_res.map_err(|_| "invalid Format v3 extent descriptor")?;
+        let blk_idx = ext.block_idx as usize;
+        if blk_idx >= index.block_count as usize {
+            return Err("Format v3 block index out of range");
+        }
+        let word = blk_idx / 64;
+        let bit = 1u64 << (blk_idx % 64);
+        if (seen[word] & bit) != 0 {
+            continue;
+        }
+        seen[word] |= bit;
+        let meta = index
+            .block_meta(ext.block_idx)
+            .ok_or("invalid Format v3 block metadata")?;
+        scan.inspect_block(self_fd, mapped, &meta)?;
+    }
+    if scan.unique_blocks == 0
+        || scan.max_block_raw_size == 0
+        || (scan.max_block_raw_size as u64) > V3_MAX_BLOCK_RAW_SIZE
+    {
+        return Err("Format v3 variant contains empty or oversized block budget");
+    }
+    Ok(scan)
+}
+
+fn plan_v3_streaming_verification_from_scan(
+    limits: Option<CgroupLimits>,
+    dict_i64: i64,
+    scan: &V3BlockScan,
+) -> Result<V3ExtractionPlan, &'static str> {
+    if scan.unique_blocks == 0
+        || scan.max_block_raw_size == 0
+        || (scan.max_block_raw_size as u64) > V3_MAX_BLOCK_RAW_SIZE
+    {
+        return Err("Format v3 variant contains empty or oversized block budget");
+    }
+
+    let finite_ceiling = limits
+        .and_then(|l| l.extraction_ceiling(false))
+        .filter(|&c| c < UNLIMITED_CGROUP_V1_THRESHOLD);
+    let retained_after_headroom =
+        finite_ceiling.map(|c| c.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES));
+    let lz4_worker_mem = if scan.uses_lz4 {
+        LZ4_DECODER_ALLOWANCE
+    } else {
+        0
+    };
+    let block_raw_i64 = scan.max_block_raw_size as i64;
+    let fixed_overhead = block_raw_i64.saturating_add(lz4_worker_mem);
+    let inspected_win = scan.inspected_win();
+
+    let (zstd_max_window, zstd_worker_mem) = if !scan.uses_zstd {
+        (MAX_ZSTD_WINDOW, 0i64)
+    } else {
+        let retained_for_zstd = retained_after_headroom.map(|r| r.saturating_sub(fixed_overhead));
+        let bounded_win = match compute_extraction_zstd_max_window(
+            inspected_win,
+            retained_for_zstd,
+            block_raw_i64,
+            dict_i64,
+            0,
+        ) {
+            Ok(w) => {
+                if inspected_win.is_none() && finite_ceiling.is_none() {
+                    let block_bound =
+                        cmp::max(scan.max_inspected_win, scan.max_block_raw_size as u64)
+                            .min(V3_MAX_BLOCK_RAW_SIZE);
+                    cmp::min(w, block_bound).max(MIN_ZSTD_WINDOW)
+                } else {
+                    w
+                }
+            }
+            Err(_) => {
+                return Err(if inspected_win.is_some() {
+                    "zstd frame window exceeds maximum allowed size"
+                } else {
+                    "estimated extraction memory exceeds cgroup ceiling"
+                });
+            }
+        };
+        let win_i64 = i64::try_from(bounded_win.max(MIN_ZSTD_WINDOW))
+            .map_err(|_| "zstd frame window exceeds maximum allowed size")?;
+        let mem = zstd_decoder_memory(
+            win_i64,
+            DEFAULT_ZSTD_MAX_WINDOW,
+            DEFAULT_ZSTD_OVERHEAD_BYTES,
+            DEFAULT_ZSTD_MAX_DECODER_MEMORY,
+        )
+        .ok_or("zstd frame window exceeds maximum allowed size")?;
+        (bounded_win, mem)
+    };
+
+    let total = extraction_memory(
+        block_raw_i64,
+        dict_i64,
+        zstd_worker_mem.saturating_add(lz4_worker_mem),
+        DEFAULT_MIN_HEADROOM_BYTES,
+    )
+    .ok_or("extraction memory budget overflow")?;
+    if let Some(ceiling) = finite_ceiling {
+        if total > ceiling {
+            return Err("estimated extraction memory exceeds cgroup ceiling");
+        }
+    }
+
+    Ok(V3ExtractionPlan {
+        zstd_max_window,
+        max_block_raw_size: scan.max_block_raw_size,
+        workers: 1,
+        unique_blocks: scan.unique_blocks,
+    })
+}
+
+pub fn plan_v3_streaming_verification(
+    limits: Option<CgroupLimits>,
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+) -> Result<V3ExtractionPlan, &'static str> {
+    let dict_i64 = match index.dict {
+        Some(d) => i64::from(d.size),
+        None => 0,
+    };
+    let scan = scan_v3_variant_blocks(self_fd, mapped, index)?;
+    plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan)
+}
+
+pub fn verify_v3_unreferenced_blocks(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    parsed: &V3ParsedIndex<'_>,
+    variants: &[V3SelectedVariant<'_>],
+    dict_bytes: Option<&[u8]>,
+    limits: Option<CgroupLimits>,
+) -> Result<(), (u32, &'static str)> {
+    let block_count = parsed.block_count as usize;
+    if block_count == 0 {
+        return Ok(());
+    }
+    let word_count = block_count.div_ceil(64);
+    let mut referenced = vec![0u64; word_count];
+    for v in variants {
+        for ext in v.extents(parsed.header.machine).flatten() {
+            let idx = ext.block_idx as usize;
+            if idx < block_count {
+                referenced[idx / 64] |= 1u64 << (idx % 64);
+            }
+        }
+    }
+
+    let mut scan = V3BlockScan::new();
+    let mut first_unref: Option<u32> = None;
+    for blk_idx in 0..parsed.block_count {
+        let idx = blk_idx as usize;
+        if (referenced[idx / 64] & (1u64 << (idx % 64))) != 0 {
+            continue;
+        }
+        if first_unref.is_none() {
+            first_unref = Some(blk_idx);
+        }
+        let meta = parsed
+            .block_meta(blk_idx)
+            .ok_or((blk_idx, "invalid Format v3 block metadata"))?;
+        scan.inspect_block(src_fd, mapped, &meta)
+            .map_err(|e| (blk_idx, e))?;
+    }
+
+    let Some(first_idx) = first_unref else {
+        return Ok(());
+    };
+
+    let dict_i64 = match parsed.dict {
+        Some(d) => i64::from(d.size),
+        None => 0,
+    };
+    let plan = plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan)
+        .map_err(|e| (first_idx, e))?;
+
+    let mapped_slice = mapped.map(MappedFile::as_slice);
+    let mut raw_buf: Vec<u8> = vec![0u8; plan.max_block_raw_size];
+    let mut comp_buf: Vec<u8> = Vec::new();
+    let mut zstd_ctx: Option<ZstdDecompressContext> = None;
+
+    for blk_idx in 0..parsed.block_count {
+        let idx = blk_idx as usize;
+        if (referenced[idx / 64] & (1u64 << (idx % 64))) != 0 {
+            continue;
+        }
+        let meta = parsed
+            .block_meta(blk_idx)
+            .ok_or((blk_idx, "invalid Format v3 block metadata"))?;
+        let raw_len = meta.raw_size as usize;
+        if raw_len == 0 || raw_len > raw_buf.len() {
+            return Err((blk_idx, "Format v3 block exceeds planned buffer size"));
+        }
+        let src_slice = read_compressed_block(src_fd, mapped_slice, &meta, &mut comp_buf)
+            .map_err(|e| (blk_idx, e))?;
+        decode_verified_block(
+            &meta,
+            src_slice,
+            &mut raw_buf[..raw_len],
+            dict_bytes,
+            plan.zstd_max_window,
+            &mut zstd_ctx,
+        )
+        .map_err(|e| (blk_idx, e))?;
+    }
+
+    Ok(())
+}
+
 pub fn plan_v3_extraction_with_options(
     limits: Option<CgroupLimits>,
     self_fd: libc::c_int,
@@ -243,66 +529,12 @@ pub fn plan_v3_extraction_with_options(
         None => 0,
     };
 
-    let word_count = (index.block_count as usize).div_ceil(64);
-    let mut seen = vec![0u64; word_count];
-    let mut unique_blocks = 0usize;
-    let mut max_block_raw_size = 0usize;
-    let mut uses_zstd = false;
-    let mut uses_lz4 = false;
-    let mut has_inspected_zstd_win = false;
-    let mut has_uninspected_zstd = false;
-    let mut max_inspected_win = 0u64;
-
-    for ext_res in index.selected.extents(index.header.machine) {
-        let ext = ext_res.map_err(|_| "invalid Format v3 extent descriptor")?;
-        let blk_idx = ext.block_idx as usize;
-        if blk_idx >= index.block_count as usize {
-            return Err("Format v3 block index out of range");
-        }
-        let word = blk_idx / 64;
-        let bit = 1u64 << (blk_idx % 64);
-        if (seen[word] & bit) != 0 {
-            continue;
-        }
-        seen[word] |= bit;
-
-        let meta = index
-            .block_meta(ext.block_idx)
-            .ok_or("invalid Format v3 block metadata")?;
-        unique_blocks += 1;
-        max_block_raw_size = cmp::max(max_block_raw_size, meta.raw_size as usize);
-
-        match meta.codec {
-            V3BlockCodec::None => {}
-            V3BlockCodec::Lz4 => {
-                uses_lz4 = true;
-            }
-            V3BlockCodec::Zstd => {
-                uses_zstd = true;
-                match inspect_zstd_frame_window_at(
-                    self_fd,
-                    mapped,
-                    meta.offset,
-                    u64::from(meta.compressed_size),
-                )? {
-                    Some(w) => {
-                        has_inspected_zstd_win = true;
-                        max_inspected_win = cmp::max(max_inspected_win, w);
-                    }
-                    None => {
-                        has_uninspected_zstd = true;
-                    }
-                }
-            }
-        }
-    }
-
-    if unique_blocks == 0
-        || max_block_raw_size == 0
-        || (max_block_raw_size as u64) > V3_MAX_BLOCK_RAW_SIZE
-    {
-        return Err("Format v3 variant contains empty or oversized block budget");
-    }
+    let scan = scan_v3_variant_blocks(self_fd, mapped, index)?;
+    let unique_blocks = scan.unique_blocks;
+    let max_block_raw_size = scan.max_block_raw_size;
+    let uses_zstd = scan.uses_zstd;
+    let uses_lz4 = scan.uses_lz4;
+    let max_inspected_win = scan.max_inspected_win;
 
     let ceiling_opt = limits.and_then(|l| l.extraction_ceiling(for_memfd));
     let finite_ceiling = ceiling_opt.filter(|&c| c < UNLIMITED_CGROUP_V1_THRESHOLD);
@@ -318,11 +550,7 @@ pub fn plan_v3_extraction_with_options(
     };
     let cpu_cap = parse_v3_workers_override(workers_override_raw).unwrap_or(auto_cpu_cap);
 
-    let inspected_win = if uses_zstd && has_inspected_zstd_win && !has_uninspected_zstd {
-        Some(max_inspected_win)
-    } else {
-        None
-    };
+    let inspected_win = scan.inspected_win();
 
     let v3_fits_ceiling = |ceiling: i64| -> bool {
         let zstd_mem = if !uses_zstd {

@@ -18,6 +18,7 @@ import (
 
 const (
 	rustFullFlagHelp            = "--microfat:help"
+	rustFullFlagVerify          = "--microfat:verify"
 	rustFullFlagSpecialize      = "--microfat:specialize"
 	rustFullFlagTrimTo          = "--microfat:trim-to"
 	rustFullFlagSpecializeTo    = "--microfat:specialize-to"
@@ -65,7 +66,7 @@ func TestRustStubFullMetaRoutingAndSelectionFailure(t *testing.T) {
 	t.Run("ForwardArgsAndIgnoreInvalidLifecycleOnNonMutatingMeta", func(t *testing.T) {
 		t.Parallel()
 		// Non-mutating meta-commands ignore lifecycle options and never run payload.
-		for _, meta := range []string{rustFullFlagHelp, rustStubInfoFlag, rustStubPrewarmFlag} {
+		for _, meta := range []string{rustFullFlagHelp, rustStubInfoFlag, rustStubPrewarmFlag, rustFullFlagVerify} {
 			env := stubInfoProcessEnvironment(t.TempDir(), "MICROFAT_CACHE_DIR="+t.TempDir())
 			out, errOut, code, err := executeFatBinary(t, fatV2, env, meta, rustFullInvalidPolicyFlag, rustFullFlagBreakLinks)
 			require.NoError(t, err, errOut)
@@ -79,7 +80,7 @@ func TestRustStubFullMetaRoutingAndSelectionFailure(t *testing.T) {
 			[]string{envBaselineAMD64, "GOARM64=" + manifestARM64Base}))
 		echoFat := packRustStubVariantsWithVersion(t, fullStub, currentHostArch, t.TempDir(),
 			"argv-echo-v3.fat", false, "", "3", map[string]string{rustStubBaseLevel(): echoPayload})
-		forwardedArgs := []string{"payload-arg", rustFullInvalidPolicyFlag, rustFullFlagHelp, rustStubTrimFlag}
+		forwardedArgs := []string{"payload-arg", rustFullInvalidPolicyFlag, rustFullFlagHelp, rustStubTrimFlag, rustFullFlagVerify}
 		fwdOut, fwdErr, fwdCode, fwdExecErr := executeFatBinary(
 			t, echoFat, stubInfoProcessEnvironment(t.TempDir()), forwardedArgs...,
 		)
@@ -139,6 +140,29 @@ func TestRustStubFullMetaRoutingAndSelectionFailure(t *testing.T) {
 					_, statErr := os.Stat(r.CachedPath)
 					require.NoError(t, statErr)
 				}
+
+				// Verify without --all fails closed on selection failure with --all hint.
+				verDefOut, verDefErr, verDefCode, verDefExecErr := executeFatBinary(t, tc.fatPath, failEnv, rustFullFlagVerify)
+				require.Error(t, verDefExecErr)
+				require.NotEqual(t, defaultExitCode, verDefCode)
+				require.NotContains(t, verDefOut, rustStubPayloadTag)
+				require.Contains(t, verDefErr, "--all")
+
+				// Verify=all,json succeeds and verifies all embedded variants despite selection failure.
+				verAllOut, verAllErr, verAllCode, err := executeFatBinary(
+					t, tc.fatPath, failEnv, rustFullFlagVerify+"=all,json",
+				)
+				require.NoError(t, err, verAllErr)
+				require.Equal(t, defaultExitCode, verAllCode)
+				verReport := unmarshalVerifyJSON(t, verAllOut)
+				require.True(t, verReport.Valid)
+				require.Equal(t, tc.format, verReport.ContainerFormat)
+				require.Equal(t, "all", verReport.Scope)
+				require.GreaterOrEqual(t, len(verReport.Variants), rustFullSingleVariantLen)
+				for _, v := range verReport.Variants {
+					require.True(t, v.Valid)
+					require.Empty(t, v.Error)
+				}
 			})
 		}
 	})
@@ -167,6 +191,11 @@ func TestRustStubFullMetaRoutingAndSelectionFailure(t *testing.T) {
 					{rustStubPrewarmFlag, "--bogus"},
 					{rustStubPrewarmFlag + "=all", "--"},
 					{rustStubPrewarmFlag + "=all", "stray"},
+					{rustFullFlagVerify + "="},
+					{rustFullFlagVerify + "=bogus"},
+					{rustFullFlagVerify, "--bogus"},
+					{rustFullFlagVerify, "--"},
+					{rustFullFlagVerify, "stray"},
 				}
 				for _, modeEnv := range [][]string{
 					stubInfoProcessEnvironment(t.TempDir(), "MICROFAT_CACHE_DIR="+t.TempDir()),
@@ -613,6 +642,20 @@ func TestRustStubFullQEMUAarch64(t *testing.T) {
 	verifyTelem := unmarshalPrewarmJSON(t, verifyOut)
 	for _, r := range verifyTelem.Results {
 		require.Equal(t, format.PrewarmStatusValid, r.Status)
+	}
+
+	selfVerifyOut, selfVerifyErr, selfVerifyCode, err := runQemuCommand(t, qemuBin, fatV3, nil, rustFullFlagVerify+"=all,json")
+	require.NoError(t, err, selfVerifyErr)
+	require.Equal(t, defaultExitCode, selfVerifyCode)
+	selfVerifyReport := unmarshalVerifyJSON(t, selfVerifyOut)
+	require.True(t, selfVerifyReport.Valid)
+	require.Equal(t, "v3", selfVerifyReport.ContainerFormat)
+	require.Equal(t, format.StubEngineRustFull, selfVerifyReport.StubEngine)
+	require.Equal(t, "all", selfVerifyReport.Scope)
+	require.Len(t, selfVerifyReport.Variants, len(variants))
+	for _, v := range selfVerifyReport.Variants {
+		require.True(t, v.Valid)
+		require.Equal(t, digests[v.Level], v.SHA256)
 	}
 
 	trimmedARM64 := filepath.Join(t.TempDir(), "arm64-trimmed.fat")
