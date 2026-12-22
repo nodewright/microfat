@@ -1230,6 +1230,44 @@ func PrewarmBinaryWithIndex(
 		defer func() { _ = cache.CloseFD(dirFD) }()
 	}
 
+	return prewarmSelectedAtFD(r, idx, selected, dictBytes, dirFD, cleanDir)
+}
+
+// PrewarmBinaryAtFDWithIndex checks admission against an already-verified index, deduplicates identical
+// variant digests within the invocation, and materializes entries into an already-validated cache dirFD.
+func PrewarmBinaryAtFDWithIndex(
+	r io.ReaderAt,
+	idx *format.Index,
+	targetLevels []string,
+	dirFD int,
+	cleanDir string,
+	opts PrewarmOptions,
+) ([]format.PrewarmResult, error) {
+	if r == nil {
+		return nil, errors.New("nil binary reader")
+	}
+	selected, _, err := selectPrewarmVariants(idx, targetLevels, opts)
+	if err != nil {
+		return nil, err
+	}
+	dictBytes, err := readVerifiedDictionary(r, idx)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(cleanDir) == "" {
+		return nil, fmt.Errorf("%w: invalid empty cache directory path", format.ErrCacheWrite)
+	}
+	return prewarmSelectedAtFD(r, idx, selected, dictBytes, dirFD, filepath.Clean(cleanDir))
+}
+
+func prewarmSelectedAtFD(
+	r io.ReaderAt,
+	idx *format.Index,
+	selected []format.VariantEntry,
+	dictBytes []byte,
+	dirFD int,
+	cleanDir string,
+) ([]format.PrewarmResult, error) {
 	results := make([]format.PrewarmResult, 0, len(selected))
 	seenDigests := make(map[verifyCacheDigestKey]string, len(selected))
 	for _, entry := range selected {

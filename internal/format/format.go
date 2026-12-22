@@ -108,9 +108,11 @@ const (
 	ExecModeCache = "cache"
 
 	// Telemetry event types.
-	EventDispatch = "dispatch"
-	EventError    = "dispatch_error"
-	EventPrewarm  = "prewarm"
+	EventDispatch    = "dispatch"
+	EventError       = "dispatch_error"
+	EventPrewarm     = "prewarm"
+	EventCacheStatus = "cache_status"
+	EventCacheGC     = "cache_gc"
 
 	// File permissions.
 	PrivateCacheDirMode = 0o700
@@ -357,6 +359,7 @@ type PrewarmTelemetry struct {
 	AppName           string          `json:"app_name,omitempty"`
 	CacheDir          string          `json:"cache_dir"`
 	Results           []PrewarmResult `json:"results"`
+	Prune             *CacheGCReport  `json:"prune,omitempty"`
 }
 
 // BinaryInfo represents the structured JSON output for launcher inspection.

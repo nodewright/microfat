@@ -28,6 +28,7 @@ const (
 	testOSLinux            = "linux"
 	testArchAMD64          = "amd64"
 	testLevelV80           = "v8.0"
+	testLevelMissing       = "v99"
 	testCompressionZstd    = "zstd"
 	testCompressionFastest = "fastest"
 	testValidSHA256        = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
@@ -210,7 +211,7 @@ func TestTrimBinary(t *testing.T) {
 
 	// 3. Error case: trim to non-existent variant
 	var dummy bytes.Buffer
-	_, err = TrimBinary(fatFile, stat.Size(), "v99", &dummy)
+	_, err = TrimBinary(fatFile, stat.Size(), testLevelMissing, &dummy)
 	if err == nil {
 		t.Errorf("expected error trimming non-existent variant")
 	}
@@ -1044,7 +1045,7 @@ func TestVerifyCacheVariantAndBinary(t *testing.T) {
 	}
 
 	// 6. VerifyCacheBinary with specific nonexistent variant level
-	_, _, err = VerifyCacheBinary(f, stat.Size(), []string{"v99"}, cacheDir)
+	_, _, err = VerifyCacheBinary(f, stat.Size(), []string{testLevelMissing}, cacheDir)
 	assert.Error(t, err, "expected error for nonexistent variant level v99")
 
 	// 7. VerifyCacheBinary with empty cacheDir (uses resolved default)
@@ -2369,7 +2370,7 @@ func TestValidateOptions_NormalizedVariantsAndTiers(t *testing.T) {
 			TargetArch:        testArchAMD64,
 			SkipELFValidation: true,
 			Variants: map[string]string{
-				"v99": varPath,
+				testLevelMissing: varPath,
 			},
 		}
 		err := validateOptions(&opts)
@@ -2497,7 +2498,7 @@ func TestValidateOptions_NormalizedVariantsAndTiers(t *testing.T) {
 				"v1": varPath,
 			},
 			VariantCompression: map[string]VariantCompressionOptions{
-				"v99": {Compression: testCompressionZstd},
+				testLevelMissing: {Compression: testCompressionZstd},
 			},
 		}
 		err := validateOptions(&opts)

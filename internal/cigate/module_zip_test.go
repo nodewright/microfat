@@ -29,9 +29,11 @@ func TestRootModuleZipSizeAndExclusions(t *testing.T) {
 	nestedModDirs := make(map[string]bool)
 	for _, nestedMod := range []string{
 		"benchmarks/testdata/go.mod",
+		"docs/go.mod",
 		"docs/benchmarks/go.mod",
 		"docs/research/go.mod",
 		"experiments/research47/evidence/go.mod",
+		"formal/go.mod",
 		"site/go.mod",
 	} {
 		raw, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(nestedMod)))
@@ -93,9 +95,11 @@ func TestRootModuleZipSizeAndExclusions(t *testing.T) {
 
 	for rel := range included {
 		assert.False(t, strings.HasPrefix(rel, "benchmarks/testdata/"), "excluded archive leaked: %s", rel)
+		assert.False(t, strings.HasPrefix(rel, "docs/"), "excluded docs archive leaked: %s", rel)
 		assert.False(t, strings.HasPrefix(rel, "docs/benchmarks/"), "excluded docs archive leaked: %s", rel)
 		assert.False(t, strings.HasPrefix(rel, "docs/research/"), "excluded docs research archive leaked: %s", rel)
 		assert.False(t, strings.HasPrefix(rel, "experiments/research47/evidence/"), "excluded research47 archive leaked: %s", rel)
+		assert.False(t, strings.HasPrefix(rel, "formal/"), "excluded formal verification archive leaked: %s", rel)
 		assert.False(t, strings.HasPrefix(rel, "site/"), "excluded site archive leaked: %s", rel)
 	}
 }

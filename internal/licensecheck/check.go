@@ -27,9 +27,11 @@ var RepositoryModuleRoots = []string{
 // IsolatedModuleRoots lists Go module boundary directories that must hold zero external dependencies.
 var IsolatedModuleRoots = []string{
 	"benchmarks/testdata",
+	"docs",
 	"docs/benchmarks",
 	"docs/research",
 	"experiments/research47/evidence",
+	"formal",
 	"site",
 }
 

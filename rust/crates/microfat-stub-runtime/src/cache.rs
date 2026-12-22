@@ -5,8 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use microfat_stub_core::policy::{
-    encode_hex_8, encode_hex_sha256, format_u64_decimal, is_noexec_mount_flags,
-    is_unsafe_cache_mode_bits, trim_ascii_bytes,
+    encode_hex_8, encode_hex_sha256, format_u64_decimal, is_hex_digest_64, is_noexec_mount_flags,
+    is_prune_eligible_name, is_unsafe_cache_mode_bits, trim_ascii_bytes,
 };
 use microfat_stub_core::protocols::{cache_dir_safe, cache_hash_verified, CacheEntryCheck};
 
@@ -15,8 +15,8 @@ use crate::fsverity::{
     enable_fsverity, measure_fsverity, EnableVerityOutcome, MeasureVerityOutcome,
 };
 use crate::io::{
-    bytes_to_cstr, fstat_fd, getenv_bytes, last_errno, random_bytes_8, CacheError, MappedFile,
-    OwnedFd,
+    bytes_to_cstr, clear_errno, fstat_fd, getenv_bytes, last_errno, random_bytes_8, CacheError,
+    MappedFile, OwnedFd,
 };
 use crate::v3_extract::{extract_source_to_fd_with_mmap, ExtractionSource};
 
@@ -1328,6 +1328,268 @@ fn verify_nonexec_published_entry(
     Ok(())
 }
 
+pub const STALE_STAGING_GRACE_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PrunedEntry {
+    pub name: Vec<u8>,
+    pub kind: &'static str,
+    pub size_bytes: u64,
+    pub mtime_unix_nano: i64,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CachePruneReport {
+    pub kept_digests: Vec<[u8; 64]>,
+    pub kept_count: u64,
+    pub kept_bytes: u64,
+    pub removed_count: u64,
+    pub reclaimed_bytes: u64,
+    pub remaining_count: u64,
+    pub remaining_bytes: u64,
+    pub skipped_unsafe_count: u64,
+    pub skipped_other_count: u64,
+    pub removed: Vec<PrunedEntry>,
+}
+
+struct DirStreamGuard(*mut libc::DIR);
+
+impl Drop for DirStreamGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is an open directory stream returned by `fdopendir`.
+            unsafe {
+                let _ = libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+struct PendingPruneUnlink {
+    name: Vec<u8>,
+    kind: &'static str,
+    size_bytes: u64,
+    mtime_unix_nano: i64,
+    reason: &'static str,
+}
+
+fn realtime_sec() -> i64 {
+    // SAFETY: `libc::timespec` is POD initialized by `clock_gettime`.
+    let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
+    // SAFETY: `CLOCK_REALTIME` writes into valid stack `ts`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
+        return 0;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let sec = ts.tv_sec as i64;
+    sec
+}
+
+pub fn prune_cache_dir_at_fd(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    keep_sha256: &[[u8; 32]],
+) -> Result<CachePruneReport, CacheError> {
+    prune_cache_dir_at_fd_at(dir_fd, euid, keep_sha256, realtime_sec())
+}
+
+pub fn prune_cache_dir_at_fd_at(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    keep_sha256: &[[u8; 32]],
+    now_sec: i64,
+) -> Result<CachePruneReport, CacheError> {
+    let mut kept_digests: Vec<[u8; 64]> = Vec::with_capacity(keep_sha256.len());
+    for sha in keep_sha256 {
+        kept_digests.push(encode_hex_sha256(sha));
+    }
+    kept_digests.sort_unstable();
+    kept_digests.dedup();
+
+    let mut report = CachePruneReport {
+        kept_digests,
+        kept_count: 0,
+        kept_bytes: 0,
+        removed_count: 0,
+        reclaimed_bytes: 0,
+        remaining_count: 0,
+        remaining_bytes: 0,
+        skipped_unsafe_count: 0,
+        skipped_other_count: 0,
+        removed: Vec::new(),
+    };
+
+    let raw_stream_fd = retry_eintr(|| {
+        // SAFETY: `dir_fd` is a valid open directory fd and `c"."` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+        };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(last_errno())
+        }
+    })
+    .map_err(|errno| CacheError::Os {
+        msg: "cannot open cache directory stream for prune",
+        errno,
+    })?;
+    let stream_fd = OwnedFd::from_raw(raw_stream_fd);
+    // SAFETY: `stream_fd` is a valid open directory fd; ownership transfers to `fdopendir` on non-null return.
+    let dir_ptr = unsafe { libc::fdopendir(stream_fd.as_raw_fd()) };
+    if dir_ptr.is_null() {
+        return Err(CacheError::Os {
+            msg: "fdopendir failed on cache directory",
+            errno: last_errno(),
+        });
+    }
+    let _ = stream_fd.into_raw();
+    let dir_guard = DirStreamGuard(dir_ptr);
+
+    let mut pending_unlinks: Vec<PendingPruneUnlink> = Vec::new();
+    loop {
+        clear_errno();
+        // SAFETY: `dir_guard.0` is an open `DIR*` stream.
+        let ent = unsafe { libc::readdir(dir_guard.0) };
+        if ent.is_null() {
+            let err = last_errno();
+            if err != 0 {
+                return Err(CacheError::Os {
+                    msg: "readdir failed on cache directory",
+                    errno: err,
+                });
+            }
+            break;
+        }
+        // SAFETY: `readdir` guarantees `d_name` is a NUL-terminated C string inside `ent`.
+        let name_cstr = unsafe { core::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        if !is_prune_eligible_name(name_bytes) {
+            report.skipped_other_count += 1;
+            continue;
+        }
+
+        // SAFETY: `libc::stat` is POD populated on success by `libc::fstatat`.
+        let mut st: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `dir_fd` is a valid open directory fd and `name_cstr` is NUL-terminated.
+        if unsafe {
+            libc::fstatat(
+                dir_fd,
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = last_errno();
+            if err == libc::ENOENT {
+                continue;
+            }
+            return Err(CacheError::Os {
+                msg: "fstatat failed on cache entry during prune",
+                errno: err,
+            });
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+        #[allow(clippy::unnecessary_cast)]
+        let unsafe_mode = is_unsafe_cache_mode_bits(st.st_mode as u32, UNSAFE_CACHE_MODE_MASK_U32);
+        if !is_reg || st.st_uid != euid || unsafe_mode {
+            report.skipped_unsafe_count += 1;
+            continue;
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        let size_bytes = (st.st_size as i64).max(0) as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let mtime_sec = st.st_mtime as i64;
+        #[allow(clippy::unnecessary_cast)]
+        let mtime_nsec = st.st_mtime_nsec as i64;
+        let mtime_unix_nano = mtime_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(mtime_nsec);
+
+        if is_hex_digest_64(name_bytes) {
+            let mut key = [0u8; 64];
+            key.copy_from_slice(name_bytes);
+            if report.kept_digests.binary_search(&key).is_ok() {
+                report.kept_count += 1;
+                report.kept_bytes = report.kept_bytes.saturating_add(size_bytes);
+                report.remaining_count += 1;
+                report.remaining_bytes = report.remaining_bytes.saturating_add(size_bytes);
+            } else {
+                pending_unlinks.push(PendingPruneUnlink {
+                    name: name_bytes.to_vec(),
+                    kind: "digest",
+                    size_bytes,
+                    mtime_unix_nano,
+                    reason: "superseded",
+                });
+            }
+        } else {
+            let age_sec = now_sec.saturating_sub(mtime_sec);
+            if age_sec >= STALE_STAGING_GRACE_SECS {
+                pending_unlinks.push(PendingPruneUnlink {
+                    name: name_bytes.to_vec(),
+                    kind: "staging",
+                    size_bytes,
+                    mtime_unix_nano,
+                    reason: "stale_staging",
+                });
+            } else {
+                report.skipped_other_count += 1;
+                report.remaining_count += 1;
+                report.remaining_bytes = report.remaining_bytes.saturating_add(size_bytes);
+            }
+        }
+    }
+    drop(dir_guard);
+
+    pending_unlinks.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for item in pending_unlinks {
+        let c_name = bytes_to_cstr(&item.name)?;
+        match retry_eintr(|| {
+            // SAFETY: `dir_fd` is valid and `c_name` is NUL-terminated.
+            if unsafe { libc::unlinkat(dir_fd, c_name.as_ptr().cast(), 0) } == 0 {
+                Ok(())
+            } else {
+                Err(last_errno())
+            }
+        }) {
+            Ok(()) => {
+                report.removed_count += 1;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(item.size_bytes);
+                report.removed.push(PrunedEntry {
+                    name: item.name,
+                    kind: item.kind,
+                    size_bytes: item.size_bytes,
+                    mtime_unix_nano: item.mtime_unix_nano,
+                    reason: item.reason,
+                });
+            }
+            Err(libc::ENOENT) => continue,
+            Err(errno) => {
+                return Err(CacheError::Os {
+                    msg: "unlinkat failed during cache prune",
+                    errno,
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2000,5 +2262,137 @@ mod tests {
             CacheVerifyStatus::Valid
         );
         let _ = fs::remove_dir_all(&fixture.dir);
+    }
+
+    #[test]
+    fn prune_cache_dir_at_fd_enforces_keep_set_stale_grace_and_safety_boundaries() {
+        let euid = unsafe { libc::geteuid() };
+        let dir = make_temp_dir("prune");
+        let dir_fd = open_test_dir_fd(&dir);
+
+        let keep_sha_a = [0x11u8; 32];
+        let keep_sha_b = [0x22u8; 32];
+        let stale_sha = [0xaa; 32];
+        let symlink_sha = [0xbb; 32];
+        let subdir_sha = [0xcc; 32];
+        let unsafe_mode_sha = [0xdd; 32];
+        let fifo_sha = [0xee; 32];
+
+        let keep_hex_a = String::from_utf8(encode_hex_sha256(&keep_sha_a).to_vec()).unwrap();
+        let stale_hex = String::from_utf8(encode_hex_sha256(&stale_sha).to_vec()).unwrap();
+        let symlink_hex = String::from_utf8(encode_hex_sha256(&symlink_sha).to_vec()).unwrap();
+        let subdir_hex = String::from_utf8(encode_hex_sha256(&subdir_sha).to_vec()).unwrap();
+        let unsafe_mode_hex =
+            String::from_utf8(encode_hex_sha256(&unsafe_mode_sha).to_vec()).unwrap();
+        let fifo_hex = String::from_utf8(encode_hex_sha256(&fifo_sha).to_vec()).unwrap();
+
+        fs::write(dir.join(&keep_hex_a), b"keep-a").unwrap();
+        fs::set_permissions(dir.join(&keep_hex_a), Permissions::from_mode(0o700)).unwrap();
+
+        fs::write(dir.join(&stale_hex), b"stale-digest-payload").unwrap();
+        fs::set_permissions(dir.join(&stale_hex), Permissions::from_mode(0o700)).unwrap();
+
+        // Symlink, subdir, FIFO, and unsafe-mode file with digest names must NEVER be removed.
+        let outside_target = dir.join("outside-target");
+        fs::write(&outside_target, b"do-not-follow").unwrap();
+        symlink(&outside_target, dir.join(&symlink_hex)).unwrap();
+        fs::create_dir(dir.join(&subdir_hex)).unwrap();
+        let fifo_c = bytes_to_cstr(dir.join(&fifo_hex).as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr().cast(), 0o600) }, 0);
+        fs::write(dir.join(&unsafe_mode_hex), b"unsafe-mode").unwrap();
+        fs::set_permissions(dir.join(&unsafe_mode_hex), Permissions::from_mode(0o720)).unwrap();
+
+        // Unrelated files (including `.exec-.tmp` and uppercase digest) must NEVER be removed.
+        fs::write(dir.join(".exec-.tmp"), b"empty-tag").unwrap();
+        fs::write(dir.join("notes.txt"), b"unrelated").unwrap();
+        fs::write(dir.join(stale_hex.to_ascii_uppercase()), b"upper").unwrap();
+
+        // Staging files: one stale (age 300s), one fresh (age 299s).
+        let stale_tmp = dir.join(".exec-0000000000000001.tmp");
+        let fresh_tmp = dir.join(".exec-0000000000000002.tmp");
+        fs::write(&stale_tmp, b"stale-stage").unwrap();
+        fs::set_permissions(&stale_tmp, Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fresh_tmp, b"fresh-stage!").unwrap();
+        fs::set_permissions(&fresh_tmp, Permissions::from_mode(0o700)).unwrap();
+
+        let now_sec = realtime_sec();
+        let stale_mtime = now_sec - STALE_STAGING_GRACE_SECS;
+        let fresh_mtime = now_sec - (STALE_STAGING_GRACE_SECS - 1);
+        for (path, sec) in [(&stale_tmp, stale_mtime), (&fresh_tmp, fresh_mtime)] {
+            let c_p = bytes_to_cstr(path.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: 0,
+                },
+            ];
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, c_p.as_ptr().cast(), times.as_ptr(), 0) },
+                0
+            );
+        }
+
+        // Duplicate keep_sha_a and unsorted keep_sha_b -> sorted unique kept_digests.
+        let report = prune_cache_dir_at_fd_at(
+            dir_fd.as_raw_fd(),
+            euid,
+            &[keep_sha_b, keep_sha_a, keep_sha_a],
+            now_sec,
+        )
+        .expect("prune should succeed");
+
+        assert_eq!(
+            report.kept_digests,
+            vec![
+                encode_hex_sha256(&keep_sha_a),
+                encode_hex_sha256(&keep_sha_b),
+            ]
+        );
+        assert_eq!(report.kept_count, 1);
+        assert_eq!(report.kept_bytes, 6);
+        assert_eq!(report.removed_count, 2);
+        assert_eq!(report.reclaimed_bytes, 20 + 11);
+        assert_eq!(report.remaining_count, 2); // keep_hex_a (6) + fresh_tmp (12)
+        assert_eq!(report.remaining_bytes, 6 + 12);
+        assert_eq!(report.skipped_unsafe_count, 4); // symlink + subdir + fifo + 0720 file
+                                                    // 4 unrelated (`outside-target`, `.exec-.tmp`, `notes.txt`, uppercase) + 1 fresh staging = 5
+        assert_eq!(report.skipped_other_count, 5);
+        assert_eq!(report.removed.len(), 2);
+        assert_eq!(report.removed[0].name, b".exec-0000000000000001.tmp");
+        assert_eq!(report.removed[0].kind, "staging");
+        assert_eq!(report.removed[0].reason, "stale_staging");
+        assert_eq!(report.removed[0].size_bytes, 11);
+        assert_eq!(
+            report.removed[0].mtime_unix_nano,
+            stale_mtime * 1_000_000_000
+        );
+        assert_eq!(report.removed[1].name, stale_hex.as_bytes());
+        assert_eq!(report.removed[1].kind, "digest");
+        assert_eq!(report.removed[1].reason, "superseded");
+        assert_eq!(report.removed[1].size_bytes, 20);
+
+        // Verify disk state after prune.
+        assert!(dir.join(&keep_hex_a).exists());
+        assert!(!dir.join(&stale_hex).exists());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists());
+        assert!(fs::symlink_metadata(dir.join(&symlink_hex)).is_ok());
+        assert!(dir.join(&subdir_hex).is_dir());
+        assert!(fs::symlink_metadata(dir.join(&fifo_hex)).is_ok());
+        assert!(dir.join(&unsafe_mode_hex).exists());
+        assert!(dir.join(".exec-.tmp").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert!(dir.join(stale_hex.to_ascii_uppercase()).exists());
+
+        // Calling prune again on the same pinned `dir_fd` works (proving independent stream).
+        let second = prune_cache_dir_at_fd(dir_fd.as_raw_fd(), euid, &[keep_sha_a]).unwrap();
+        assert_eq!(second.kept_count, 1);
+        assert_eq!(second.removed_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

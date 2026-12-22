@@ -92,6 +92,7 @@ func checkCLICommandDrift(absRoot, cliDoc string) ([]Finding, error) {
 		if readErr != nil {
 			return nil, readErr
 		}
+		isCacheSubcmds := name == "cache_subcommands.go"
 		for _, line := range strings.Split(string(data), "\n") {
 			if hiddenCobraLineRe.MatchString(line) {
 				continue
@@ -99,6 +100,9 @@ func checkCLICommandDrift(absRoot, cliDoc string) ([]Finding, error) {
 			if m := cobraUseRe.FindStringSubmatch(line); len(m) == submatchOneGroup {
 				cmdName := strings.Fields(m[1])[0]
 				if cmdName != "microfat" && cmdName != "" {
+					if isCacheSubcmds && cmdName != "cache" {
+						cmdName = "cache " + cmdName
+					}
 					topLevel[cmdName] = struct{}{}
 				}
 			}
