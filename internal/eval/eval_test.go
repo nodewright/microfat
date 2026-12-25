@@ -18,7 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testArchAMD64 = "amd64"
+const (
+	testOSLinux   = "linux"
+	testArchAMD64 = "amd64"
+)
 
 type fakeRunner struct {
 	fn func(bin string, args []string, env []string) (time.Duration, error)
@@ -49,7 +52,7 @@ func TestSplitAndExpandCommandTemplate(t *testing.T) {
 	t.Parallel()
 	tokens, err := SplitCommandTemplate(`"{bin}" --msg 'hello world' --flag\=1`)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"{bin}", "--msg", "hello world", "--flag=1"}, tokens)
+	assert.Equal(t, []string{binPlaceholder, "--msg", "hello world", "--flag=1"}, tokens)
 
 	bin, args := ExpandCommandTemplate(tokens, "/tmp/app")
 	assert.Equal(t, "/tmp/app", bin)
@@ -58,7 +61,7 @@ func TestSplitAndExpandCommandTemplate(t *testing.T) {
 	// Double-quoted backslash escape.
 	tokens, err = SplitCommandTemplate(`"{bin}" "a\"b"`)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"{bin}", `a"b`}, tokens)
+	assert.Equal(t, []string{binPlaceholder, `a"b`}, tokens)
 
 	for _, bad := range []string{
 		"",
@@ -136,7 +139,7 @@ func main() {
 func TestRun_SizeStartupWorkloadAndRender(t *testing.T) {
 	t.Parallel()
 	stubPath, v1Path, v3Path, v4Path := writeEvalStubAndVariants(t)
-	hostV3 := microarch.Info{OS: "linux", Arch: testArchAMD64, Level: "v3"}
+	hostV3 := microarch.Info{OS: testOSLinux, Arch: testArchAMD64, Level: "v3"}
 
 	var executed []string
 	runner := fakeRunner{fn: func(bin string, _ []string, env []string) (time.Duration, error) {
@@ -155,7 +158,7 @@ func TestRun_SizeStartupWorkloadAndRender(t *testing.T) {
 
 	var logs bytes.Buffer
 	rep, err := Run(t.Context(), Options{
-		TargetOS:          "linux",
+		TargetOS:          testOSLinux,
 		TargetArch:        testArchAMD64,
 		StubPath:          stubPath,
 		Variants:          map[string]string{"v1": v1Path, "v3": v3Path, "v4": v4Path},
@@ -196,7 +199,7 @@ func TestRun_SizeStartupWorkloadAndRender(t *testing.T) {
 func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 	t.Parallel()
 	stubPath, v1Path, v3Path, _ := writeEvalStubAndVariants(t)
-	hostARM := microarch.Info{OS: "linux", Arch: "arm64", Level: "v8.0"}
+	hostARM := microarch.Info{OS: testOSLinux, Arch: "arm64", Level: "v8.0"}
 
 	// Cross-arch fails without --skip-exec, succeeds with --skip-exec.
 	_, err := Run(t.Context(), Options{
@@ -205,6 +208,12 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "--skip-exec")
 
+	_, err = Run(t.Context(), Options{
+		TargetArch: "", StubPath: stubPath, Variants: map[string]string{"v1": v1Path, "v3": v3Path},
+		SkipExec: true, SkipELFValidation: true, HostInfo: &hostARM,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "v1")
 	rep, err := Run(t.Context(), Options{
 		TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path, "v3": v3Path},
 		SkipExec: true, SkipELFValidation: true, HostInfo: &hostARM,
@@ -216,13 +225,13 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 	assert.Contains(t, text.String(), "skipped (--skip-exec)")
 
 	// Baseline higher than host skips raw baseline cleanly.
-	hostV1 := microarch.Info{OS: "linux", Arch: testArchAMD64, Level: "v1"}
+	hostV1 := microarch.Info{OS: testOSLinux, Arch: testArchAMD64, Level: "v1"}
 	okRunner := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
 		return 5 * time.Millisecond, nil
 	}}
 	repBaseSkip, err := Run(t.Context(), Options{
 		TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path, "v3": v3Path},
-		BaselineLevel: "v3", StartupRuns: 1, BenchCmd: "{bin}", BenchRuns: 1,
+		BaselineLevel: "v3", StartupRuns: 1, BenchCmd: binPlaceholder, BenchRuns: 1,
 		SkipELFValidation: true, HostInfo: &hostV1, Runner: okRunner,
 	})
 	require.NoError(t, err)
@@ -279,7 +288,7 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 		}, "timeout"},
 		{"bad_bench_cmd", Options{
 			TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path}, BenchCmd: "echo hi",
-		}, "{bin}"},
+		}, binPlaceholder},
 		{"bad_comp", Options{
 			TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path}, Compression: "brotli", SkipExec: true,
 		}, "compression"},
@@ -294,4 +303,72 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 		require.Error(t, err, tc.name)
 		assert.True(t, strings.Contains(err.Error(), tc.sub), "%s: %v", tc.name, err)
 	}
+}
+
+func TestRun_ErrorPathsAndHelpers(t *testing.T) {
+	t.Parallel()
+	stubPath, v1Path, v3Path, _ := writeEvalStubAndVariants(t)
+	hostV3 := microarch.Info{OS: testOSLinux, Arch: testArchAMD64, Level: "v3"}
+	errInjected := errors.New("injected runner error")
+
+	// With v1+v3, StartupRuns=1, BenchRuns=1:
+	// 1:v1 raw, 2:v3 raw, 3..5:v2 memfd/prewarm/cache, 6..11:v3+pruned,
+	// 12:v1 bench warmup, 13:v1 bench sample, 14:v3 warmup, 15:v3 sample, 16:v2 bench warmup.
+	const (
+		failRawHighest  = 2
+		failColdMemfd   = 3
+		failPrewarm     = 4
+		failWarmCache   = 5
+		failBenchWarmup = 12
+		failBenchSample = 13
+		failContBench   = 16
+	)
+	for _, tc := range []struct {
+		name   string
+		failAt int
+	}{
+		{"raw_highest", failRawHighest},
+		{"cold_memfd", failColdMemfd},
+		{"warm_prewarm", failPrewarm},
+		{"warm_cache", failWarmCache},
+		{"bench_warmup", failBenchWarmup},
+		{"bench_sample", failBenchSample},
+		{"container_bench", failContBench},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			calls := 0
+			r := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
+				calls++
+				if calls == tc.failAt {
+					return 0, errInjected
+				}
+				return time.Millisecond, nil
+			}}
+			_, err := Run(t.Context(), Options{
+				TargetOS:          testOSLinux,
+				TargetArch:        testArchAMD64,
+				StubPath:          stubPath,
+				Variants:          map[string]string{"v1": v1Path, "v3": v3Path},
+				StartupRuns:       1,
+				BenchCmd:          binPlaceholder,
+				BenchRuns:         1,
+				SkipELFValidation: true,
+				HostInfo:          &hostV3,
+				Runner:            r,
+			})
+			require.ErrorIs(t, err, errInjected)
+		})
+	}
+
+	// makeTempCacheDir rejects a parent path that is a regular file.
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+	_, err := makeTempCacheDir(blocker, "cache")
+	require.ErrorContains(t, err, "creating temp cache dir")
+
+	// populateSummary ignores empty reports.
+	var empty Report
+	populateSummary(&empty)
+	assert.Empty(t, empty.Summary.SmallestContainerID)
 }
