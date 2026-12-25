@@ -119,6 +119,7 @@ trait ResolverDeps {
     fn hash_self_exe(&self) -> Result<(u64, [u8; 32]), ExecutableError>;
     fn open_container(&self, path: &Path) -> Result<Box<dyn ReadSeek>, ExecutableError>;
     fn temp_dir(&self) -> PathBuf;
+    fn current_dir(&self) -> Option<PathBuf>;
     fn euid(&self) -> Option<u32>;
     fn validate_cache_dir(&self, dir: &Path) -> bool;
 }
@@ -181,6 +182,10 @@ impl ResolverDeps for StdResolverDeps {
 
     fn temp_dir(&self) -> PathBuf {
         std::env::temp_dir()
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        std::env::current_dir().ok()
     }
 
     fn euid(&self) -> Option<u32> {
@@ -519,23 +524,63 @@ fn eval_ancestor_symlinks<D: ResolverDeps>(path: &Path, deps: &D) -> PathBuf {
     path.to_path_buf()
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push(comp.as_os_str());
+                } else if path.is_absolute() && out.as_os_str().is_empty() {
+                    out.push(Path::new("/"));
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() && path.is_absolute() {
+        return PathBuf::from("/");
+    }
+    out
+}
+
+fn resolve_candidate_root<D: ResolverDeps>(raw: &str, deps: &D) -> Option<PathBuf> {
+    let p = Path::new(raw);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        deps.current_dir()?.join(p)
+    };
+    Some(normalize_lexical_path(&abs))
+}
+
 fn candidate_cache_roots<D: ResolverDeps>(deps: &D) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_dir) = deps.lookup_env(ENV_CACHE_DIR) {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            roots.push(PathBuf::from(trimmed));
+            if let Some(root) = resolve_candidate_root(trimmed, deps) {
+                roots.push(root);
+            }
         }
     }
-    if let Some(xdg) = deps.lookup_env("XDG_CACHE_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            roots.push(Path::new(trimmed).join("microfat"));
+    let xdg = deps
+        .lookup_env("XDG_CACHE_HOME")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(trimmed) = xdg {
+        if let Some(base) = resolve_candidate_root(&trimmed, deps) {
+            roots.push(normalize_lexical_path(&base.join("microfat")));
         }
     } else if let Some(home) = deps.lookup_env("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            roots.push(Path::new(trimmed).join(".cache").join("microfat"));
+            roots.push(normalize_lexical_path(
+                &Path::new(trimmed).join(".cache").join("microfat"),
+            ));
         }
     }
     if let Some(euid) = deps.euid() {
@@ -545,7 +590,9 @@ fn candidate_cache_roots<D: ResolverDeps>(deps: &D) -> Vec<PathBuf> {
         } else {
             PathBuf::from("/tmp")
         };
-        roots.push(tmp_root.join(format!(".microfat-{euid}")));
+        roots.push(normalize_lexical_path(
+            &tmp_root.join(format!(".microfat-{euid}")),
+        ));
     }
     roots
 }
@@ -553,7 +600,7 @@ fn candidate_cache_roots<D: ResolverDeps>(deps: &D) -> Vec<PathBuf> {
 fn is_inside_cache_exe_target<D: ResolverDeps>(target: &str, deps: &D) -> bool {
     let stripped = target.strip_suffix(DELETED_SUFFIX).unwrap_or(target);
     let raw_target = Path::new(stripped);
-    let target_abs = eval_ancestor_symlinks(raw_target, deps);
+    let target_abs = normalize_lexical_path(&eval_ancestor_symlinks(raw_target, deps));
     let Some(base) = target_abs.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -562,13 +609,17 @@ fn is_inside_cache_exe_target<D: ResolverDeps>(target: &str, deps: &D) -> bool {
     }
 
     for root in candidate_cache_roots(deps) {
-        if root.as_os_str() == "/" || !root.is_absolute() {
+        let root = normalize_lexical_path(&root);
+        if root == Path::new("/") || !root.is_absolute() {
             continue;
         }
         if !deps.validate_cache_dir(&root) {
             continue;
         }
-        let canon_root = eval_ancestor_symlinks(&root, deps);
+        let canon_root = normalize_lexical_path(&eval_ancestor_symlinks(&root, deps));
+        if canon_root == Path::new("/") {
+            continue;
+        }
         if let Ok(rel) = target_abs.strip_prefix(&canon_root) {
             let mut comps = rel.components();
             if matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none() {
@@ -833,6 +884,9 @@ mod tests {
             } else {
                 PathBuf::from("/tmp")
             }
+        }
+        fn current_dir(&self) -> Option<PathBuf> {
+            Some(PathBuf::from("/work"))
         }
         fn euid(&self) -> Option<u32> {
             Some(1000)
@@ -1210,14 +1264,50 @@ mod tests {
         assert!(is_inside_cache_exe_target(&xdg_entry, &deps));
         assert!(!is_inside_cache_exe_target(&entry, &deps));
 
-        // Root "/" and invalid cache dirs are skipped.
-        deps.env.insert(ENV_CACHE_DIR.to_string(), "/".to_string());
-        assert!(!is_inside_cache_exe_target(
-            &format!("/{}", "0".repeat(64)),
+        // Root "/" (including non-normalized "//", "/.", "/tmp/..") and invalid cache dirs are skipped.
+        for bad_root in ["/", "//", "/.", "/tmp/.."] {
+            deps.env
+                .insert(ENV_CACHE_DIR.to_string(), bad_root.to_string());
+            assert!(
+                !is_inside_cache_exe_target(&format!("/{}", "0".repeat(64)), &deps),
+                "expected {bad_root} to be rejected"
+            );
+        }
+        // Empty/whitespace XDG_CACHE_HOME falls back to $HOME/.cache/microfat.
+        deps.env.remove(ENV_CACHE_DIR);
+        deps.env
+            .insert("XDG_CACHE_HOME".to_string(), "".to_string());
+        assert!(is_inside_cache_exe_target(&entry, &deps));
+        deps.env
+            .insert("XDG_CACHE_HOME".to_string(), "   ".to_string());
+        assert!(is_inside_cache_exe_target(&entry, &deps));
+
+        // Relative MICROFAT_CACHE_DIR resolves against current_dir() ("/work").
+        deps.env
+            .insert(ENV_CACHE_DIR.to_string(), "./cache".to_string());
+        assert!(is_inside_cache_exe_target(
+            &format!("/work/cache/{}", "0".repeat(64)),
             &deps
         ));
+
+        deps.env
+            .insert("XDG_CACHE_HOME".to_string(), "/xdg".to_string());
+        deps.env.remove(ENV_CACHE_DIR);
         deps.valid_cache_dir = false;
         assert!(!is_inside_cache_exe_target(&xdg_entry, &deps));
+        assert_eq!(
+            normalize_lexical_path(Path::new("/tmp/symlink/")),
+            PathBuf::from("/tmp/symlink")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/tmp/a/../b/.")),
+            PathBuf::from("/tmp/b")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/tmp/..")),
+            PathBuf::from("/")
+        );
+        assert_eq!(normalize_lexical_path(Path::new("//.")), PathBuf::from("/"));
     }
 
     #[test]
@@ -1237,6 +1327,7 @@ mod tests {
         assert!(self_sz > 0);
         let _ = StdResolverDeps.open_container(&res.path).unwrap();
         assert!(StdResolverDeps.temp_dir().is_absolute());
+        assert!(StdResolverDeps.current_dir().is_some());
 
         let euid = StdResolverDeps.euid().unwrap();
         let dir = std::env::temp_dir().join(format!("microfat-rt-test-{}", std::process::id()));
@@ -1255,6 +1346,9 @@ mod tests {
             let sym = dir.join("sym");
             let _ = std::os::unix::fs::symlink(&dir, &sym);
             assert!(!validate_cache_dir_security(&sym, euid));
+            let sym_slash = PathBuf::from(format!("{}/", sym.display()));
+            let normalized_sym = normalize_lexical_path(&sym_slash);
+            assert!(!validate_cache_dir_security(&normalized_sym, euid));
             let file_path = dir.join("regular");
             fs::write(&file_path, b"x").unwrap();
             assert!(!validate_cache_dir_security(&file_path, euid));

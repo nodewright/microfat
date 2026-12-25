@@ -15,7 +15,7 @@ use crate::{
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct CleanChildEnvOptions {
     /// Removes `GOMEMLIMIT`, `GOMAXPROCS`, and `GOGC` entries whose values match
-    /// the first non-empty launcher-emitted `MICROFAT_CGROUP_*` recommendation.
+    /// the first occurrence (when non-empty) of the launcher-emitted `MICROFAT_CGROUP_*` recommendation.
     pub strip_auto_tuned_go_env: bool,
 }
 

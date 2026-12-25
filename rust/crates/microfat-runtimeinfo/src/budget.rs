@@ -27,19 +27,22 @@ impl CgroupBudget {
     /// Extracts finite cgroup ceilings, retained `memfd` image bytes, and CPU quota from launcher hints.
     pub fn from_launcher(launcher: &LauncherHints) -> Self {
         let unlimited = UNLIMITED_CGROUP_V1_THRESHOLD;
-        let memory_ceiling_bytes = match (
-            launcher.cgroup.effective_memory_limit_bytes.status,
-            launcher.cgroup.effective_memory_limit_bytes.value,
-        ) {
-            (Status::Present, Some(eff)) if eff >= 0 && eff < unlimited => Some(eff as u64),
-            _ => match (
-                launcher.cgroup.memory_limit_bytes.status,
-                launcher.cgroup.memory_limit_bytes.value,
-            ) {
-                (Status::Present, Some(lim)) if lim > 0 && lim < unlimited => Some(lim as u64),
-                _ => None,
-            },
+        let finite = |field: &crate::Field<i64>| match (field.status, field.value) {
+            (Status::Present, Some(v)) if v >= 0 && v < unlimited => Some(v as u64),
+            _ => None,
         };
+        let memory_ceiling_bytes =
+            finite(&launcher.cgroup.effective_memory_limit_bytes).or_else(|| {
+                match (
+                    finite(&launcher.cgroup.memory_limit_bytes),
+                    finite(&launcher.cgroup.memory_high_bytes),
+                ) {
+                    (Some(max_b), Some(high_b)) => Some(max_b.min(high_b)),
+                    (Some(max_b), None) => Some(max_b),
+                    (None, Some(high_b)) => Some(high_b),
+                    (None, None) => None,
+                }
+            });
 
         let retained_memfd_bytes = match launcher.dispatch_mode.value.as_deref() {
             Some("memfd") if launcher.selected_size_bytes.is_present() => launcher
@@ -74,6 +77,9 @@ impl CgroupBudget {
     }
 
     /// Computes a soft application memory budget using `microfat-stub-core`'s verified formula.
+    ///
+    /// Passing `min_headroom_bytes <= 0` substitutes the launcher default (`64 MiB`,
+    /// `DEFAULT_MIN_HEADROOM_BYTES`).
     ///
     /// Returns `None` when no finite ceiling exists, `ratio_bps` is outside `1..=10_000`,
     /// or the remaining headroom leaves no positive budget.
@@ -143,8 +149,8 @@ impl CgroupBudget {
 mod tests {
     use super::*;
     use crate::{
-        read_from, ENV_CGROUP_CPUS, ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, ENV_CGROUP_LIMIT_BYTES,
-        ENV_DISPATCH_MODE, ENV_SELECTED_SIZE,
+        read_from, ENV_CGROUP_CPUS, ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, ENV_CGROUP_HIGH_BYTES,
+        ENV_CGROUP_LIMIT_BYTES, ENV_DISPATCH_MODE, ENV_SELECTED_SIZE,
     };
     use std::collections::BTreeMap;
 
@@ -195,6 +201,20 @@ mod tests {
         assert_eq!(unlimited.memory_ceiling_bytes, None);
         assert_eq!(unlimited.available_memory_bytes(), None);
         assert_eq!(unlimited.recommended_memory_budget_default(), None);
+
+        // Finite zero memory_limit_bytes and memory_high_bytes fallback.
+        let zero_lim = budget_from(&[(ENV_CGROUP_LIMIT_BYTES, "0")]);
+        assert_eq!(zero_lim.memory_ceiling_bytes, Some(0));
+        assert_eq!(zero_lim.recommended_memory_budget_default(), None);
+
+        let high_only = budget_from(&[(ENV_CGROUP_HIGH_BYTES, "134217728")]);
+        assert_eq!(high_only.memory_ceiling_bytes, Some(134_217_728));
+
+        let both = budget_from(&[
+            (ENV_CGROUP_LIMIT_BYTES, "268435456"),
+            (ENV_CGROUP_HIGH_BYTES, "134217728"),
+        ]);
+        assert_eq!(both.memory_ceiling_bytes, Some(134_217_728));
     }
 
     #[test]

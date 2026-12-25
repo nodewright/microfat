@@ -20,26 +20,25 @@ import (
 const rustRTInfoProbeCrate = "rust_rtinfo_probe"
 
 type rustRTInfoReport struct {
-	DispatchMode       string   `json:"dispatch_mode"`
-	DispatchStatus     string   `json:"dispatch_status"`
-	SelectedVariant    string   `json:"selected_variant"`
-	SelectedSHA256     string   `json:"selected_sha256"`
-	SelectedSizeBytes  int64    `json:"selected_size_bytes"`
-	OriginalExe        string   `json:"original_executable"`
-	OriginalStatus     string   `json:"original_status"`
-	ResolvedOK         bool     `json:"resolved_ok"`
-	ResolvedOrigin     string   `json:"resolved_origin"`
-	ResolvedPath       string   `json:"resolved_path"`
-	ResolvedErr        string   `json:"resolved_error"`
-	ResolvedErrKind    string   `json:"resolved_error_kind"`
-	HasGoMemLimit      bool     `json:"has_gomemlimit"`
-	HasGoMaxProcs      bool     `json:"has_gomaxprocs"`
-	HasGoGC            bool     `json:"has_gogc"`
-	CleanedHasInternal bool     `json:"cleaned_has_internal"`
-	CleanedHasExecMode bool     `json:"cleaned_has_exec_mode"`
-	CleanedHasGoMatch  bool     `json:"cleaned_has_go_match"`
-	CleanedHasGoCustom bool     `json:"cleaned_has_go_custom"`
-	StrippedKeys       []string `json:"stripped_keys"`
+	DispatchMode       string `json:"dispatch_mode"`
+	DispatchStatus     string `json:"dispatch_status"`
+	SelectedVariant    string `json:"selected_variant"`
+	SelectedSHA256     string `json:"selected_sha256"`
+	SelectedSizeBytes  int64  `json:"selected_size_bytes"`
+	OriginalExe        string `json:"original_executable"`
+	OriginalStatus     string `json:"original_status"`
+	ResolvedOK         bool   `json:"resolved_ok"`
+	ResolvedOrigin     string `json:"resolved_origin"`
+	ResolvedPath       string `json:"resolved_path"`
+	ResolvedErr        string `json:"resolved_error"`
+	ResolvedErrKind    string `json:"resolved_error_kind"`
+	HasGoMemLimit      bool   `json:"has_gomemlimit"`
+	HasGoMaxProcs      bool   `json:"has_gomaxprocs"`
+	HasGoGC            bool   `json:"has_gogc"`
+	CleanedHasInternal bool   `json:"cleaned_has_internal"`
+	CleanedHasExecMode bool   `json:"cleaned_has_exec_mode"`
+	CleanedHasGoMatch  bool   `json:"cleaned_has_go_match"`
+	CleanedHasGoCustom bool   `json:"cleaned_has_go_custom"`
 }
 
 func writeOfflineRustRTInfoProbe(t *testing.T, dir, rtinfoPath, toolchain string) {

@@ -390,7 +390,7 @@ tasks:
       cd rust
       cargo test --workspace
   test-rust-miri:
-    desc: Run Miri undefined-behavior checks on pure microfat-stub-core unit and conformance tests
+    desc: Run Miri undefined-behavior checks on microfat-stub-core and microfat-runtimeinfo unit and conformance tests
     preconditions:
     - sh: command -v cargo >/dev/null && command -v rustup >/dev/null
       msg: Install pinned Miri nightly toolchain {{.RUST_MIRI_TOOLCHAIN}}; Miri checks cannot be skipped
