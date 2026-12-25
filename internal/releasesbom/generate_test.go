@@ -360,11 +360,12 @@ func parseLockedCargoCrates(t *testing.T, lockPath string) map[string]string {
 	require.NoError(t, err)
 	crates := map[string]string{}
 	var curName, curVer string
+	var curHasSource bool
 	flush := func() {
-		if curName != "" && curVer != "" && !strings.HasPrefix(curName, "microfat-stub-") {
+		if curHasSource && curName != "" && curVer != "" && !strings.HasPrefix(curName, "microfat-stub-") {
 			crates[curName] = curVer
 		}
-		curName, curVer = "", ""
+		curName, curVer, curHasSource = "", "", false
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -376,6 +377,8 @@ func parseLockedCargoCrates(t *testing.T, lockPath string) map[string]string {
 			curName = strings.TrimSuffix(rest, `"`)
 		} else if rest, ok := strings.CutPrefix(trimmed, `version = "`); ok {
 			curVer = strings.TrimSuffix(rest, `"`)
+		} else if strings.HasPrefix(trimmed, "source = ") {
+			curHasSource = true
 		}
 	}
 	flush()

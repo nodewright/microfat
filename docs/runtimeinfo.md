@@ -158,6 +158,31 @@ Operators can also suppress launcher telemetry emission at dispatch time by sett
 - `ResolveVerifiedExecutable()` returns `ErrInvalidExecutableHint` on dispatched `memfd` / `cache` runs because `MICROFAT_ORIGINAL_EXE` is not exported.
 - `CleanChildEnvWithOptions(..., CleanChildEnvOptions{StripAutoTunedGoEnv: true})` preserves `GOMEMLIMIT`, `GOMAXPROCS`, and `GOGC` because the paired `MICROFAT_CGROUP_*` recommendation variables are absent.
 
+## Rust companion crate (`microfat-runtimeinfo`)
+
+Rust binaries packaged inside `microfat` containers see `/memfd:<name> (deleted)` or the
+cache file path from `std::env::current_exe()` rather than the outer fat executable. The
+zero-external-dependency `#![forbid(unsafe_code)]` workspace crate at
+[`rust/crates/microfat-runtimeinfo`](../rust/crates/microfat-runtimeinfo/src/lib.rs) mirrors
+Go `runtimeinfo`:
+
+- `read()` / `read_from(lookup)`: typed parsing of all `MICROFAT_*` launcher and configuration
+  fields with `Status` (`present`, `missing`, `invalid`, `unsupported`).
+- `resolve_verified_executable()`: verifies `/proc/self/exe` size and SHA-256 against the outer
+  Format v2 or Format v3 container index across `memfd` and `cache` dispatch, and ignores spoofed
+  `MICROFAT_*` hints on native runs.
+- `Snapshot::cgroup_budget()` / `CgroupBudget`: computes finite cgroup memory ceilings minus
+  page-aligned retained `memfd` payload bytes, soft budgets via `microfat-stub-core`'s
+  `compute_gomemlimit`, and bounded worker thread counts (`Floor` / `Ceil`) for Tokio or Rayon.
+- `clean_child_env()`, `clean_child_env_with_options()`, `clean_child_env_entries()`, and
+  `apply_clean_child_env()`: delegate directly to `microfat_stub_core::policy::is_microfat_internal_env`
+  for 1-for-1 parity with Go `CleanChildEnv` and optional `strip_auto_tuned_go_env` scrubbing.
+
+Non-Go binaries that spawn Go subprocesses should set `MICROFAT_AUTOTUNE=0` (suppresses
+launcher `GOMEMLIMIT`/`GOGC`/`GOMAXPROCS` injection), `MICROFAT_EXPORT_META=0` (suppresses
+`MICROFAT_*` telemetry export), or invoke `clean_child_env_with_options` with
+`strip_auto_tuned_go_env: true`.
+
 ## Observability recipes
 
 [Prometheus and OpenTelemetry examples](../examples/runtimeinfo/README.md) live in

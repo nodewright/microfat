@@ -1,0 +1,231 @@
+//! Cgroup memory and CPU sizing helpers for non-Go runtimes (e.g., Tokio, Rayon, custom allocators).
+
+use microfat_stub_core::cgroup::{
+    compute_gomemlimit, DEFAULT_MEMORY_RATIO_BPS, DEFAULT_MIN_HEADROOM_BYTES,
+    RATIO_BPS_DENOMINATOR, UNLIMITED_CGROUP_V1_THRESHOLD,
+};
+use microfat_stub_core::policy::page_aligned_retained_bytes;
+
+use crate::{LauncherHints, Status};
+
+/// Rounding mode when converting fractional cgroup CPU quotas to thread counts.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CpuRounding {
+    Floor,
+    Ceil,
+}
+
+/// Language-agnostic container budget derived from launcher telemetry hints.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CgroupBudget {
+    pub memory_ceiling_bytes: Option<u64>,
+    pub retained_memfd_bytes: Option<u64>,
+    pub cpu_quota: Option<f64>,
+}
+
+impl CgroupBudget {
+    /// Extracts finite cgroup ceilings, retained `memfd` image bytes, and CPU quota from launcher hints.
+    pub fn from_launcher(launcher: &LauncherHints) -> Self {
+        let unlimited = UNLIMITED_CGROUP_V1_THRESHOLD;
+        let memory_ceiling_bytes = match (
+            launcher.cgroup.effective_memory_limit_bytes.status,
+            launcher.cgroup.effective_memory_limit_bytes.value,
+        ) {
+            (Status::Present, Some(eff)) if eff >= 0 && eff < unlimited => Some(eff as u64),
+            _ => match (
+                launcher.cgroup.memory_limit_bytes.status,
+                launcher.cgroup.memory_limit_bytes.value,
+            ) {
+                (Status::Present, Some(lim)) if lim > 0 && lim < unlimited => Some(lim as u64),
+                _ => None,
+            },
+        };
+
+        let retained_memfd_bytes = match launcher.dispatch_mode.value.as_deref() {
+            Some("memfd") if launcher.selected_size_bytes.is_present() => launcher
+                .selected_size_bytes
+                .value
+                .filter(|&sz| sz > 0)
+                .map(|sz| page_aligned_retained_bytes(sz as u64, true) as u64),
+            Some("cache") => Some(0),
+            _ => None,
+        };
+
+        let cpu_quota = match (
+            launcher.cgroup.cpu_quota.status,
+            launcher.cgroup.cpu_quota.value,
+        ) {
+            (Status::Present, Some(q)) if q.is_finite() && q > 0.0 => Some(q),
+            _ => None,
+        };
+
+        Self {
+            memory_ceiling_bytes,
+            retained_memfd_bytes,
+            cpu_quota,
+        }
+    }
+
+    /// Returns the finite memory ceiling minus any page-aligned retained `memfd` payload bytes.
+    pub fn available_memory_bytes(&self) -> Option<u64> {
+        let ceiling = self.memory_ceiling_bytes?;
+        let retained = self.retained_memfd_bytes.unwrap_or(0);
+        Some(ceiling.saturating_sub(retained))
+    }
+
+    /// Computes a soft application memory budget using `microfat-stub-core`'s verified formula.
+    ///
+    /// Returns `None` when no finite ceiling exists, `ratio_bps` is outside `1..=10_000`,
+    /// or the remaining headroom leaves no positive budget.
+    pub fn recommended_memory_budget(
+        &self,
+        ratio_bps: u64,
+        min_headroom_bytes: i64,
+    ) -> Option<u64> {
+        if ratio_bps == 0 || ratio_bps > RATIO_BPS_DENOMINATOR {
+            return None;
+        }
+        let avail = self.available_memory_bytes()?;
+        let clamped = i64::try_from(avail).unwrap_or(i64::MAX);
+        compute_gomemlimit(clamped, ratio_bps, min_headroom_bytes)
+            .filter(|&v| v > 0)
+            .map(|v| v as u64)
+    }
+
+    /// Computes a soft application memory budget with the launcher defaults (90%, 64 MiB headroom).
+    pub fn recommended_memory_budget_default(&self) -> Option<u64> {
+        self.recommended_memory_budget(DEFAULT_MEMORY_RATIO_BPS, DEFAULT_MIN_HEADROOM_BYTES)
+    }
+
+    /// Returns a bounded worker count (`1..=max(1, available_parallelism)`) for Tokio/Rayon pools.
+    pub fn recommended_worker_threads_with_rounding(
+        &self,
+        available_parallelism: usize,
+        rounding: CpuRounding,
+    ) -> usize {
+        let host_cap = available_parallelism.max(1);
+        let Some(quota) = self.cpu_quota else {
+            return host_cap;
+        };
+        if !quota.is_finite() || quota <= 0.0 {
+            return host_cap;
+        }
+        let rounded = match rounding {
+            CpuRounding::Floor => quota.floor(),
+            CpuRounding::Ceil => quota.ceil(),
+        };
+        if rounded <= 1.0 {
+            return 1;
+        }
+        let cap_f64 = host_cap as f64;
+        if rounded >= cap_f64 {
+            host_cap
+        } else {
+            rounded as usize
+        }
+    }
+
+    /// Returns a bounded worker count using floor rounding (matching static `GOMAXPROCS` policy).
+    pub fn recommended_worker_threads(&self, available_parallelism: usize) -> usize {
+        self.recommended_worker_threads_with_rounding(available_parallelism, CpuRounding::Floor)
+    }
+
+    /// Returns a bounded worker count using `std::thread::available_parallelism()` and floor rounding.
+    pub fn recommended_worker_threads_default(&self) -> usize {
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        self.recommended_worker_threads(avail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        read_from, ENV_CGROUP_CPUS, ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, ENV_CGROUP_LIMIT_BYTES,
+        ENV_DISPATCH_MODE, ENV_SELECTED_SIZE,
+    };
+    use std::collections::BTreeMap;
+
+    fn budget_from(entries: &[(&str, &str)]) -> CgroupBudget {
+        let map: BTreeMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        read_from(|k| map.get(k).cloned()).cgroup_budget()
+    }
+
+    #[test]
+    fn derives_memfd_cache_and_fallback_budgets() {
+        let memfd = budget_from(&[
+            (ENV_DISPATCH_MODE, "memfd"),
+            (ENV_SELECTED_SIZE, "5000"),
+            (ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, "268435456"),
+            (ENV_CGROUP_CPUS, "2.25"),
+        ]);
+        assert_eq!(memfd.memory_ceiling_bytes, Some(268_435_456));
+        assert_eq!(memfd.retained_memfd_bytes, Some(8192));
+        assert_eq!(memfd.available_memory_bytes(), Some(268_435_456 - 8192));
+        assert!(memfd.recommended_memory_budget_default().is_some());
+        assert_eq!(
+            memfd.recommended_memory_budget(0, DEFAULT_MIN_HEADROOM_BYTES),
+            None
+        );
+        assert_eq!(
+            memfd.recommended_memory_budget(RATIO_BPS_DENOMINATOR + 1, DEFAULT_MIN_HEADROOM_BYTES),
+            None
+        );
+
+        // Falls back to memory_limit_bytes when effective_memory_limit_bytes is missing or unlimited.
+        let cache = budget_from(&[
+            (ENV_DISPATCH_MODE, "cache"),
+            (ENV_SELECTED_SIZE, "5000"),
+            (ENV_CGROUP_LIMIT_BYTES, "536870912"),
+        ]);
+        assert_eq!(cache.memory_ceiling_bytes, Some(536_870_912));
+        assert_eq!(cache.retained_memfd_bytes, Some(0));
+        assert_eq!(cache.available_memory_bytes(), Some(536_870_912));
+
+        // Unlimited sentinel yields None.
+        let unlimited = budget_from(&[(
+            ENV_CGROUP_EFFECTIVE_LIMIT_BYTES,
+            &UNLIMITED_CGROUP_V1_THRESHOLD.to_string(),
+        )]);
+        assert_eq!(unlimited.memory_ceiling_bytes, None);
+        assert_eq!(unlimited.available_memory_bytes(), None);
+        assert_eq!(unlimited.recommended_memory_budget_default(), None);
+    }
+
+    #[test]
+    fn rounds_and_clamps_worker_threads() {
+        let b = budget_from(&[(ENV_CGROUP_CPUS, "2.25")]);
+        assert_eq!(b.recommended_worker_threads(8), 2);
+        assert_eq!(
+            b.recommended_worker_threads_with_rounding(8, CpuRounding::Ceil),
+            3
+        );
+        assert_eq!(
+            b.recommended_worker_threads_with_rounding(1, CpuRounding::Ceil),
+            1
+        );
+        assert_eq!(
+            b.recommended_worker_threads_with_rounding(0, CpuRounding::Floor),
+            1
+        );
+
+        let fractional = budget_from(&[(ENV_CGROUP_CPUS, "0.25")]);
+        assert_eq!(fractional.recommended_worker_threads(8), 1);
+
+        let none = budget_from(&[]);
+        assert_eq!(none.recommended_worker_threads(4), 4);
+        assert!(none.recommended_worker_threads_default() >= 1);
+
+        let bad_quota = CgroupBudget {
+            memory_ceiling_bytes: None,
+            retained_memfd_bytes: None,
+            cpu_quota: Some(f64::NAN),
+        };
+        assert_eq!(bad_quota.recommended_worker_threads(4), 4);
+    }
+}

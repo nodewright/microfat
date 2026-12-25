@@ -1,0 +1,13 @@
+[package]
+name = "microfat-runtimeinfo"
+description = "Lightweight runtime metadata, verified executable resolution, cgroup budget helpers, and child environment hygiene for microfat-packaged Rust binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+microfat-stub-core = { path = "../microfat-stub-core" }
+
+[lints]
+workspace = true
