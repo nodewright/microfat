@@ -1,9 +1,11 @@
 package pack
 
 import (
+	"bytes"
 	"debug/elf"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/microarch"
 )
 
@@ -111,6 +114,10 @@ func DiscoverVariants(opts DiscoverOptions) (*DiscoveryResult, error) {
 	if !dirInfo.IsDir() {
 		return nil, fmt.Errorf("%w: variant dir %s is not a directory", ErrVariantNotFound, cleanDir)
 	}
+	walkRoot, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve variant dir %s: %w", ErrVariantNotFound, cleanDir, err)
+	}
 
 	state := &discoveryState{
 		targetOS:   targetOS,
@@ -120,20 +127,20 @@ func DiscoverVariants(opts DiscoverOptions) (*DiscoveryResult, error) {
 	}
 
 	inspected := 0
-	walkErr := filepath.WalkDir(cleanDir, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if path == cleanDir {
+		if path == walkRoot {
 			return nil
 		}
-		rel, relErr := filepath.Rel(cleanDir, path)
+		rel, relErr := filepath.Rel(walkRoot, path)
 		if relErr != nil {
 			return relErr
 		}
 		depth := strings.Count(rel, string(filepath.Separator)) + 1
 		if d.IsDir() {
-			if depth > maxDepth {
+			if depth >= maxDepth {
 				return filepath.SkipDir
 			}
 			return nil
@@ -183,6 +190,33 @@ func statExistingPaths(paths []string) []os.FileInfo {
 }
 
 func (s *discoveryState) inspectCandidate(path string) error {
+	preStat, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			s.skipped = append(s.skipped, path)
+			return nil
+		}
+		return fmt.Errorf("stat candidate %s: %w", path, err)
+	}
+	if !preStat.Mode().IsRegular() || s.isExcluded(preStat) {
+		s.skipped = append(s.skipped, path)
+		return nil
+	}
+	if preStat.Size() > format.MaxPayloadSize {
+		isELF, peekErr := peekHasELFMagic(path)
+		if peekErr != nil {
+			if errors.Is(peekErr, os.ErrNotExist) {
+				s.skipped = append(s.skipped, path)
+				return nil
+			}
+			return fmt.Errorf("opening candidate %s: %w", path, peekErr)
+		}
+		if !isELF {
+			s.skipped = append(s.skipped, path)
+			return nil
+		}
+	}
+
 	f, size, err := openBoundedReaderAt(path, format.MaxPayloadSize)
 	if err != nil {
 		if errors.Is(err, ErrInvalidELF) || errors.Is(err, os.ErrNotExist) {
@@ -231,6 +265,24 @@ func (s *discoveryState) inspectCandidate(path string) error {
 	s.variants[level] = path
 	s.entries = append(s.entries, DiscoveredVariant{Level: level, Path: path, Source: source})
 	return nil
+}
+
+func peekHasELFMagic(path string) (bool, error) {
+	f, err := inputfile.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var magic [len(elf.ELFMAG)]byte
+	_, err = io.ReadFull(f, magic[:])
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(magic[:], []byte(elf.ELFMAG)), nil
 }
 
 func matchesDiscoveryPlatform(f *elf.File, targetArch string) bool {
