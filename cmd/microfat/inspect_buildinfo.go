@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/nodewright/microfat/internal/pack"
 )
@@ -87,7 +88,14 @@ func printVariantBuildInfo(out io.Writer, v pack.VariantBuildInfo) {
 		}
 	}
 	if v.FDOPackage != nil {
-		_, _ = fmt.Fprintf(out, "        FDO package: %s %s %s\n", v.FDOPackage.Type, v.FDOPackage.Name, v.FDOPackage.Version)
+		fields := []string{v.FDOPackage.Type, v.FDOPackage.Name, v.FDOPackage.Version}
+		parts := make([]string, 0, len(fields))
+		for _, field := range fields {
+			if field != "" {
+				parts = append(parts, field)
+			}
+		}
+		_, _ = fmt.Fprintf(out, "        FDO package: %s\n", strings.Join(parts, " "))
 	} else if v.FDOPackageError != "" {
 		_, _ = fmt.Fprintf(out, "        FDO package: error (%s)\n", v.FDOPackageError)
 	}

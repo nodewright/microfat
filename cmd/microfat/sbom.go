@@ -269,7 +269,7 @@ func convertCrateDeps(in []pack.CrateDep) []sbom.CrateDep {
 	}
 	out := make([]sbom.CrateDep, len(in))
 	for i, c := range in {
-		out[i] = sbom.CrateDep{Name: c.Name, Version: c.Version}
+		out[i] = sbom.CrateDep{Name: c.Name, Version: c.Version, Source: c.Source, Kind: c.Kind}
 	}
 	return out
 }

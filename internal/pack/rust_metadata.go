@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -44,10 +45,9 @@ const (
 	ntFDOPackagingMeta    = uint32(0xcafe1a7e)
 	depV0SectionName      = ".dep-v0"
 	fdoPackageSectionName = ".note.package"
-
-	asciiControlLimit = 0x20
-	asciiDEL          = 0x7f
 )
+
+var errFDONoteInvalid = errors.New("invalid FDO packaging metadata note")
 
 // FDOPackageMetadata captures standard Linux NT_FDO_PACKAGING_METADATA (.note.package) fields.
 type FDOPackageMetadata struct {
@@ -70,10 +70,18 @@ type depV0Document struct {
 	} `json:"packages"`
 }
 
-func hasASCIIControl(s string) bool {
-	for i := range len(s) {
-		c := s[i]
-		if c < asciiControlLimit || c == asciiDEL {
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWhitespace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
 			return true
 		}
 	}
@@ -123,6 +131,9 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 	if err := decodeStrictJSON(raw, &doc); err != nil {
 		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
 	}
+	if doc.Packages == nil {
+		return "", "", nil, errors.New("cargo-auditable .dep-v0 missing packages array")
+	}
 	if len(doc.Packages) > maxDepV0Packages {
 		return "", "", nil, fmt.Errorf("cargo-auditable .dep-v0 package count %d exceeds %d",
 			len(doc.Packages), maxDepV0Packages)
@@ -133,8 +144,12 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 		if strings.TrimSpace(pkg.Name) == "" || strings.TrimSpace(pkg.Version) == "" {
 			return "", "", nil, errors.New("cargo-auditable .dep-v0 package has empty name or version")
 		}
-		if hasASCIIControl(pkg.Name) || hasASCIIControl(pkg.Version) {
+		if hasControlChar(pkg.Name) || hasControlChar(pkg.Version) ||
+			hasControlChar(pkg.Source) || hasControlChar(pkg.Kind) {
 			return "", "", nil, errors.New("cargo-auditable .dep-v0 package contains control characters")
+		}
+		if hasWhitespace(pkg.Name) || hasWhitespace(pkg.Version) {
+			return "", "", nil, errors.New("cargo-auditable .dep-v0 package contains whitespace in name or version")
 		}
 		if pkg.Root {
 			hasRoot = true
@@ -151,20 +166,28 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 		if hasRoot && pkg.Root {
 			continue
 		}
-		dep := CrateDep{Name: pkg.Name, Version: pkg.Version}
+		dep := CrateDep{Name: pkg.Name, Version: pkg.Version, Source: pkg.Source, Kind: pkg.Kind}
 		if _, dup := seen[dep]; dup {
 			continue
 		}
 		seen[dep] = struct{}{}
 		deps = append(deps, dep)
 	}
-	slices.SortFunc(deps, func(a, b CrateDep) int {
-		if c := cmp.Compare(a.Name, b.Name); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Version, b.Version)
-	})
+	slices.SortFunc(deps, compareCrateDep)
 	return rootName, rootVersion, deps, nil
+}
+
+func compareCrateDep(a, b CrateDep) int {
+	if c := cmp.Compare(a.Name, b.Name); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Version, b.Version); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Source, b.Source); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Kind, b.Kind)
 }
 
 func parseFDOPackageNoteJSON(desc []byte) (*FDOPackageMetadata, error) {
@@ -181,7 +204,7 @@ func parseFDOPackageNoteJSON(desc []byte) (*FDOPackageMetadata, error) {
 		return nil, fmt.Errorf("decoding FDO packaging metadata JSON: %w", err)
 	}
 	for _, val := range []string{meta.Type, meta.Name, meta.Version, meta.OS, meta.OSVersion, meta.Architecture, meta.BuildID} {
-		if hasASCIIControl(val) {
+		if hasControlChar(val) {
 			return nil, errors.New("FDO packaging metadata contains control characters")
 		}
 	}
@@ -240,6 +263,9 @@ func readBoundedNamedSections(
 		return nil
 	}
 	strHdr := shTable[shstrndx*elf64ShdrBytes : (shstrndx+1)*elf64ShdrBytes]
+	if elf.SectionType(order.Uint32(strHdr[elf64ShTypeOff:elf64ShTypeEnd])) != elf.SHT_STRTAB {
+		return nil
+	}
 	strOff := order.Uint64(strHdr[elf64ShOffOff : elf64ShOffOff+elf64FieldUint64])
 	strSize := order.Uint64(strHdr[elf64ShSizeOff : elf64ShSizeOff+elf64FieldUint64])
 	if strSize == 0 || strSize > maxELFShstrtabBytes || strOff > fileSize || strSize > fileSize-strOff {
@@ -268,6 +294,9 @@ func readBoundedNamedSections(
 		}
 		name := string(tail[:nul])
 		if _, ok := want[name]; !ok {
+			continue
+		}
+		if _, exists := found[name]; exists {
 			continue
 		}
 		found[name] = boundedELFSection{
@@ -359,21 +388,29 @@ func extractFDONoteFromProgs(r io.ReaderAt, fileSize uint64, f *elf.File) (*FDOP
 		if p.Type != elf.PT_NOTE || p.Filesz == 0 {
 			continue
 		}
+		if p.Off > fileSize || p.Filesz > fileSize-p.Off {
+			continue
+		}
 		if p.Filesz > maxVariantNoteSegmentBytes || p.Filesz > maxVariantTotalNoteBytes-totalBytes {
 			continue
 		}
 		totalBytes += p.Filesz
-		if p.Off > fileSize || p.Filesz > fileSize-p.Off {
-			continue
-		}
 		data, err := readExactAt(r, p.Off, p.Filesz)
 		if err != nil {
 			continue
 		}
 		meta, found, err := parseFDONoteSegment(data, f.ByteOrder, p.Align)
-		if err != nil || found {
-			return meta, found, err
+		if err != nil && !errors.Is(err, errFDONoteInvalid) && p.Align == elfNoteAlign8 {
+			// FDO .note.package notes are 4-byte aligned even when packed in a p_align==8 PT_NOTE.
+			meta, found, err = parseFDONoteSegment(data, f.ByteOrder, elfNoteAlign)
 		}
+		if found {
+			return meta, true, nil
+		}
+		if errors.Is(err, errFDONoteInvalid) {
+			return nil, false, err
+		}
+		// Unrelated PT_NOTE framing errors must not abort scanning later segments or .note.package.
 	}
 	return nil, false, nil
 }
@@ -385,7 +422,7 @@ func parseFDONoteSegment(data []byte, order binary.ByteOrder, pAlign uint64) (*F
 		if owner == fdoNoteOwner && noteType == ntFDOPackagingMeta {
 			meta, pErr := parseFDOPackageNoteJSON(desc)
 			if pErr != nil {
-				return false, pErr
+				return false, fmt.Errorf("%w: %w", errFDONoteInvalid, pErr)
 			}
 			parsed = meta
 			found = true
