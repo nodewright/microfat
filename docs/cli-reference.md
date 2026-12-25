@@ -405,6 +405,13 @@ microfat pack \
   -v v9.0=dist/app_arm64_v90 \
   -o bin/myapp-arm64
 
+# Auto-discover Linux ELF variants in a directory and atomically verify before publishing
+microfat pack \
+  --variant-dir dist \
+  --verify \
+  --name myapp \
+  -o bin/myapp
+
 # Declarative build using manifest file
 microfat pack --manifest pgo.yaml -o bin/myapp
 ```
@@ -419,6 +426,8 @@ microfat pack --manifest pgo.yaml -o bin/myapp
 | `--os` | *(none)* | `string` | `"linux"` | Target operating system. |
 | `--arch` | *(none)* | `string` | `"amd64"` | Target architecture (`amd64` or `arm64`). |
 | `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (e.g. `-v v1=bin/v1 -v v3=bin/v3`). |
+| `--variant-dir` | *(none)* | `string` | `""` | Tool-agnostic directory to auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0` notes (mutually exclusive with `--variant`, `--manifest`, and `--skip-elf-validation`). |
+| `--verify` | *(none)* | `bool` | `false` | Atomically run SHA-256 payload verification and cross-variant Go/Cargo `buildinfo` drift checks on the staged container before renaming to `--output` (available on `pack`, `pack --manifest`, and `pgo-pack`). |
 | `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
 | `--compression` | *(none)* | `string` | `""` | Compression algorithm: `zstd`, `lz4`, `none` (e.g. `zstd:11`). |
 | `--compression-level` | *(none)* | `string` | `""` | Compression level override: `fastest`, `default`, `better`, `best`, or number. |

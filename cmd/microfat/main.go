@@ -593,12 +593,12 @@ func creationDate(epoch int64) string {
 func newPackCmd() *cobra.Command {
 	var flags builder.BuildOptions
 	var (
-		appName, targetOS, targetArch string
-		rawVariants, rawCompression   []string
+		appName, targetOS, targetArch, variantDir string
+		rawVariants, rawCompression               []string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "pack [--manifest <file> | [--stub <stub>] -v <level>=<path> ... -o <output>]",
+		Use:   "pack [--manifest <file> | [--stub <stub>] (-v <level>=<path> ... | --variant-dir <dir>) -o <output>]",
 		Short: "Package multiple Linux ELF microarchitecture binaries into a single fat binary",
 		Long: `Package multiple Linux ELF microarchitecture binaries into a single fat binary.
 Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible creation metadata.`,
@@ -624,7 +624,7 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 				}
 				return runManifestPack(cmd, flags, rawCompression)
 			}
-			return runDirectPack(cmd, flags, appName, targetOS, targetArch, rawVariants, rawCompression)
+			return runDirectPack(cmd, flags, appName, targetOS, targetArch, variantDir, rawVariants, rawCompression)
 		},
 	}
 
@@ -636,6 +636,8 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 	cmd.Flags().StringVar(&targetArch, "arch", "amd64", "Target architecture (amd64 or arm64)")
 	cmd.Flags().StringArrayVarP(&rawVariants, "variant", "v", nil,
 		"Variant mapping in <level>=<path> format (e.g. -v v1=bin/v1 -v v3=bin/v3 for amd64, or -v v8.0=bin/v80 -v v8.2=bin/v82 for arm64)")
+	cmd.Flags().StringVar(&variantDir, "variant-dir", "",
+		"Directory to auto-discover Linux ELF variants via Go debug/buildinfo and AMD64 NT_GNU_PROPERTY_TYPE_0 notes")
 	cmd.Flags().IntVarP(&flags.Concurrency, "concurrency", "j", 0, "Number of concurrent compiler workers (when using --manifest)")
 
 	bindManifestBuildFlags(cmd, &flags, &rawCompression)
@@ -836,7 +838,7 @@ func validatePackBuildFlags(cmd *cobra.Command, flags builder.BuildOptions) erro
 }
 
 func rejectConflictingDirectPackFlags(cmd *cobra.Command) error {
-	for _, name := range []string{"name", "os", "arch", "variant"} {
+	for _, name := range []string{"name", "os", "arch", "variant", "variant-dir"} {
 		if cmd.Flags().Changed(name) {
 			return fmt.Errorf("flag --manifest cannot be combined with direct-pack flag --%s", name)
 		}
@@ -910,6 +912,7 @@ func runManifestPack(cmd *cobra.Command, flags builder.BuildOptions, rawCompress
 	}
 	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
 	printPackResultDetails(res.Index, nil, res.V3PruneReport)
+	printPostPackVerifySummary(cmd.OutOrStdout(), res.VerifyReport)
 	if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 	}
@@ -919,7 +922,7 @@ func runManifestPack(cmd *cobra.Command, flags builder.BuildOptions, rawCompress
 func runDirectPack(
 	cmd *cobra.Command,
 	flags builder.BuildOptions,
-	appName, targetOS, targetArch string,
+	appName, targetOS, targetArch, variantDir string,
 	rawVariants, rawCompression []string,
 ) error {
 	targetOS, err := pack.NormalizeTargetOS(targetOS)
@@ -933,17 +936,15 @@ func runDirectPack(
 	if err != nil {
 		return err
 	}
-	variants, err := parseRawVariants(rawVariants)
-	if err != nil {
+	if err := validateDirectPackVariantFlags(cmd, variantDir, rawVariants, flags.SkipELFValidation); err != nil {
 		return err
 	}
-	levels := make([]string, 0, len(variants))
-	for level := range variants {
-		levels = append(levels, level)
-	}
-	flags.VariantCompression, err = parseVariantCompression(rawCompression, targetArch, levels)
-	if err != nil {
-		return err
+	var variants map[string]string
+	if variantDir == "" && len(rawVariants) > 0 {
+		variants, flags.VariantCompression, err = parseDirectVariantOverrides(rawVariants, rawCompression, targetArch)
+		if err != nil {
+			return err
+		}
 	}
 	if err := codec.ValidateCompression(flags.Profile, flags.Compression, flags.CompressionLevel); err != nil {
 		return fmt.Errorf("invalid compression options: %w", err)
@@ -964,8 +965,15 @@ func runDirectPack(
 	if flags.OutputPath == "" {
 		return errors.New("required flag(s) \"output\" not set (or specify --manifest)")
 	}
-	if len(rawVariants) == 0 {
-		return errors.New("required flag(s) \"variant\" not set (or specify --manifest)")
+	if variants == nil {
+		variants, err = resolveDirectPackVariants(cmd, variantDir, targetOS, targetArch, actualStubPath, flags.OutputPath, rawVariants)
+		if err != nil {
+			return err
+		}
+		flags.VariantCompression, err = parseVariantsCompressionForMap(rawCompression, targetArch, variants)
+		if err != nil {
+			return err
+		}
 	}
 
 	opts := pack.DefaultOptions()
@@ -984,6 +992,7 @@ func runDirectPack(
 	opts.SkipELFValidation = flags.SkipELFValidation
 	opts.AllowMixedABI = flags.AllowMixedABI
 	opts.AllowTierMismatch = flags.AllowTierMismatch
+	opts.VerifyOutput = flags.VerifyOutput
 	var artifactABIReport *pack.ArtifactABIReport
 	opts.ABIReportCallback = func(report *pack.ArtifactABIReport) {
 		artifactABIReport = report
@@ -991,6 +1000,10 @@ func runDirectPack(
 	var pruneReport *pack.V3PruneReport
 	opts.V3PruneReportCallback = func(report *pack.V3PruneReport) {
 		pruneReport = report
+	}
+	var verifyReport *pack.PostPackVerifyReport
+	opts.VerifyReportCallback = func(report *pack.PostPackVerifyReport) {
+		verifyReport = report
 	}
 	flags.V3ChunkSize = explicitV3ChunkSize(cmd, flags.V3ChunkSize)
 	applyDirectPackFlags(&opts, flags)
@@ -1018,6 +1031,7 @@ func runDirectPack(
 
 	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(idx.Variants), flags.OutputPath)
 	printPackResultDetails(idx, nil, pruneReport)
+	printPostPackVerifySummary(cmd.OutOrStdout(), verifyReport)
 	if err := printABIReport(cmd.OutOrStdout(), artifactABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", flags.OutputPath, err)
 	}
@@ -1069,6 +1083,8 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions)")
 	cmd.Flags().BoolVar(&flags.AllowTierMismatch, "allow-tier-mismatch", false,
 		"Allow packaging ELF variants or stubs whose microarchitecture tier metadata mismatches the declared tier")
+	cmd.Flags().BoolVar(&flags.VerifyOutput, "verify", false,
+		"Atomically verify SHA-256 payload integrity and cross-variant buildinfo dependency drift before publishing output")
 	cmd.Flags().BoolVar(&flags.KeepIntermediates, "keep-intermediates", false, "Keep intermediate compiled variant ELF binaries")
 	cmd.Flags().StringVar(&flags.GoBinary, "go-binary", "", "Path to Go toolchain binary (defaults to $GO or 'go')")
 	cmd.Flags().StringVar(&flags.CargoBinary, "cargo-binary", "",
@@ -1130,6 +1146,7 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 
 			fmt.Printf("\nSuccessfully built and packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
 			printPackResultDetails(res.Index, res.VariantPGOApplied, res.V3PruneReport)
+			printPostPackVerifySummary(cmd.OutOrStdout(), res.VerifyReport)
 			if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
 				return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 			}

@@ -62,7 +62,7 @@ func assembleAndFinalizeProfitableArtifact(
 	if err != nil {
 		return nil, err
 	}
-	if err := finalizeOutputFile(tmpFile, tmpPath, opts.OutputPath, opts.Permissions); err != nil {
+	if err := finalizeVerifiedOutputFile(tmpFile, tmpPath, opts); err != nil {
 		return nil, err
 	}
 	return idx, nil
