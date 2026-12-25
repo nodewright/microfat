@@ -1364,4 +1364,63 @@ func TestABI_R3_CoverageAndBudgetBoundaries(t *testing.T) {
 		_, err := CompareVariantABIsWithOptions([]*VariantABIReport{r1, r2}, true, limits)
 		require.Error(t, err)
 	})
+
+	t.Run("rpath_runpath_budget_and_origin_presentation_exactness", func(t *testing.T) {
+		t.Parallel()
+		rpathTooMany := &VariantABIReport{Level: "v1", RPaths: make([]string, MaxDynamicEntries+1)}
+		_, err := CompareVariantABIs([]*VariantABIReport{rpathTooMany}, false)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		runpathTooMany := &VariantABIReport{Level: "v1", RunPaths: make([]string, MaxDynamicEntries+1)}
+		_, err = CompareVariantABIs([]*VariantABIReport{runpathTooMany}, false)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		rpathTooBig := &VariantABIReport{Level: "v1", RPaths: []string{string(make([]byte, MaxABIStringBytesPerInput+1))}}
+		_, err = CompareVariantABIs([]*VariantABIReport{rpathTooBig}, false)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		runpathTooBig := &VariantABIReport{Level: "v1", RunPaths: []string{string(make([]byte, MaxABIStringBytesPerInput+1))}}
+		_, err = CompareVariantABIs([]*VariantABIReport{runpathTooBig}, false)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		// Report byte budget accounts for RPaths and RunPaths.
+		limitsTiny := defaultABILimits
+		limitsTiny.MaxArtifactReportBytes = 300
+		_, err = CompareVariantABIsWithOptions([]*VariantABIReport{{
+			Level:        "v1",
+			RPaths:       []string{string(make([]byte, 160))},
+			RunPaths:     []string{string(make([]byte, 160))},
+			Completeness: MetadataComplete,
+		}}, false, limitsTiny)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		// $ORIGIN warning budget in parseBoundedDynamicStrings / appendOriginSearchPathWarnings.
+		strtab := []byte("\x00$ORIGIN/lib\x00")
+		accFull := &inputAccounting{maxStringBytes: 16}
+		parsed, err := parseBoundedDynamicStrings(strtab, uint64(len(strtab)), []uint64{1}, accFull, "DT_RUNPATH", false)
+		require.NoError(t, err)
+		err = appendOriginSearchPathWarnings(&VariantABIReport{}, accFull, "DT_RUNPATH", parsed)
+		require.ErrorIs(t, err, ErrABIResourceLimit)
+
+		// Presentation byte count exactness with $ORIGIN warnings + DeploymentDisclaimer.
+		artRep := &ArtifactABIReport{
+			Status:     ComparisonConsistent,
+			Consistent: true,
+			Variants: []*VariantABIReport{
+				{Level: "v1", Linkage: LinkageDynamic, HasInterpreter: true, Interpreter: testLdLinux, Completeness: MetadataComplete},
+			},
+			Warnings: []string{
+				"non-origin warning omitted from CLI notes",
+				"payload declares DT_RUNPATH \"$ORIGIN/lib\\x1b\" containing $ORIGIN",
+			},
+			DeploymentDisclaimer: "disclaimer text",
+		}
+		measured, err := MeasureABIReportPresentation(artRep)
+		require.NoError(t, err)
+		var buf bytes.Buffer
+		require.NoError(t, RenderABIReport(&buf, artRep))
+		assert.Equal(t, measured, uint64(buf.Len()))
+		assert.Contains(t, buf.String(), "  [!] Warning: payload declares DT_RUNPATH")
+		assert.NotContains(t, buf.String(), "non-origin warning omitted")
+	})
 }

@@ -983,6 +983,7 @@ func runDirectPack(
 	opts.CreatedUnix = flags.CreatedUnix
 	opts.SkipELFValidation = flags.SkipELFValidation
 	opts.AllowMixedABI = flags.AllowMixedABI
+	opts.AllowTierMismatch = flags.AllowTierMismatch
 	var artifactABIReport *pack.ArtifactABIReport
 	opts.ABIReportCallback = func(report *pack.ArtifactABIReport) {
 		artifactABIReport = report
@@ -1066,8 +1067,12 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Skip ELF platform, architecture and executable structure validation")
 	cmd.Flags().BoolVar(&flags.AllowMixedABI, "allow-mixed-abi", false,
 		"Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions)")
+	cmd.Flags().BoolVar(&flags.AllowTierMismatch, "allow-tier-mismatch", false,
+		"Allow packaging ELF variants or stubs whose microarchitecture tier metadata mismatches the declared tier")
 	cmd.Flags().BoolVar(&flags.KeepIntermediates, "keep-intermediates", false, "Keep intermediate compiled variant ELF binaries")
 	cmd.Flags().StringVar(&flags.GoBinary, "go-binary", "", "Path to Go toolchain binary (defaults to $GO or 'go')")
+	cmd.Flags().StringVar(&flags.CargoBinary, "cargo-binary", "",
+		"Path to Cargo toolchain binary for toolchain: cargo manifests (defaults to $CARGO or 'cargo')")
 }
 
 func newPgoPackCmd() *cobra.Command {

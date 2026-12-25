@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nodewright/microfat/internal/codec"
@@ -15,6 +16,13 @@ import (
 	"github.com/nodewright/microfat/internal/microarch"
 	"github.com/nodewright/microfat/internal/pack"
 	"gopkg.in/yaml.v3"
+)
+
+// Supported builder manifest toolchains.
+const (
+	ToolchainGo    = "go"
+	ToolchainCargo = "cargo"
+	ToolchainExec  = "exec"
 )
 
 // Standard error definitions for builder operations.
@@ -43,10 +51,29 @@ type CompressionConfig struct {
 	DictSize       int    `json:"dict_size,omitempty" yaml:"dict_size,omitempty"`
 }
 
+// CargoConfig defines declarative Cargo build parameters when toolchain is "cargo".
+type CargoConfig struct {
+	ManifestPath      string   `json:"manifest_path,omitempty" yaml:"manifest_path,omitempty"`
+	Binary            string   `json:"binary,omitempty" yaml:"binary,omitempty"`
+	Target            string   `json:"target,omitempty" yaml:"target,omitempty"`
+	Profile           string   `json:"profile,omitempty" yaml:"profile,omitempty"`
+	Locked            *bool    `json:"locked,omitempty" yaml:"locked,omitempty"`
+	Features          []string `json:"features,omitempty" yaml:"features,omitempty"`
+	NoDefaultFeatures bool     `json:"no_default_features,omitempty" yaml:"no_default_features,omitempty"`
+	Rustflags         []string `json:"rustflags,omitempty" yaml:"rustflags,omitempty"`
+}
+
+// ExecConfig defines declarative command-hook parameters when toolchain is "exec".
+type ExecConfig struct {
+	Command []string `json:"command" yaml:"command"`
+	WorkDir string   `json:"work_dir,omitempty" yaml:"work_dir,omitempty"`
+}
+
 // Manifest defines the declarative configuration for compiling and packaging
-// a multi-microarchitecture Go binary with Profile-Guided Optimization (PGO).
+// a multi-microarchitecture binary with Profile-Guided Optimization (PGO).
 type Manifest struct {
 	AppName              string             `json:"name,omitempty" yaml:"name,omitempty"`
+	Toolchain            string             `json:"toolchain,omitempty" yaml:"toolchain,omitempty"`
 	Package              string             `json:"package,omitempty" yaml:"package,omitempty"`
 	Output               string             `json:"output,omitempty" yaml:"output,omitempty"`
 	Stub                 string             `json:"stub,omitempty" yaml:"stub,omitempty"`
@@ -62,6 +89,8 @@ type Manifest struct {
 	BuildFlags           []string           `json:"build_flags,omitempty" yaml:"build_flags,omitempty"`
 	Tags                 []string           `json:"tags,omitempty" yaml:"tags,omitempty"`
 	Env                  map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
+	Cargo                *CargoConfig       `json:"cargo,omitempty" yaml:"cargo,omitempty"`
+	Exec                 *ExecConfig        `json:"exec,omitempty" yaml:"exec,omitempty"`
 	Compression          *CompressionConfig `json:"compression,omitempty" yaml:"compression,omitempty"`
 	Variants             []VariantConfig    `json:"variants" yaml:"variants"`
 
@@ -74,6 +103,7 @@ type VariantConfig struct {
 	Level       string             `json:"level" yaml:"level"`
 	PGO         string             `json:"pgo,omitempty" yaml:"pgo,omitempty"`
 	Flags       []string           `json:"flags,omitempty" yaml:"flags,omitempty"`
+	Rustflags   []string           `json:"rustflags,omitempty" yaml:"rustflags,omitempty"`
 	Env         map[string]string  `json:"env,omitempty" yaml:"env,omitempty"`
 	Compression *CompressionConfig `json:"compression,omitempty" yaml:"compression,omitempty"`
 }
@@ -134,11 +164,18 @@ func ParseManifest(data []byte, ext string) (*Manifest, error) {
 
 // ValidateManifest verifies the semantic integrity and required fields of a Manifest.
 func ValidateManifest(m *Manifest) error {
+	if m == nil {
+		return ErrInvalidManifest
+	}
 	if m.Package == "" {
 		m.Package = "."
 	}
 	if m.TargetArch == "" {
 		m.TargetArch = "amd64"
+	}
+
+	if err := normalizeAndValidateToolchain(m); err != nil {
+		return err
 	}
 
 	targetArchLower := strings.ToLower(m.TargetArch)
@@ -188,6 +225,10 @@ func ValidateManifest(m *Manifest) error {
 		if err := validateCompressionConfig(v.Compression, m.Compression, fmt.Sprintf("variant %s", normLevel)); err != nil {
 			return err
 		}
+		if m.Toolchain != ToolchainCargo && len(v.Rustflags) > 0 {
+			return fmt.Errorf("%w: variant %s rustflags are only supported when toolchain is %q",
+				ErrInvalidManifest, normLevel, ToolchainCargo)
+		}
 
 		if _, exists := seenLevels[normLevel]; exists {
 			return fmt.Errorf("%w: %q (normalized %q)", ErrDuplicateVariant, v.Level, normLevel)
@@ -196,7 +237,173 @@ func ValidateManifest(m *Manifest) error {
 		m.Variants[i].Level = normLevel
 	}
 
+	if err := validateToolchainSpecifics(m); err != nil {
+		return err
+	}
+
 	return validateTargetEnvironment(m)
+}
+
+func normalizeAndValidateToolchain(m *Manifest) error {
+	toolchain := strings.ToLower(strings.TrimSpace(m.Toolchain))
+	if toolchain == "" {
+		toolchain = ToolchainGo
+	}
+	switch toolchain {
+	case ToolchainGo, ToolchainCargo, ToolchainExec:
+		m.Toolchain = toolchain
+	default:
+		return fmt.Errorf("%w: unsupported toolchain %q (expected %q, %q, or %q)",
+			ErrInvalidManifest, m.Toolchain, ToolchainGo, ToolchainCargo, ToolchainExec)
+	}
+	if m.Cargo != nil && m.Toolchain != ToolchainCargo {
+		return fmt.Errorf("%w: cargo configuration is only supported when toolchain is %q", ErrInvalidManifest, ToolchainCargo)
+	}
+	if m.Exec != nil && m.Toolchain != ToolchainExec {
+		return fmt.Errorf("%w: exec configuration is only supported when toolchain is %q", ErrInvalidManifest, ToolchainExec)
+	}
+	if m.Toolchain != ToolchainGo && len(m.Tags) > 0 {
+		return fmt.Errorf("%w: tags are only supported when toolchain is %q", ErrInvalidManifest, ToolchainGo)
+	}
+	return nil
+}
+
+func validateToolchainSpecifics(m *Manifest) error {
+	switch m.Toolchain {
+	case ToolchainCargo:
+		return validateCargoManifest(m)
+	case ToolchainExec:
+		return validateExecManifest(m)
+	default:
+		return nil
+	}
+}
+
+func validateCargoManifest(m *Manifest) error {
+	var rootRustflags []string
+	if m.Cargo != nil {
+		if m.Cargo.Target != "" && !isSupportedCargoTarget(m.TargetArch, m.Cargo.Target) {
+			return fmt.Errorf("%w: unsupported cargo target %q for target_arch %s",
+				ErrInvalidManifest, m.Cargo.Target, m.TargetArch)
+		}
+		for _, field := range []struct {
+			name string
+			val  string
+		}{
+			{"cargo.manifest_path", m.Cargo.ManifestPath},
+			{"cargo.binary", m.Cargo.Binary},
+			{"cargo.target", m.Cargo.Target},
+			{"cargo.profile", m.Cargo.Profile},
+		} {
+			if strings.Contains(field.val, "\x00") {
+				return fmt.Errorf("%w: %s contains NUL", ErrInvalidManifest, field.name)
+			}
+		}
+		for _, feat := range m.Cargo.Features {
+			if strings.Contains(feat, "\x00") {
+				return fmt.Errorf("%w: cargo.features contains NUL", ErrInvalidManifest)
+			}
+		}
+		rootRustflags = m.Cargo.Rustflags
+	}
+
+	if err := validateCargoDisallowedFlags(m.BuildFlags, "manifest build_flags"); err != nil {
+		return err
+	}
+	for _, v := range m.Variants {
+		contextStr := fmt.Sprintf("variant %s", v.Level)
+		if err := validateCargoDisallowedFlags(v.Flags, contextStr+" flags"); err != nil {
+			return err
+		}
+		combined := make([]string, 0, len(rootRustflags)+len(v.Rustflags))
+		combined = append(combined, rootRustflags...)
+		combined = append(combined, v.Rustflags...)
+		if err := microarch.ValidateRustflagsForTier(m.TargetArch, v.Level, combined); err != nil {
+			return fmt.Errorf("%w: invalid rustflags for %s: %w", ErrInvalidManifest, contextStr, err)
+		}
+	}
+	return nil
+}
+
+func isSupportedCargoTarget(targetArch, target string) bool {
+	switch targetArch {
+	case microarch.ArchAMD64:
+		return target == "x86_64-unknown-linux-musl" || target == "x86_64-unknown-linux-gnu"
+	case microarch.ArchARM64:
+		return target == "aarch64-unknown-linux-musl" || target == "aarch64-unknown-linux-gnu"
+	default:
+		return false
+	}
+}
+
+func validateCargoDisallowedFlags(flags []string, contextStr string) error {
+	for _, flag := range flags {
+		if strings.Contains(flag, "\x00") {
+			return fmt.Errorf("%w: build flag %q in %s contains NUL", ErrInvalidManifest, flag, contextStr)
+		}
+		if isCargoControlledFlag(strings.TrimSpace(flag)) {
+			return fmt.Errorf("%w: flag %q in %s is controlled by the cargo toolchain driver",
+				ErrInvalidManifest, flag, contextStr)
+		}
+	}
+	return nil
+}
+
+func isCargoControlledFlag(flag string) bool {
+	if !strings.HasPrefix(flag, "--") && (strings.HasPrefix(flag, "-p") || strings.HasPrefix(flag, "-m")) {
+		return true
+	}
+	switch flag {
+	case "--message-format", "--target", "--target-dir", "--manifest-path", "--package", "--bin":
+		return true
+	}
+	for _, prefix := range []string{
+		"--message-format=",
+		"--target=",
+		"--target-dir=",
+		"--manifest-path=",
+		"--package=",
+		"--bin=",
+	} {
+		if strings.HasPrefix(flag, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExecManifest(m *Manifest) error {
+	if m.Exec == nil || len(m.Exec.Command) == 0 || strings.TrimSpace(m.Exec.Command[0]) == "" {
+		return fmt.Errorf("%w: exec.command must be a non-empty list with a non-empty executable", ErrInvalidManifest)
+	}
+	if strings.Contains(m.Exec.WorkDir, "\x00") {
+		return fmt.Errorf("%w: exec.work_dir contains NUL", ErrInvalidManifest)
+	}
+	hasOutputPlaceholder := false
+	for _, arg := range m.Exec.Command {
+		if strings.Contains(arg, "\x00") {
+			return fmt.Errorf("%w: exec.command contains NUL", ErrInvalidManifest)
+		}
+		if strings.Contains(arg, execOutputPlaceholder) {
+			hasOutputPlaceholder = true
+		}
+	}
+	if !hasOutputPlaceholder {
+		return fmt.Errorf("%w: exec.command must include the {output} placeholder", ErrInvalidManifest)
+	}
+	for _, flag := range m.BuildFlags {
+		if strings.Contains(flag, "\x00") {
+			return fmt.Errorf("%w: manifest build_flags contains NUL", ErrInvalidManifest)
+		}
+	}
+	for _, v := range m.Variants {
+		for _, flag := range v.Flags {
+			if strings.Contains(flag, "\x00") {
+				return fmt.Errorf("%w: variant %s flags contains NUL", ErrInvalidManifest, v.Level)
+			}
+		}
+	}
+	return nil
 }
 
 func validateManifestFormatAndV3Options(m *Manifest) error {
@@ -259,6 +466,30 @@ func validateCompressionConfig(c, inherited *CompressionConfig, contextStr strin
 }
 
 func validateTargetEnvironment(m *Manifest) error {
+	if err := validateEnvMap(m.Env, "manifest root"); err != nil {
+		return err
+	}
+	if m.Toolchain == ToolchainCargo {
+		if err := validateCargoEnvMap(m.Env, "manifest root"); err != nil {
+			return err
+		}
+	}
+	for _, v := range m.Variants {
+		contextStr := fmt.Sprintf("variant %s", v.Level)
+		if err := validateEnvMap(v.Env, contextStr); err != nil {
+			return err
+		}
+		if m.Toolchain == ToolchainCargo {
+			if err := validateCargoEnvMap(v.Env, contextStr); err != nil {
+				return err
+			}
+		}
+	}
+
+	if m.Toolchain != ToolchainGo {
+		return nil
+	}
+
 	var tierKey, inappKey string
 	switch m.TargetArch {
 	case microarch.ArchAMD64:
@@ -273,6 +504,26 @@ func validateTargetEnvironment(m *Manifest) error {
 		return err
 	}
 	return validateVariantTargetEnvironment(m, tierKey, inappKey)
+}
+
+func validateCargoEnvMap(env map[string]string, contextStr string) error {
+	for k := range env {
+		if isForbiddenCargoRustflagsEnvKey(k) {
+			return fmt.Errorf(
+				"%w: %w: %q in %s is controlled by cargo.rustflags / variants[].rustflags",
+				ErrInvalidManifest, ErrInvalidTargetEnv, k, contextStr,
+			)
+		}
+	}
+	return nil
+}
+
+func isForbiddenCargoRustflagsEnvKey(k string) bool {
+	upper := strings.ToUpper(k)
+	if upper == "RUSTFLAGS" || upper == "CARGO_ENCODED_RUSTFLAGS" || upper == "CARGO_BUILD_RUSTFLAGS" {
+		return true
+	}
+	return strings.HasPrefix(upper, "CARGO_TARGET_") && strings.HasSuffix(upper, "_RUSTFLAGS")
 }
 
 func validateRootTargetEnvironment(m *Manifest, tierKey, inappKey string) error {
@@ -400,16 +651,37 @@ func cloneManifest(m *Manifest) *Manifest {
 	}
 	clone := *m
 	if m.BuildFlags != nil {
-		clone.BuildFlags = append([]string(nil), m.BuildFlags...)
+		clone.BuildFlags = slices.Clone(m.BuildFlags)
 	}
 	if m.Tags != nil {
-		clone.Tags = append([]string(nil), m.Tags...)
+		clone.Tags = slices.Clone(m.Tags)
 	}
 	if m.Env != nil {
 		clone.Env = make(map[string]string, len(m.Env))
 		for k, v := range m.Env {
 			clone.Env[k] = v
 		}
+	}
+	if m.Cargo != nil {
+		cargoCopy := *m.Cargo
+		if m.Cargo.Locked != nil {
+			locked := *m.Cargo.Locked
+			cargoCopy.Locked = &locked
+		}
+		if m.Cargo.Features != nil {
+			cargoCopy.Features = slices.Clone(m.Cargo.Features)
+		}
+		if m.Cargo.Rustflags != nil {
+			cargoCopy.Rustflags = slices.Clone(m.Cargo.Rustflags)
+		}
+		clone.Cargo = &cargoCopy
+	}
+	if m.Exec != nil {
+		execCopy := *m.Exec
+		if m.Exec.Command != nil {
+			execCopy.Command = slices.Clone(m.Exec.Command)
+		}
+		clone.Exec = &execCopy
 	}
 	if m.Compression != nil {
 		comp := *m.Compression
@@ -420,7 +692,10 @@ func cloneManifest(m *Manifest) *Manifest {
 		for i, v := range m.Variants {
 			varClone := v
 			if v.Flags != nil {
-				varClone.Flags = append([]string(nil), v.Flags...)
+				varClone.Flags = slices.Clone(v.Flags)
+			}
+			if v.Rustflags != nil {
+				varClone.Rustflags = slices.Clone(v.Rustflags)
 			}
 			if v.Env != nil {
 				varClone.Env = make(map[string]string, len(v.Env))

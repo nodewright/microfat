@@ -2449,6 +2449,18 @@ type V3StreamPacker struct {
 	closed    bool
 }
 
+func safeWarnFunc(fn WarnFunc) WarnFunc {
+	if fn == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	return func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn(format, args...)
+	}
+}
+
 // NewV3StreamPacker initializes a streaming Format v3 packager using EffectiveMemoryCeiling.
 func NewV3StreamPacker(opts Options) (*V3StreamPacker, error) {
 	return NewV3StreamPackerWithBudget(opts, nil)
@@ -2461,6 +2473,7 @@ func NewV3StreamPackerWithBudget(opts Options, budget *MemoryBudget) (*V3StreamP
 		return nil, fmt.Errorf("%w: streaming v3 packer requires format version %d",
 			format.ErrUnsupportedVersion, format.FormatVersion3)
 	}
+	opts.WarnFunc = safeWarnFunc(opts.WarnFunc)
 	var createdUnix int64
 	if opts.CreatedUnix == nil {
 		createdUnix = time.Now().Unix()
@@ -2504,7 +2517,9 @@ func NewV3StreamPackerWithBudget(opts Options, budget *MemoryBudget) (*V3StreamP
 		if err := validateStubForFormat(&opts); err != nil {
 			return nil, err
 		}
-		if err := validateStubMicroarchTier(opts.StubPath, opts.TargetArch, levels); err != nil {
+		if err := validateStubMicroarchTierWithOptions(
+			opts.StubPath, opts.TargetArch, levels, opts.AllowTierMismatch, opts.warnf,
+		); err != nil {
 			return nil, err
 		}
 	}
@@ -2665,6 +2680,11 @@ func (p *V3StreamPacker) readAndIngestVariant(
 }
 
 func (p *V3StreamPacker) openAndValidateVariant(canonicalIdx int, mapKey, path string) (*os.File, int64, error) {
+	tierOpts := TierValidationOptions{
+		AllowMismatch:         p.opts.AllowTierMismatch,
+		EmitAbsentNoteWarning: true,
+		Warn:                  p.opts.warnf,
+	}
 	if p.ownedRoot != nil {
 		p.ownedMu.Lock()
 		defer p.ownedMu.Unlock()
@@ -2676,7 +2696,7 @@ func (p *V3StreamPacker) openAndValidateVariant(canonicalIdx int, mapKey, path s
 		p.opts.Variants[mapKey] = cleanPath
 		if !p.opts.SkipELFValidation {
 			if err := validateVariantMicroarchTierWithOpener(
-				mapKey, cleanPath, p.opts.TargetArch, p.ownedRoot.openBoundedReaderAt,
+				mapKey, cleanPath, p.opts.TargetArch, tierOpts, p.ownedRoot.openBoundedReaderAt,
 			); err != nil {
 				return nil, 0, err
 			}
@@ -2700,7 +2720,7 @@ func (p *V3StreamPacker) openAndValidateVariant(canonicalIdx int, mapKey, path s
 	}
 	if !p.opts.SkipELFValidation {
 		if err := validateVariantMicroarchTierWithOpener(
-			mapKey, snapPath, p.opts.TargetArch, openBoundedReaderAt,
+			mapKey, snapPath, p.opts.TargetArch, tierOpts, openBoundedReaderAt,
 		); err != nil {
 			return nil, 0, err
 		}

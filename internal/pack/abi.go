@@ -200,6 +200,8 @@ type VariantABIReport struct {
 	HasInterpreter      bool                 `json:"has_interpreter"`
 	Interpreter         string               `json:"interpreter,omitempty"`
 	Dependencies        []string             `json:"dependencies,omitempty"`
+	RPaths              []string             `json:"rpaths,omitempty"`
+	RunPaths            []string             `json:"runpaths,omitempty"`
 	VersionRequirements []VersionRequirement `json:"version_requirements,omitempty"`
 	Completeness        Completeness         `json:"completeness"`
 	InspectionSource    string               `json:"inspection_source"`
@@ -1045,15 +1047,17 @@ func parseABIProgramHeaders(
 }
 
 type dynamicTags struct {
-	neededOffsets []uint64
-	strtabVaddr   uint64
-	strtabSize    uint64
-	verneedVaddr  uint64
-	verneedNum    uint64
-	hasStrtab     bool
-	hasStrsz      bool
-	hasVerneed    bool
-	hasVerneedNum bool
+	neededOffsets  []uint64
+	rpathOffsets   []uint64
+	runpathOffsets []uint64
+	strtabVaddr    uint64
+	strtabSize     uint64
+	verneedVaddr   uint64
+	verneedNum     uint64
+	hasStrtab      bool
+	hasStrsz       bool
+	hasVerneed     bool
+	hasVerneedNum  bool
 }
 
 func scanDynamicEntriesBuf(dynBytes []byte, numDyn uint64, order binary.ByteOrder) (*dynamicTags, error) {
@@ -1070,6 +1074,10 @@ func scanDynamicEntriesBuf(dynBytes []byte, numDyn uint64, order binary.ByteOrde
 			hasNullTerminator = true
 		case uint64(elf.DT_NEEDED):
 			tags.neededOffsets = append(tags.neededOffsets, dVal)
+		case uint64(elf.DT_RPATH):
+			tags.rpathOffsets = append(tags.rpathOffsets, dVal)
+		case uint64(elf.DT_RUNPATH):
+			tags.runpathOffsets = append(tags.runpathOffsets, dVal)
 		case uint64(elf.DT_STRTAB):
 			if tags.hasStrtab && tags.strtabVaddr != dVal {
 				return nil, fmt.Errorf("%w: conflicting duplicate DT_STRTAB entries (0x%x vs 0x%x)", ErrABIMetadata, tags.strtabVaddr, dVal)
@@ -1112,22 +1120,82 @@ func parseNeededDependencies(
 	neededOffsets []uint64,
 	acc *inputAccounting,
 ) ([]string, error) {
+	return parseBoundedDynamicStrings(strtab, strtabSize, neededOffsets, acc, "DT_NEEDED", true)
+}
+
+func parseBoundedDynamicStrings(
+	strtab []byte,
+	strtabSize uint64,
+	offsets []uint64,
+	acc *inputAccounting,
+	tagName string,
+	requireNonEmpty bool,
+) ([]string, error) {
+	if len(offsets) == 0 {
+		return nil, nil
+	}
 	if uint64(len(strtab)) > strtabSize {
 		strtab = strtab[:strtabSize]
 	}
-	if uint64(len(neededOffsets)) > MaxDynamicEntries {
-		return nil, fmt.Errorf("%w: needed dependencies count %d exceeds budget %d",
-			ErrABIResourceLimit, len(neededOffsets), MaxDynamicEntries)
+	if uint64(len(offsets)) > MaxDynamicEntries {
+		return nil, fmt.Errorf("%w: %s entry count %d exceeds budget %d",
+			ErrABIResourceLimit, tagName, len(offsets), MaxDynamicEntries)
 	}
-	deps := make([]string, 0, len(neededOffsets))
-	for _, off := range neededOffsets {
-		depName, err := scanBoundedCString(strtab, off, acc, "DT_NEEDED", true)
+	values := make([]string, 0, len(offsets))
+	for _, off := range offsets {
+		val, err := scanBoundedCString(strtab, off, acc, tagName, requireNonEmpty)
 		if err != nil {
 			return nil, err
 		}
-		deps = append(deps, depName)
+		values = append(values, val)
 	}
-	return deps, nil
+	return values, nil
+}
+
+func containsOriginToken(pathList string) bool {
+	if pathList == "" {
+		return false
+	}
+	for elem := range strings.SplitSeq(pathList, ":") {
+		if strings.Contains(elem, "${ORIGIN}") {
+			return true
+		}
+		for rest := elem; ; {
+			idx := strings.Index(rest, "$ORIGIN")
+			if idx < 0 {
+				break
+			}
+			after := rest[idx+len("$ORIGIN"):]
+			if after == "" || after[0] == '/' {
+				return true
+			}
+			rest = after
+		}
+	}
+	return false
+}
+
+func appendOriginSearchPathWarnings(
+	report *VariantABIReport,
+	acc *inputAccounting,
+	tagName string,
+	values []string,
+) error {
+	for _, val := range values {
+		if !containsOriginToken(val) {
+			continue
+		}
+		warn := fmt.Sprintf(
+			"payload declares %s %q containing $ORIGIN, which resolves relative to "+
+				"/proc/self/fd or the cache directory rather than the outer fat binary",
+			tagName, EscapeMetadata(val),
+		)
+		if err := acc.chargeString(uint64(len(warn))); err != nil {
+			return err
+		}
+		report.Warnings = append(report.Warnings, warn)
+	}
+	return nil
 }
 
 func validateVersionTagPairing(tags *dynamicTags) error {
@@ -1160,7 +1228,10 @@ func resolveDynamicStrtabReaderAt(
 	tags *dynamicTags,
 	acc *inputAccounting,
 ) ([]byte, error) {
-	needsStrtab := len(tags.neededOffsets) > 0 || (tags.hasVerneed && tags.verneedNum > 0)
+	needsStrtab := len(tags.neededOffsets) > 0 ||
+		len(tags.rpathOffsets) > 0 ||
+		len(tags.runpathOffsets) > 0 ||
+		(tags.hasVerneed && tags.verneedNum > 0)
 	if !needsStrtab {
 		return nil, nil
 	}
@@ -1237,6 +1308,24 @@ func parseDynamicMetadataReaderAt(
 		return err
 	}
 	report.Dependencies = deps
+
+	rpaths, err := parseBoundedDynamicStrings(strtab, tags.strtabSize, tags.rpathOffsets, acc, "DT_RPATH", false)
+	if err != nil {
+		return err
+	}
+	report.RPaths = rpaths
+	if err := appendOriginSearchPathWarnings(report, acc, "DT_RPATH", rpaths); err != nil {
+		return err
+	}
+
+	runpaths, err := parseBoundedDynamicStrings(strtab, tags.strtabSize, tags.runpathOffsets, acc, "DT_RUNPATH", false)
+	if err != nil {
+		return err
+	}
+	report.RunPaths = runpaths
+	if err := appendOriginSearchPathWarnings(report, acc, "DT_RUNPATH", runpaths); err != nil {
+		return err
+	}
 
 	if tags.hasVerneed && tags.hasVerneedNum {
 		if tags.verneedNum == 0 {
@@ -1600,6 +1689,14 @@ func validateReportBudgetWithLimits(reports []*VariantABIReport, ra *ReportAccou
 			return fmt.Errorf("%w: variant %s dependency count %d exceeds budget %d",
 				ErrABIResourceLimit, r.Level, len(r.Dependencies), limits.MaxDynamicEntries)
 		}
+		if uint64(len(r.RPaths)) > limits.MaxDynamicEntries {
+			return fmt.Errorf("%w: variant %s rpath count %d exceeds budget %d",
+				ErrABIResourceLimit, r.Level, len(r.RPaths), limits.MaxDynamicEntries)
+		}
+		if uint64(len(r.RunPaths)) > limits.MaxDynamicEntries {
+			return fmt.Errorf("%w: variant %s runpath count %d exceeds budget %d",
+				ErrABIResourceLimit, r.Level, len(r.RunPaths), limits.MaxDynamicEntries)
+		}
 		if uint64(len(r.VersionRequirements)) > limits.MaxVersionRecordsPerInput {
 			return fmt.Errorf("%w: variant %s version requirement count %d exceeds budget %d",
 				ErrABIResourceLimit, r.Level, len(r.VersionRequirements), limits.MaxVersionRecordsPerInput)
@@ -1608,6 +1705,12 @@ func validateReportBudgetWithLimits(reports []*VariantABIReport, ra *ReportAccou
 		inputStringBytes += uint64(len(r.Interpreter))
 		for _, d := range r.Dependencies {
 			inputStringBytes += uint64(len(d))
+		}
+		for _, p := range r.RPaths {
+			inputStringBytes += uint64(len(p))
+		}
+		for _, p := range r.RunPaths {
+			inputStringBytes += uint64(len(p))
 		}
 		for _, v := range r.VersionRequirements {
 			inputStringBytes += uint64(len(v.Library)) + uint64(len(v.Version))
@@ -1621,6 +1724,12 @@ func validateReportBudgetWithLimits(reports []*VariantABIReport, ra *ReportAccou
 			len(r.Machine) + len(r.Interpreter) + len(r.Linkage) + len(r.Completeness) + len(r.InspectionSource)
 		for _, d := range r.Dependencies {
 			reportBytes += len(d)
+		}
+		for _, p := range r.RPaths {
+			reportBytes += len(p)
+		}
+		for _, p := range r.RunPaths {
+			reportBytes += len(p)
 		}
 		for _, v := range r.VersionRequirements {
 			reportBytes += len(v.Library) + len(v.Version) + versionReportSeparatorOverhead

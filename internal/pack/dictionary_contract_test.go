@@ -129,7 +129,7 @@ func TestPackAutomaticDictionaryEffectiveCodecs(t *testing.T) {
 				t.Parallel()
 				var warnings []string
 				opts := DefaultOptions()
-				opts.StubPath, opts.OutputPath = input, filepath.Join(t.TempDir(), "output")
+				opts.StubPath, opts.OutputPath, opts.SkipELFValidation = input, filepath.Join(t.TempDir(), "output"), true
 				opts.Profile, opts.Compression, opts.CompressionLevel = codec.ProfileSize, tc.rootAlgo, tc.rootLevel
 				opts.FormatVersion, opts.DictSize, opts.EnableDict = version, dictSize, tc.explicitDict
 				opts.Variants = map[string]string{"v1": input, "v3": input}

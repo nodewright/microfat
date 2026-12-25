@@ -203,6 +203,14 @@ func emitReportNotes(e *reportEmitter, report *ArtifactABIReport) {
 		}
 	}
 
+	for _, w := range report.Warnings {
+		if strings.Contains(w, "$ORIGIN") {
+			e.writeLiteral("  [!] Warning: ")
+			e.writeEscaped(w)
+			e.writeLiteral("\n")
+		}
+	}
+
 	if len(report.DeploymentDisclaimer) > 0 {
 		e.writeLiteral("  [i] ")
 		e.writeLiteral(report.DeploymentDisclaimer)

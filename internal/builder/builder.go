@@ -23,6 +23,7 @@ const (
 	defaultGoBinary           = "go"
 	tempDirPattern            = ".microfat-pgo-*"
 	pgoOffFlag                = "-pgo=off"
+	pgoOffValue               = "off"
 	defaultPGOFile            = "default.pgo"
 	defaultDirMode            = 0o750
 	ownedTmpDirMode           = 0o700
@@ -41,8 +42,10 @@ type BuildOptions struct {
 	Concurrency           int
 	KeepIntermediates     bool
 	GoBinary              string
+	CargoBinary           string
 	SkipELFValidation     bool
 	AllowMixedABI         bool
+	AllowTierMismatch     bool
 	ABIReportCallback     func(report *pack.ArtifactABIReport)
 	Profile               string
 	Compression           string
@@ -203,7 +206,7 @@ func effectiveFormatVersion(cliVersion, manifestVersion int) int {
 	return format.FormatVersionCurrent
 }
 
-// BuildAndPack orchestrates concurrent Go compilation of all manifest variants with Profile-Guided
+// BuildAndPack orchestrates concurrent compilation of all manifest variants with Profile-Guided
 // Optimization flags, then packages the resulting ELF binaries into a self-dispatching fat executable.
 func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildResult, error) {
 	if err := validateBuildOptions(m, opts); err != nil {
@@ -216,7 +219,9 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 	}
 	m = mOwned
 
-	finalOutput, stubPath, goBinary, absOutDir, err := resolveBuildInputs(m, opts)
+	opts.WarnFunc = resolveSafeWarnFunc(opts)
+
+	finalOutput, stubPath, toolBinary, absOutDir, err := resolveBuildInputs(m, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -243,10 +248,10 @@ func BuildAndPack(ctx context.Context, m *Manifest, opts BuildOptions) (*BuildRe
 		return nil, err
 	}
 
-	return buildAndPackageWithStaging(ctx, m, opts, pgoMap, tmpDir, finalOutput, stubPath, goBinary, appName)
+	return buildAndPackageWithStaging(ctx, m, opts, pgoMap, tmpDir, finalOutput, stubPath, toolBinary, appName)
 }
 
-func resolveBuildInputs(m *Manifest, opts BuildOptions) (finalOutput, stubPath, goBinary, absOutDir string, err error) {
+func resolveBuildInputs(m *Manifest, opts BuildOptions) (finalOutput, stubPath, toolBinary, absOutDir string, err error) {
 	finalOutput = opts.OutputPath
 	outputFromManifest := false
 	if finalOutput == "" {
@@ -274,12 +279,19 @@ func resolveBuildInputs(m *Manifest, opts BuildOptions) (finalOutput, stubPath, 
 		return "", "", "", "", err
 	}
 
-	goBinary = opts.GoBinary
-	if goBinary == "" {
-		goBinary = os.Getenv("GO")
-	}
-	if goBinary == "" {
-		goBinary = defaultGoBinary
+	switch m.Toolchain {
+	case ToolchainCargo:
+		toolBinary = resolveCargoBinary(opts)
+	case ToolchainExec:
+		toolBinary = ""
+	default:
+		toolBinary = opts.GoBinary
+		if toolBinary == "" {
+			toolBinary = os.Getenv("GO")
+		}
+		if toolBinary == "" {
+			toolBinary = defaultGoBinary
+		}
 	}
 
 	outDir := filepath.Dir(finalOutput)
@@ -287,7 +299,7 @@ func resolveBuildInputs(m *Manifest, opts BuildOptions) (finalOutput, stubPath, 
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("resolving absolute output directory %s: %w", outDir, err)
 	}
-	return finalOutput, stubPath, goBinary, absOutDir, nil
+	return finalOutput, stubPath, toolBinary, absOutDir, nil
 }
 
 func buildAndPackageWithStaging(
@@ -407,13 +419,65 @@ func resolveAllVariantPGOs(m *Manifest) (map[string]string, error) {
 
 	pgoMap := make(map[string]string, len(m.Variants))
 	for _, v := range m.Variants {
-		pgoFlag, err := resolveVariantPGO(v, m.DefaultPGO, m.Dir, pkgDir)
+		var (
+			pgoFlag string
+			err     error
+		)
+		switch m.Toolchain {
+		case ToolchainCargo, ToolchainExec:
+			var absPath string
+			absPath, err = resolveNonGoVariantPGO(v, m.DefaultPGO, m.Dir)
+			if err == nil {
+				switch {
+				case absPath == "":
+					pgoFlag = pgoOffValue
+				case m.Toolchain == ToolchainCargo:
+					pgoFlag = "-C profile-use=" + absPath
+				default:
+					pgoFlag = absPath
+				}
+			}
+		default:
+			pgoFlag, err = resolveVariantPGO(v, m.DefaultPGO, m.Dir, pkgDir)
+		}
 		if err != nil {
 			return nil, err
 		}
 		pgoMap[v.Level] = pgoFlag
 	}
 	return pgoMap, nil
+}
+
+func resolveNonGoVariantPGO(v VariantConfig, defaultPGO, manifestDir string) (string, error) {
+	if v.PGO != "" {
+		if strings.EqualFold(v.PGO, pgoOffValue) {
+			return "", nil
+		}
+		return resolveExistingProfilePath(v.PGO, manifestDir, fmt.Sprintf("for variant %s", v.Level))
+	}
+	if defaultPGO != "" {
+		if strings.EqualFold(defaultPGO, pgoOffValue) {
+			return "", nil
+		}
+		return resolveExistingProfilePath(defaultPGO, manifestDir, "(default_pgo)")
+	}
+	return "", nil
+}
+
+func resolveExistingProfilePath(rawPath, manifestDir, label string) (string, error) {
+	resolved := rawPath
+	if !filepath.IsAbs(resolved) && manifestDir != "" {
+		resolved = filepath.Join(manifestDir, resolved)
+	}
+	stat, err := os.Stat(resolved)
+	if err != nil || stat.IsDir() {
+		return "", fmt.Errorf("%w %s: %s", ErrProfileNotFound, label, resolved)
+	}
+	absResolved, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolving PGO profile path %s: %w", label, err)
+	}
+	return absResolved, nil
 }
 
 func resolveVariantPGO(v VariantConfig, defaultPGO, manifestDir, pkgDir string) (string, error) {
@@ -488,19 +552,28 @@ func sortVariantsByMicroarchRank(targetArch string, variants []VariantConfig) []
 
 func compileSingleVariant(
 	ctx context.Context,
-	goBinary string,
+	toolBinary string,
 	m *Manifest,
 	v VariantConfig,
 	pgoFlag string,
 	outBinary string,
+	tmpDir string,
 	ambient []string,
+	opts BuildOptions,
 	budget *pack.MemoryBudget,
 ) (*StagedArtifactIdentity, error) {
+	switch m.Toolchain {
+	case ToolchainCargo:
+		return compileCargoVariant(ctx, toolBinary, m, v, pgoFlag, outBinary, tmpDir, ambient, opts, budget)
+	case ToolchainExec:
+		return compileExecVariant(ctx, m, v, pgoFlag, outBinary, ambient, opts, budget)
+	}
+
 	releaseBuild, acqErr := budget.Acquire(ctx, defaultGoBuildMemoryBytes)
 	if acqErr != nil {
 		return nil, acqErr
 	}
-	cmd := buildGoCommand(ctx, goBinary, m, v, pgoFlag, outBinary, ambient)
+	cmd := buildGoCommand(ctx, toolBinary, m, v, pgoFlag, outBinary, ambient)
 	out, err := cmd.CombinedOutput()
 	releaseBuild()
 	if err != nil {
@@ -531,13 +604,14 @@ func compileVariantsConcurrently(
 	m *Manifest,
 	pgoMap map[string]string,
 	tmpDir string,
-	goBinary string,
+	toolBinary string,
 	opts BuildOptions,
 	budget *pack.MemoryBudget,
 	streamPacker *pack.V3StreamPacker,
 ) (map[string]string, map[string]*StagedArtifactIdentity, error) {
 	sortedVariants := sortVariantsByMicroarchRank(m.TargetArch, m.Variants)
 	ambient := os.Environ()
+	opts.WarnFunc = resolveSafeWarnFunc(opts)
 
 	var (
 		mu          sync.Mutex
@@ -579,13 +653,13 @@ func compileVariantsConcurrently(
 	}
 
 	remaining := sortedVariants
-	if len(sortedVariants) >= minVariantsForWarmup {
+	if shouldWarmGoCache(m, len(sortedVariants)) {
 		// Warm GOCACHE once using the lowest-ranked baseline variant before fanning out.
 		base := sortedVariants[0]
 		baseOut := variantOutputPath(tmpDir, m.TargetArch, base.Level)
 		basePGO := pgoMap[base.Level]
 		baseIdentity, baseErr := compileSingleVariant(
-			ctxCancel, goBinary, m, base, basePGO, baseOut, ambient, budget,
+			ctxCancel, toolBinary, m, base, basePGO, baseOut, tmpDir, ambient, opts, budget,
 		)
 		if baseErr != nil {
 			return nil, nil, baseErr
@@ -614,20 +688,25 @@ func compileVariantsConcurrently(
 	}
 	close(tasks)
 
+	setFirstErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			if ctx.Err() != nil {
+				firstErr = ctx.Err()
+			} else {
+				firstErr = err
+			}
+			cancel()
+		}
+		mu.Unlock()
+	}
+
 	for range concurrency {
 		wg.Go(func() {
 			for task := range tasks {
 				select {
 				case <-ctxCancel.Done():
-					mu.Lock()
-					if firstErr == nil {
-						if ctx.Err() != nil {
-							firstErr = ctx.Err()
-						} else {
-							firstErr = ctxCancel.Err()
-						}
-					}
-					mu.Unlock()
+					setFirstErr(ctxCancel.Err())
 					return
 				default:
 				}
@@ -637,19 +716,10 @@ func compileVariantsConcurrently(
 				pgoFlag := pgoMap[v.Level]
 
 				identity, compErr := compileSingleVariant(
-					ctxCancel, goBinary, m, v, pgoFlag, outBinary, ambient, budget,
+					ctxCancel, toolBinary, m, v, pgoFlag, outBinary, tmpDir, ambient, opts, budget,
 				)
 				if compErr != nil {
-					mu.Lock()
-					if firstErr == nil {
-						if ctx.Err() != nil {
-							firstErr = ctx.Err()
-						} else {
-							firstErr = compErr
-						}
-						cancel()
-					}
-					mu.Unlock()
+					setFirstErr(compErr)
 					return
 				}
 
@@ -679,6 +749,10 @@ func compileVariantsConcurrently(
 	}
 
 	return compiledMap, identities, nil
+}
+
+func shouldWarmGoCache(m *Manifest, variantCount int) bool {
+	return (m.Toolchain == "" || m.Toolchain == ToolchainGo) && variantCount >= minVariantsForWarmup
 }
 
 func buildGoCommand(
@@ -747,6 +821,7 @@ func assemblePackOptions(
 	packOpts.Variants = compiledMap
 	packOpts.SkipELFValidation = opts.SkipELFValidation
 	packOpts.AllowMixedABI = opts.AllowMixedABI
+	packOpts.AllowTierMismatch = opts.AllowTierMismatch
 	packOpts.ABIReportCallback = opts.ABIReportCallback
 	if m.FormatVersion != 0 {
 		packOpts.FormatVersion = m.FormatVersion
@@ -798,33 +873,95 @@ func assemblePackOptions(
 		manifestProfile, manifestAlgo, effProfile, effCompression, m.Variants, opts.VariantCompression,
 	)
 
-	if opts.WarnFunc != nil {
-		packOpts.WarnFunc = opts.WarnFunc
-	} else if opts.Stderr != nil {
-		packOpts.WarnFunc = func(format string, args ...any) {
+	packOpts.WarnFunc = resolveSafeWarnFunc(opts)
+
+	packOpts.VariantValidator = func(level, snapshottedPath string) error {
+		if m.Toolchain == "" || m.Toolchain == ToolchainGo {
+			expected := ExpectedTarget{
+				OS:   m.TargetOS,
+				Arch: m.TargetArch,
+				Tier: level,
+			}
+			if _, err := ValidateArtifactBuildInfo(snapshottedPath, expected); err != nil {
+				return fmt.Errorf("validating snapshotted variant %s build metadata: %w", level, err)
+			}
+			return nil
+		}
+		if opts.SkipELFValidation {
+			return nil
+		}
+		valOpts := opts
+		valOpts.WarnFunc = packOpts.WarnFunc
+		return validateNonGoVariantELF(level, snapshottedPath, m.TargetOS, m.TargetArch, valOpts)
+	}
+
+	return packOpts
+}
+
+func resolveSafeWarnFunc(opts BuildOptions) pack.WarnFunc {
+	fn := opts.WarnFunc
+	if fn == nil && opts.Stderr != nil {
+		stderr := opts.Stderr
+		fn = func(format string, args ...any) {
 			var msg string
 			if len(args) == 0 {
 				msg = format
 			} else {
 				msg = fmt.Sprintf(format, args...)
 			}
-			_, _ = fmt.Fprintf(opts.Stderr, "[microfat:warn] %s\n", msg)
+			_, _ = fmt.Fprintf(stderr, "[microfat:warn] %s\n", msg)
 		}
 	}
+	return safeWarnFunc(fn)
+}
 
-	packOpts.VariantValidator = func(level, snapshottedPath string) error {
-		expected := ExpectedTarget{
-			OS:   m.TargetOS,
-			Arch: m.TargetArch,
-			Tier: level,
-		}
-		if _, err := ValidateArtifactBuildInfo(snapshottedPath, expected); err != nil {
-			return fmt.Errorf("validating snapshotted variant %s build metadata: %w", level, err)
-		}
+func safeWarnFunc(fn pack.WarnFunc) pack.WarnFunc {
+	if fn == nil {
 		return nil
 	}
+	var mu sync.Mutex
+	return func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn(format, args...)
+	}
+}
 
-	return packOpts
+func validateNonGoVariantELF(level, path, targetOS, targetArch string, opts BuildOptions) error {
+	if opts.SkipELFValidation {
+		return nil
+	}
+	if err := pack.ValidateELFBinary(path, targetOS, targetArch); err != nil {
+		return fmt.Errorf("validating variant %s ELF: %w", level, err)
+	}
+	tierOpts := pack.TierValidationOptions{
+		AllowMismatch:         opts.AllowTierMismatch,
+		EmitAbsentNoteWarning: false,
+		Warn:                  opts.WarnFunc,
+	}
+	if err := pack.ValidateELFVariantTier(level, path, targetArch, tierOpts); err != nil {
+		return fmt.Errorf("validating variant %s tier: %w", level, err)
+	}
+	return nil
+}
+
+func captureStagedIdentity(path string) (*StagedArtifactIdentity, error) {
+	stat, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	return buildStagedIdentity(path, stat), nil
+}
+
+func buildStagedIdentity(path string, stat os.FileInfo) *StagedArtifactIdentity {
+	dev, ino, _ := fileDevIno(stat)
+	return &StagedArtifactIdentity{
+		Path:    path,
+		Dev:     dev,
+		Ino:     ino,
+		Size:    stat.Size(),
+		ModTime: stat.ModTime(),
+	}
 }
 
 func applyV3PackOptions(packOpts *pack.Options, m *Manifest, opts BuildOptions) {

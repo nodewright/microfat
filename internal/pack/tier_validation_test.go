@@ -6,13 +6,17 @@ import (
 	"debug/buildinfo"
 	"debug/elf"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nodewright/microfat/internal/codec"
+	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/microarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -551,4 +555,584 @@ func TestValidateELFPlatformWrapper(t *testing.T) {
 	require.NoError(t, validateELFPlatform(data, f, testOSLinux, testArchAMD64))
 	_ = strings.Builder{}
 	_ = bytes.NewReader(nil)
+}
+
+func encodeGNUPropertyDesc(order binary.ByteOrder, items [][2]any) []byte {
+	var buf bytes.Buffer
+	for _, item := range items {
+		prType := item[0].(uint32)
+		prData := item[1].([]byte)
+		var hdr [gnuPropHeaderSize]byte
+		order.PutUint32(hdr[0:4], prType)
+		order.PutUint32(hdr[4:8], uint32(len(prData)))
+		buf.Write(hdr[:])
+		buf.Write(prData)
+		padded := alignUp8(uint64(gnuPropHeaderSize + len(prData)))
+		for uint64(gnuPropHeaderSize+len(prData)) < padded {
+			buf.WriteByte(0)
+			prData = append(prData, 0)
+		}
+	}
+	return buf.Bytes()
+}
+
+func encodeELFNoteWithAlign(order binary.ByteOrder, pAlign uint64, name string, noteType uint32, desc []byte) []byte {
+	nameBytes := append([]byte(name), 0)
+	var nameStep, descStep uint64
+	if pAlign == elfNoteAlign8 {
+		nameStep = alignUp8(elfNoteHeaderSize+uint64(len(nameBytes))) - elfNoteHeaderSize
+		descStep = alignUp8(uint64(len(desc)))
+	} else {
+		nameStep = alignUp4(uint64(len(nameBytes)))
+		descStep = alignUp4(uint64(len(desc)))
+	}
+	buf := make([]byte, elfNoteHeaderSize+nameStep+descStep)
+	order.PutUint32(buf[0:4], uint32(len(nameBytes)))
+	order.PutUint32(buf[4:8], uint32(len(desc)))
+	order.PutUint32(buf[8:12], noteType)
+	copy(buf[elfNoteHeaderSize:], nameBytes)
+	copy(buf[elfNoteHeaderSize+nameStep:], desc)
+	return buf
+}
+
+func encodeX86ISA1Note(order binary.ByteOrder, pAlign uint64, mask uint32) []byte {
+	var maskBuf [4]byte
+	order.PutUint32(maskBuf[:], mask)
+	desc := encodeGNUPropertyDesc(order, [][2]any{
+		{uint32(0xc0008000), []byte{1, 0, 0, 0}}, // unrelated GNU_PROPERTY_X86_ISA_1_USED
+		{gnuPropertyX86ISA1Needed, maskBuf[:]},
+	})
+	return encodeELFNoteWithAlign(order, pAlign, gnuNoteOwner, ntGNUPropertyType0, desc)
+}
+
+type noteSegmentSpec struct {
+	pAlign         uint64
+	payload        []byte
+	fileszOverride *uint64
+	offOverride    *uint64
+}
+
+func buildMultiNoteDummyELF(t *testing.T, machine elf.Machine, dataEnc byte, segments []noteSegmentSpec) []byte {
+	t.Helper()
+	order := binary.ByteOrder(binary.LittleEndian)
+	if dataEnc == byte(elf.ELFDATA2MSB) {
+		order = binary.BigEndian
+	}
+	const phoff = 64
+	const phSize = 56
+	phCount := 1 + len(segments)
+	hdrEnd := phoff + phCount*phSize
+	text := []byte{0xc3} // ret
+	textOff := uint64(hdrEnd)
+
+	var body bytes.Buffer
+	body.Write(text)
+	// Pad to 8-byte boundary before note segments.
+	for (textOff+uint64(body.Len()))%8 != 0 {
+		body.WriteByte(0)
+	}
+	noteOffsets := make([]uint64, len(segments))
+	for i, seg := range segments {
+		noteOffsets[i] = textOff + uint64(body.Len())
+		body.Write(seg.payload)
+		for (textOff+uint64(body.Len()))%8 != 0 {
+			body.WriteByte(0)
+		}
+	}
+
+	out := make([]byte, textOff+uint64(body.Len()))
+	copy(out[0:4], "\x7fELF")
+	out[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	out[elf.EI_DATA] = dataEnc
+	out[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	order.PutUint16(out[elfEhdrTypeOff:elfEhdrTypeEnd], uint16(elf.ET_EXEC))
+	order.PutUint16(out[elfEhdrMachineOff:elfEhdrMachineEnd], uint16(machine))
+	order.PutUint32(out[elfEhdrVersionOff:elfEhdrVersionEnd], uint32(elf.EV_CURRENT))
+	order.PutUint64(out[elfEhdrEntryOff:elfEhdrEntryEnd], platformBaseAddress+textOff)
+	order.PutUint64(out[elfEhdrPhoffOff:elfEhdrPhoffEnd], phoff)
+	order.PutUint16(out[elfEhdrEhsizeOff:elfEhdrEhsizeEnd], phoff)
+	order.PutUint16(out[elfEhdrPhentsizeOff:elfEhdrPhentsizeEnd], phSize)
+	order.PutUint16(out[elfEhdrPhnumOff:elfEhdrPhnumEnd], uint16(phCount))
+
+	writePhdr := func(idx int, pType elf.ProgType, flags elf.ProgFlag, off, vaddr, filesz, align uint64) {
+		p := out[phoff+idx*phSize : phoff+(idx+1)*phSize]
+		order.PutUint32(p[0:4], uint32(pType))
+		order.PutUint32(p[4:8], uint32(flags))
+		order.PutUint64(p[8:16], off)
+		order.PutUint64(p[16:24], vaddr)
+		order.PutUint64(p[24:32], vaddr)
+		order.PutUint64(p[32:40], filesz)
+		order.PutUint64(p[40:48], filesz)
+		order.PutUint64(p[48:56], align)
+	}
+	writePhdr(0, elf.PT_LOAD, elf.PF_R|elf.PF_X, 0, platformBaseAddress, uint64(len(out)), 0x1000)
+	for i, seg := range segments {
+		off := noteOffsets[i]
+		if seg.offOverride != nil {
+			off = *seg.offOverride
+		}
+		filesz := uint64(len(seg.payload))
+		if seg.fileszOverride != nil {
+			filesz = *seg.fileszOverride
+		}
+		writePhdr(1+i, elf.PT_NOTE, elf.PF_R, off, platformBaseAddress+off, filesz, seg.pAlign)
+	}
+	copy(out[textOff:], body.Bytes())
+	return out
+}
+
+func TestGNUPropertyX86ISA1TierValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("p_align 8 and p_align 4 for v1 through v4", func(t *testing.T) {
+		t.Parallel()
+		masks := []struct {
+			tier string
+			mask uint32
+		}{
+			{"v1", gnuPropX86ISA1NeededBase},
+			{"v2", gnuPropX86ISA1NeededV2},
+			{"v3", gnuPropX86ISA1NeededV3},
+			{"v4", gnuPropX86ISA1NeededV4},
+		}
+		for _, pAlign := range []uint64{4, 8} {
+			for _, tc := range masks {
+				elfBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+					{pAlign: pAlign, payload: encodeX86ISA1Note(binary.LittleEndian, pAlign, tc.mask)},
+				})
+				p := writePlatformELF(t, elfBytes)
+
+				var warnings []string
+				err := ValidateELFVariantTier(tc.tier, p, microarch.ArchAMD64, TierValidationOptions{
+					EmitAbsentNoteWarning: true,
+					Warn: func(f string, a ...any) {
+						warnings = append(warnings, fmt.Sprintf(f, a...))
+					},
+				})
+				require.NoError(t, err, "pAlign=%d tier=%s", pAlign, tc.tier)
+				assert.Empty(t, warnings)
+			}
+		}
+	})
+
+	t.Run("lower tier satisfies higher slot, higher tier rejected fail-closed in lower slot", func(t *testing.T) {
+		t.Parallel()
+		v1Note := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededBase)},
+		})
+		v1Path := writePlatformELF(t, v1Note)
+		require.NoError(t, ValidateELFVariantTier("v3", v1Path, microarch.ArchAMD64, TierValidationOptions{}))
+
+		v3Note := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededV3)},
+		})
+		v3Path := writePlatformELF(t, v3Note)
+
+		err := ValidateELFVariantTier("v1", v3Path, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v3 per NT_GNU_PROPERTY_TYPE_0")
+
+		// Combined mask (v1 | v3) requires v3.
+		combNote := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededBase)},
+			{pAlign: 4, payload: encodeX86ISA1Note(binary.LittleEndian, 4, gnuPropX86ISA1NeededV3)},
+		})
+		combPath := writePlatformELF(t, combNote)
+		err = ValidateELFVariantTier("v2", combPath, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v3 per NT_GNU_PROPERTY_TYPE_0")
+
+		// Zero bitmask in present ISA_1_NEEDED defaults to v1.
+		zeroNote := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, 0)},
+		})
+		zeroPath := writePlatformELF(t, zeroNote)
+		require.NoError(t, ValidateELFVariantTier("v1", zeroPath, microarch.ArchAMD64, TierValidationOptions{}))
+	})
+
+	t.Run("big endian note decoding", func(t *testing.T) {
+		t.Parallel()
+		beBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2MSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.BigEndian, 8, gnuPropX86ISA1NeededV4)},
+		})
+		bePath := writePlatformELF(t, beBytes)
+		err := ValidateELFVariantTier("v3", bePath, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v4")
+		require.NoError(t, ValidateELFVariantTier("v4", bePath, microarch.ArchAMD64, TierValidationOptions{}))
+	})
+
+	t.Run("unknown bitmasks fail closed and override with warning", func(t *testing.T) {
+		t.Parallel()
+		unknownBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, 0x10)},
+		})
+		unknownPath := writePlatformELF(t, unknownBytes)
+		err := ValidateELFVariantTier("v4", unknownPath, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x10")
+
+		var warnings []string
+		err = ValidateELFVariantTier("v4", unknownPath, microarch.ArchAMD64, TierValidationOptions{
+			AllowMismatch: true,
+			Warn: func(f string, a ...any) {
+				warnings = append(warnings, fmt.Sprintf(f, a...))
+			},
+		})
+		require.NoError(t, err)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "[OVERRIDDEN]")
+		assert.Contains(t, warnings[0], "0x10")
+	})
+
+	t.Run("malformed, truncated, and oversized PT_NOTE fail closed even with AllowMismatch", func(t *testing.T) {
+		t.Parallel()
+		truncPropHdr := encodeELFNoteWithAlign(binary.LittleEndian, 8, gnuNoteOwner, ntGNUPropertyType0, []byte{1, 2, 3})
+		oobPropData := encodeELFNoteWithAlign(binary.LittleEndian, 8, gnuNoteOwner, ntGNUPropertyType0,
+			[]byte{0x02, 0x80, 0x00, 0xc0, 0x20, 0x00, 0x00, 0x00, 1, 2})
+		badDataSz := encodeELFNoteWithAlign(binary.LittleEndian, 8, gnuNoteOwner, ntGNUPropertyType0,
+			encodeGNUPropertyDesc(binary.LittleEndian, [][2]any{{gnuPropertyX86ISA1Needed, []byte{1, 2, 3, 4, 5, 6, 7, 8}}}))
+		truncNoteName := []byte{
+			10, 0, 0, 0, // namesz=10
+			0, 0, 0, 0, // descsz=0
+			5, 0, 0, 0, // type=5
+			'G', 'N', 'U', 0,
+		}
+		truncNoteDesc := []byte{
+			4, 0, 0, 0, // namesz=4
+			32, 0, 0, 0, // descsz=32
+			5, 0, 0, 0, // type=5
+			'G', 'N', 'U', 0,
+			1, 2, 3, 4,
+		}
+
+		oversizedSingle := uint64(maxVariantNoteSegmentBytes + 1)
+		aggNote := make([]byte, maxVariantNoteSegmentBytes)
+		aggExtra := uint64(16)
+		beyondEOF := uint64(4096)
+
+		cases := []struct {
+			name     string
+			segments []noteSegmentSpec
+			wantErr  string
+		}{
+			{
+				name:     "truncated GNU property header",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: truncPropHdr}},
+				wantErr:  "truncated GNU property header",
+			},
+			{
+				name:     "out of bounds GNU property data",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: oobPropData}},
+				wantErr:  "truncated GNU property data",
+			},
+			{
+				name:     "invalid GNU_PROPERTY_X86_ISA_1_NEEDED size",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: badDataSz}},
+				wantErr:  "invalid GNU_PROPERTY_X86_ISA_1_NEEDED size",
+			},
+			{
+				name:     "truncated ELF note header",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: []byte{1, 2, 3}}},
+				wantErr:  "truncated ELF note header",
+			},
+			{
+				name:     "truncated ELF note name in p_align 8",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: truncNoteName}},
+				wantErr:  "truncated ELF note name",
+			},
+			{
+				name:     "truncated ELF note descriptor in p_align 8",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: truncNoteDesc}},
+				wantErr:  "truncated ELF note descriptor",
+			},
+			{
+				name:     "single PT_NOTE exceeds 1 MiB budget",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: []byte{0, 0, 0, 0}, fileszOverride: &oversizedSingle}},
+				wantErr:  "exceeds budget",
+			},
+			{
+				name: "aggregate PT_NOTE exceeds 2 MiB budget",
+				segments: []noteSegmentSpec{
+					{pAlign: 8, payload: aggNote},
+					{pAlign: 8, payload: aggNote},
+					{pAlign: 8, payload: []byte{0}, fileszOverride: &aggExtra},
+				},
+				wantErr: "aggregate PT_NOTE bytes",
+			},
+			{
+				name:     "PT_NOTE extends beyond EOF",
+				segments: []noteSegmentSpec{{pAlign: 8, payload: []byte{0}, fileszOverride: &beyondEOF}},
+				wantErr:  "extends beyond file size",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				p := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), tc.segments))
+				err := ValidateELFVariantTier("v1", p, microarch.ArchAMD64, TierValidationOptions{AllowMismatch: true})
+				require.ErrorIs(t, err, ErrInvalidELF)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("absent note warning restricted to amd64 and gated by EmitAbsentNoteWarning", func(t *testing.T) {
+		t.Parallel()
+		amdNoNote := createDummyELF(t, t.TempDir(), "amd-no-note", uint16(elf.EM_X86_64), byte(elf.ELFCLASS64))
+		armNoNote := createDummyELF(t, t.TempDir(), "arm-no-note", uint16(elf.EM_AARCH64), byte(elf.ELFCLASS64))
+		armWithNote := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_AARCH64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: 8, payload: encodeELFNoteWithAlign(binary.LittleEndian, 8, gnuNoteOwner, 3, []byte{1, 2, 3, 4})},
+		}))
+
+		// amd64 with EmitAbsentNoteWarning=true emits exactly one diagnostic warning.
+		var amdWarns []string
+		require.NoError(t, ValidateELFVariantTier("v1", amdNoNote, microarch.ArchAMD64, TierValidationOptions{
+			EmitAbsentNoteWarning: true,
+			Warn: func(f string, a ...any) {
+				amdWarns = append(amdWarns, fmt.Sprintf(f, a...))
+			},
+		}))
+		require.Len(t, amdWarns, 1)
+		assert.Contains(t, amdWarns[0],
+			"has no NT_GNU_PROPERTY_TYPE_0 x86 ISA tier note; declared tier v1 could not be verified from ELF metadata")
+
+		// amd64 with EmitAbsentNoteWarning=false emits zero warnings.
+		var silentWarns []string
+		require.NoError(t, ValidateELFVariantTier("v1", amdNoNote, microarch.ArchAMD64, TierValidationOptions{
+			EmitAbsentNoteWarning: false,
+			Warn: func(f string, a ...any) {
+				silentWarns = append(silentWarns, fmt.Sprintf(f, a...))
+			},
+		}))
+		assert.Empty(t, silentWarns)
+
+		// arm64 non-Go variants never emit x86 property-note warnings even when EmitAbsentNoteWarning=true.
+		for _, armPath := range []string{armNoNote, armWithNote} {
+			var armWarns []string
+			require.NoError(t, ValidateELFVariantTier(defaultARM64BuildTier, armPath, microarch.ArchARM64, TierValidationOptions{
+				EmitAbsentNoteWarning: true,
+				Warn: func(f string, a ...any) {
+					armWarns = append(armWarns, fmt.Sprintf(f, a...))
+				},
+			}))
+			assert.Empty(t, armWarns)
+		}
+	})
+}
+
+func TestPackAndV3StreamAllowTierMismatchAndStubProperties(t *testing.T) {
+	t.Parallel()
+
+	stubV1 := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+		{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededBase)},
+	}))
+	stubV3 := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+		{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededV3)},
+	}))
+	stubUnknown := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+		{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, 0x20)},
+	}))
+	varV1 := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+		{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededBase)},
+	}))
+	varV3 := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+		{pAlign: 8, payload: encodeX86ISA1Note(binary.LittleEndian, 8, gnuPropX86ISA1NeededV3)},
+	}))
+
+	t.Run("format v2 pack rejects v3 in v1 slot and allows with AllowTierMismatch", func(t *testing.T) {
+		t.Parallel()
+		opts := DefaultOptions()
+		opts.Compression = codec.AlgorithmNone
+		opts.StubPath = stubV1
+		opts.Variants = map[string]string{"v1": varV3, "v3": varV3}
+		opts.OutputPath = filepath.Join(t.TempDir(), "fail.fat")
+		_, err := Pack(opts)
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v3")
+
+		var warnings []string
+		opts.AllowTierMismatch = true
+		opts.WarnFunc = func(f string, a ...any) {
+			warnings = append(warnings, fmt.Sprintf(f, a...))
+		}
+		opts.OutputPath = filepath.Join(t.TempDir(), "override.fat")
+		_, err = Pack(opts)
+		require.NoError(t, err)
+		require.NotEmpty(t, warnings)
+		assert.Contains(t, warnings[0], "[OVERRIDDEN]")
+	})
+
+	t.Run("go buildinfo mismatch overridden when AllowTierMismatch is true", func(t *testing.T) {
+		t.Parallel()
+		goStubV1 := makeInlineTierELF(t, elf.EM_X86_64, testArchAMD64, goBuildInfoAMD64Key, "v1")
+		goStubV3 := makeInlineTierELF(t, elf.EM_X86_64, testArchAMD64, goBuildInfoAMD64Key, "v3")
+		goVarV3 := makeInlineTierELF(t, elf.EM_X86_64, testArchAMD64, goBuildInfoAMD64Key, "v3")
+
+		var warnings []string
+		opts := DefaultOptions()
+		opts.Compression = codec.AlgorithmNone
+		opts.StubPath = goStubV3
+		opts.Variants = map[string]string{"v1": goVarV3}
+		opts.AllowTierMismatch = true
+		opts.WarnFunc = func(f string, a ...any) {
+			warnings = append(warnings, fmt.Sprintf(f, a...))
+		}
+		opts.OutputPath = filepath.Join(t.TempDir(), "go-override.fat")
+		_, err := Pack(opts)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, len(warnings), 2)
+		assert.Contains(t, warnings[0], "[OVERRIDDEN]")
+		assert.Contains(t, warnings[1], "[OVERRIDDEN]")
+
+		// Also verify arm64 optional crypto stub override path.
+		armCryptoStub := makeInlineTierELF(t, elf.EM_AARCH64, microarch.ArchARM64, goBuildInfoARM64Key, "v8.0,crypto")
+		armV80 := makeInlineTierELF(t, elf.EM_AARCH64, microarch.ArchARM64, goBuildInfoARM64Key, "v8.0")
+		var armWarns []string
+		armOpts := DefaultOptions()
+		armOpts.TargetArch = microarch.ArchARM64
+		armOpts.Compression = codec.AlgorithmNone
+		armOpts.StubPath = armCryptoStub
+		armOpts.Variants = map[string]string{defaultARM64BuildTier: armV80}
+		armOpts.AllowTierMismatch = true
+		armOpts.WarnFunc = func(f string, a ...any) {
+			armWarns = append(armWarns, fmt.Sprintf(f, a...))
+		}
+		armOpts.OutputPath = filepath.Join(t.TempDir(), "arm-override.fat")
+		_, err = Pack(armOpts)
+		require.NoError(t, err)
+		require.NotEmpty(t, armWarns)
+		assert.Contains(t, armWarns[0], "[OVERRIDDEN]")
+		_ = goStubV1
+	})
+
+	t.Run("stub NT_GNU_PROPERTY_TYPE_0 and MICROFAT provenance checks", func(t *testing.T) {
+		t.Parallel()
+		// v3 stub rejected with v1 variant.
+		opts := DefaultOptions()
+		opts.Compression = codec.AlgorithmNone
+		opts.StubPath = stubV3
+		opts.Variants = map[string]string{"v1": varV1}
+		opts.OutputPath = filepath.Join(t.TempDir(), "stub-v3-fail.fat")
+		_, err := Pack(opts)
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "launcher stub requires x86-64 v3 per NT_GNU_PROPERTY_TYPE_0")
+
+		// v3 stub overridden with AllowTierMismatch.
+		var stubWarns []string
+		opts.AllowTierMismatch = true
+		opts.WarnFunc = func(f string, a ...any) { stubWarns = append(stubWarns, fmt.Sprintf(f, a...)) }
+		opts.OutputPath = filepath.Join(t.TempDir(), "stub-v3-override.fat")
+		_, err = Pack(opts)
+		require.NoError(t, err)
+		require.NotEmpty(t, stubWarns)
+		assert.Contains(t, stubWarns[0], "[OVERRIDDEN]")
+
+		// Unknown mask on stub rejected and overridden.
+		opts.AllowTierMismatch = false
+		opts.StubPath = stubUnknown
+		opts.WarnFunc = nil
+		_, err = Pack(opts)
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x20")
+
+		var unkWarns []string
+		opts.AllowTierMismatch = true
+		opts.WarnFunc = func(f string, a ...any) { unkWarns = append(unkWarns, fmt.Sprintf(f, a...)) }
+		opts.OutputPath = filepath.Join(t.TempDir(), "stub-unk-override.fat")
+		_, err = Pack(opts)
+		require.NoError(t, err)
+		require.NotEmpty(t, unkWarns)
+		assert.Contains(t, unkWarns[0], "[OVERRIDDEN]")
+
+		// MICROFAT provenance baseline_tier=v3 with v1 variant overridden via AllowTierMismatch.
+		provStub := writePlatformELF(t, appendPTNoteToDummyELF(t, elf.EM_X86_64,
+			encodeELFNote(binary.LittleEndian, microfatStubNoteName, microfatStubNoteType,
+				[]byte("target_triple=x86_64-unknown-linux-musl\nbaseline_tier=v3\n")), false))
+		var provWarns []string
+		opts.StubPath = provStub
+		opts.WarnFunc = func(f string, a ...any) { provWarns = append(provWarns, fmt.Sprintf(f, a...)) }
+		opts.OutputPath = filepath.Join(t.TempDir(), "stub-prov-override.fat")
+		_, err = Pack(opts)
+		require.NoError(t, err)
+		require.NotEmpty(t, provWarns)
+		assert.Contains(t, provWarns[0], "[OVERRIDDEN]")
+	})
+
+	t.Run("V3StreamPacker concurrent AddVariant serializes WarnFunc under -race", func(t *testing.T) {
+		t.Parallel()
+		noNoteV1 := createDummyELF(t, t.TempDir(), "no-note-v1", uint16(elf.EM_X86_64), byte(elf.ELFCLASS64))
+		noNoteV2 := createDummyELF(t, t.TempDir(), "no-note-v2", uint16(elf.EM_X86_64), byte(elf.ELFCLASS64))
+		noNoteV4 := createDummyELF(t, t.TempDir(), "no-note-v4", uint16(elf.EM_X86_64), byte(elf.ELFCLASS64))
+
+		// Intentionally share an unsynchronized slice in WarnFunc to prove safeWarnFunc serializes calls under -race.
+		var warnings []string
+		opts := DefaultOptions()
+		opts.FormatVersion = format.FormatVersion3
+		opts.Compression = codec.AlgorithmNone
+		opts.StubPath = stubV1
+		opts.OutputPath = filepath.Join(t.TempDir(), "stream.fat")
+		opts.AllowTierMismatch = true
+		opts.Variants = map[string]string{
+			"v1": noNoteV1,
+			"v2": noNoteV2,
+			"v3": varV3,
+			"v4": noNoteV4,
+		}
+		opts.WarnFunc = func(f string, a ...any) {
+			warnings = append(warnings, fmt.Sprintf(f, a...))
+		}
+
+		packer, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = packer.Close() }()
+
+		var wg sync.WaitGroup
+		errs := make(chan error, len(opts.Variants))
+		for lvl, p := range opts.Variants {
+			wg.Add(1)
+			go func(level, path string) {
+				defer wg.Done()
+				errs <- packer.AddVariant(t.Context(), level, path)
+			}(lvl, p)
+		}
+		wg.Wait()
+		close(errs)
+		for addErr := range errs {
+			require.NoError(t, addErr)
+		}
+		_, err = packer.Finish(t.Context())
+		require.NoError(t, err)
+		assert.Len(t, warnings, 3, "each of the 3 variants lacking NT_GNU_PROPERTY_TYPE_0 emits exactly one warning")
+	})
+
+	t.Run("real gcc binary with NT_GNU_PROPERTY_TYPE_0", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOARCH != microarch.ArchAMD64 {
+			t.Skip("real x86-64 gcc note test requires amd64 host")
+		}
+		if _, err := exec.LookPath("gcc"); err != nil {
+			t.Skip("gcc not available")
+		}
+		dir := t.TempDir()
+		src := filepath.Join(dir, "main.c")
+		require.NoError(t, os.WriteFile(src, []byte("int main(void) { return 0; }\n"), 0o600))
+		bin := filepath.Join(dir, "prog")
+		ctx, cancel := context.WithTimeout(t.Context(), platformBuildTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "gcc", "-march=x86-64-v3", "-Wl,-z,x86-64-v3", src, "-o", bin)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Skipf("gcc -Wl,-z,x86-64-v3 unsupported: %s", out)
+		}
+		err = ValidateELFVariantTier("v1", bin, microarch.ArchAMD64, TierValidationOptions{})
+		if err == nil {
+			// Some older linkers ignore -Wl,-z,x86-64-v3 without -fcf-protection / note support.
+			t.Skip("linker did not emit x86-64-v3 ISA_1_NEEDED property")
+		}
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v3")
+		require.NoError(t, ValidateELFVariantTier("v3", bin, microarch.ArchAMD64, TierValidationOptions{}))
+	})
 }
