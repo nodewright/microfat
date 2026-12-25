@@ -14,6 +14,11 @@ func hexToSRI(sha256Digest string) (string, error) {
 	return "sha256-" + base64.StdEncoding.EncodeToString(raw), nil
 }
 
+func sriFromValidatedHex(sha256Digest string) string {
+	raw, _ := hex.DecodeString(sha256Digest)
+	return "sha256-" + base64.StdEncoding.EncodeToString(raw)
+}
+
 // RenderNixFlake emits a deterministic Nix flake pinning immutable release archives with SRI hashes
 // and disabling binary stripping/ELF patching so appended fat-binary payloads remain intact.
 func RenderNixFlake(spec ReleaseSpec) ([]byte, error) {
@@ -21,18 +26,12 @@ func RenderNixFlake(spec ReleaseSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return renderNixFlakeValidated(spec)
+	return renderNixFlakeValidated(spec), nil
 }
 
-func renderNixFlakeValidated(spec ReleaseSpec) ([]byte, error) {
-	sriAMD64, err := hexToSRI(spec.AMD64SHA256)
-	if err != nil {
-		return nil, err
-	}
-	sriARM64, err := hexToSRI(spec.ARM64SHA256)
-	if err != nil {
-		return nil, err
-	}
+func renderNixFlakeValidated(spec ReleaseSpec) []byte {
+	sriAMD64 := sriFromValidatedHex(spec.AMD64SHA256)
+	sriARM64 := sriFromValidatedHex(spec.ARM64SHA256)
 
 	content := fmt.Sprintf(`{
   description = %q;
@@ -99,5 +98,5 @@ func renderNixFlakeValidated(spec ReleaseSpec) ([]byte, error) {
 		spec.Description,
 		spec.Homepage,
 	)
-	return []byte(content), nil
+	return []byte(content)
 }

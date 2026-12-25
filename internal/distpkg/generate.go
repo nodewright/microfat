@@ -10,7 +10,7 @@ import (
 
 const (
 	outDirMode  = 0o750
-	outFileMode = 0o644
+	outFileMode = 0o600
 )
 
 // GenerateOptions configures deterministic generation of distribution package artifacts.
@@ -43,12 +43,8 @@ func GenerateAll(opts GenerateOptions) (*GenerateResult, error) {
 		return nil, fmt.Errorf("output directory must not be empty")
 	}
 
-	flake, err := renderNixFlakeValidated(spec)
-	if err != nil {
-		return nil, err
-	}
 	files := map[string][]byte{
-		"nix/flake.nix":     flake,
+		"nix/flake.nix":     renderNixFlakeValidated(spec),
 		"aur/PKGBUILD":      renderAURPKGBUILDValidated(spec),
 		"aur/.SRCINFO":      renderAURSRCINFOValidated(spec),
 		"rpm/microfat.spec": renderRPMSpecValidated(spec),
