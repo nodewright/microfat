@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: microfat-app
+  labels:
+    app.kubernetes.io/name: microfat-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: microfat-app
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: microfat-app
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: microfat-cache
+          emptyDir:
+            sizeLimit: 64Mi
+      initContainers:
+        - name: prewarm-cache
+          image: ghcr.io/example/microfat-app:latest
+          args:
+            - prewarm
+            - --plan
+            - --max-payload-bytes=33554432
+            - --cache-dir
+            - /var/cache/microfat
+            - /usr/local/bin/app
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: microfat-cache
+              mountPath: /var/cache/microfat
+      containers:
+        - name: app
+          image: ghcr.io/example/microfat-app:latest
+          env:
+            - name: MICROFAT_CACHE_DIR
+              value: /var/cache/microfat
+            - name: MICROFAT_GC_PROFILE
+              value: latency_critical
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: microfat-cache
+              mountPath: /var/cache/microfat
+              readOnly: true

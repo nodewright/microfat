@@ -122,3 +122,12 @@ if snapshot.Observed.GOMAXPROCS.Status == runtimeinfo.StatusPresent {
 ```
 
 See [Runtime Metadata (`runtimeinfo`)](../runtimeinfo.md) for `ResolveVerifiedExecutable` and Prometheus/OpenTelemetry export examples.
+
+---
+
+## 5. Turnkey Recipes, GitHub Actions & OCI Builder Image
+
+- **Container & Kubernetes recipes**: [`examples/deploy/Dockerfile.scratch`](../../examples/deploy/Dockerfile.scratch), [`examples/deploy/Dockerfile.distroless`](../../examples/deploy/Dockerfile.distroless), and [`examples/deploy/kubernetes-deployment.yaml`](../../examples/deploy/kubernetes-deployment.yaml).
+- **Multi-arch OCI builder image**: `ghcr.io/nodewright/microfat` (`linux/amd64` + `linux/arm64`, built from verified signed immutable releases via [`packaging/oci/Dockerfile`](../../packaging/oci/Dockerfile) and [`.github/workflows/oci-image.yml`](../../.github/workflows/oci-image.yml)).
+- **Composite GitHub Actions**: [`.github/actions/setup-microfat`](../../.github/actions/setup-microfat/action.yml) (invoking authenticated `scripts/install.sh`) and [`.github/actions/pack`](../../.github/actions/pack/action.yml) (env-safe argv invocation with `--verify`).
+- **Workload case studies**: See [Real-World Workload Case Studies](../benchmarks/workload-case-studies.md) for reproducible Go and Rust evaluation playbooks.

@@ -1,0 +1,152 @@
+name: Publish Multi-Arch OCI Image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact immutable release tag to package (e.g. v0.6.0)
+        type: string
+        required: true
+      push:
+        description: Push, Cosign-sign, and SLSA-attest the multi-arch GHCR manifest
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  oci-image:
+    name: Build and Sign Multi-Arch OCI Builder Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      GOTOOLCHAIN: local
+      IMAGE_NAME: ghcr.io/nodewright/microfat
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read shared tool versions
+        id: toolchain
+        uses: ./.github/actions/toolchain-config
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ steps.toolchain.outputs.cosign }}
+
+      - name: Authenticate and stage verified release binaries
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+          RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          IFS=$'\n\t'
+
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "invalid release tag '${RELEASE_TAG}': expected vX.Y.Z" >&2
+            exit 1
+          fi
+          ver="${RELEASE_TAG#v}"
+          dl_dir="$(mktemp -d)"
+          trap 'rm -rf "${dl_dir}"' EXIT
+
+          gh release download "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --dir "${dl_dir}" \
+            --pattern 'checksums.txt' \
+            --pattern 'checksums.txt.sig' \
+            --pattern "microfat_${ver}_linux_amd64.tar.gz" \
+            --pattern "microfat_${ver}_linux_arm64.tar.gz"
+
+          cosign verify-blob \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity "https://github.com/${RELEASE_REPO}/.github/workflows/release.yml@refs/tags/${RELEASE_TAG}" \
+            --bundle "${dl_dir}/checksums.txt.sig" \
+            "${dl_dir}/checksums.txt"
+
+          (
+            cd "${dl_dir}"
+            grep -E "  microfat_${ver}_linux_(amd64|arm64)\.tar\.gz$" checksums.txt | sha256sum --check -
+          )
+
+          for arch in amd64 arm64; do
+            dest="packaging/oci/staged/${arch}"
+            mkdir -p "${dest}"
+            tar -xzf "${dl_dir}/microfat_${ver}_linux_${arch}.tar.gz" -C "${dest}" \
+              microfat microfat-stub-minimal microfat-stub
+          done
+
+          printf 'version=%s\n' "${ver}" >> "${GITHUB_OUTPUT}"
+          printf 'tag=%s\n' "${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build multi-arch OCI image
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHOULD_PUSH: ${{ github.event_name == 'release' || inputs.push }}
+          VERSION: ${{ steps.stage.outputs.version }}
+          TAG: ${{ steps.stage.outputs.tag }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          IFS=$'\n\t'
+
+          docker buildx create --use --name microfat-oci || true
+          if [[ "${SHOULD_PUSH}" == "true" ]]; then
+            printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            meta_file="$(mktemp)"
+            trap 'rm -f "${meta_file}"' EXIT
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "REVISION=${REVISION}" \
+              --tag "${IMAGE_NAME}:${TAG}" \
+              --tag "${IMAGE_NAME}:latest" \
+              --metadata-file "${meta_file}" \
+              --push \
+              packaging/oci
+            digest="$(grep -oE 'sha256:[0-9a-f]{64}' "${meta_file}" | head -n 1)"
+            printf 'digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
+            printf 'pushed=true\n' >> "${GITHUB_OUTPUT}"
+          else
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --build-arg "VERSION=${VERSION}" \
+              --build-arg "REVISION=${REVISION}" \
+              --output "type=oci,dest=${RUNNER_TEMP}/microfat-${TAG}.oci.tar" \
+              packaging/oci
+            printf 'pushed=false\n' >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Sign pushed multi-arch OCI digest with Cosign
+        if: ${{ steps.build.outputs.pushed == 'true' }}
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          IFS=$'\n\t'
+          cosign sign --yes "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+      - name: Attest multi-arch OCI digest with SLSA provenance
+        if: ${{ steps.build.outputs.pushed == 'true' }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
