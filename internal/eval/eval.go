@@ -98,14 +98,14 @@ type ContainerReport struct {
 
 // StartupReport captures startup latency summary for one target and execution mode.
 type StartupReport struct {
-	Target               string  `json:"target"`
-	Mode                 string  `json:"mode"`
-	Runs                 int     `json:"runs"`
-	MedianMs             float64 `json:"median_ms"`
-	MinMs                float64 `json:"min_ms"`
-	MaxMs                float64 `json:"max_ms"`
-	OverheadVsBaselineMs float64 `json:"overhead_vs_baseline_ms"`
-	SkippedReason        string  `json:"skipped_reason,omitempty"`
+	Target               string   `json:"target"`
+	Mode                 string   `json:"mode"`
+	Runs                 int      `json:"runs"`
+	MedianMs             float64  `json:"median_ms"`
+	MinMs                float64  `json:"min_ms"`
+	MaxMs                float64  `json:"max_ms"`
+	OverheadVsBaselineMs *float64 `json:"overhead_vs_baseline_ms,omitempty"`
+	SkippedReason        string   `json:"skipped_reason,omitempty"`
 }
 
 // WorkloadReport captures throughput and latency summary for a user-supplied --bench-cmd.
@@ -123,13 +123,14 @@ type WorkloadReport struct {
 
 // SummaryReport provides headline ROI recommendations derived from the evaluation.
 type SummaryReport struct {
-	SmallestContainerID string  `json:"smallest_container_id"`
-	SmallestSizeBytes   int64   `json:"smallest_size_bytes"`
-	V3SavingsVsV2Pct    float64 `json:"v3_savings_vs_v2_pct"`
-	PrunedTierCount     int     `json:"pruned_tier_count"`
-	WarmCacheOverheadMs float64 `json:"warm_cache_overhead_ms,omitempty"`
-	BestTierLevel       string  `json:"best_tier_level,omitempty"`
-	BestTierSpeedup     float64 `json:"best_tier_speedup,omitempty"`
+	SmallestContainerID    string   `json:"smallest_container_id"`
+	SmallestSizeBytes      int64    `json:"smallest_size_bytes"`
+	SmallestSavingsVsV2Pct float64  `json:"smallest_savings_vs_v2_pct"`
+	V3SavingsVsV2Pct       float64  `json:"v3_savings_vs_v2_pct"`
+	PrunedTierCount        int      `json:"pruned_tier_count"`
+	WarmCacheOverheadMs    *float64 `json:"warm_cache_overhead_ms,omitempty"`
+	BestTierLevel          string   `json:"best_tier_level,omitempty"`
+	BestTierSpeedup        float64  `json:"best_tier_speedup,omitempty"`
 }
 
 // Report aggregates bundle size, startup latency, and optional workload throughput results.
@@ -198,7 +199,11 @@ func validateOptions(opts Options) (*validatedConfig, error) {
 		if _, dup := normVariants[norm]; dup {
 			return nil, fmt.Errorf("%w: duplicate normalized level %q", pack.ErrDuplicateVariant, norm)
 		}
-		normVariants[norm] = path
+		absPath, absErr := filepath.Abs(filepath.Clean(path))
+		if absErr != nil {
+			return nil, fmt.Errorf("resolving variant path %q: %w", path, absErr)
+		}
+		normVariants[norm] = absPath
 		levels = append(levels, norm)
 	}
 	slices.SortFunc(levels, func(a, b string) int {
@@ -318,10 +323,10 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if statErr != nil {
 			return nil, fmt.Errorf("stat variant %s: %w", lvl, statErr)
 		}
-		compat := microarch.TierSatisfies(cfg.targetArch, lvl, cfg.host.Level)
+		compat := isHostCompatible(cfg.host, cfg.targetOS, cfg.targetArch, lvl)
 		skipped := ""
 		if !compat {
-			skipped = fmt.Sprintf("requires %s %s > host %s", cfg.targetArch, lvl, cfg.host.Level)
+			skipped = hostIncompatibleReason(cfg.host, cfg.targetOS, cfg.targetArch, lvl)
 		}
 		rep.Variants = append(rep.Variants, VariantSizeReport{
 			Level:          lvl,
@@ -336,7 +341,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 
-	containerPaths, err := packEvalContainers(tmpDir, opts, cfg, rep)
+	containerPaths, err := packEvalContainers(ctx, tmpDir, opts, cfg, rep)
 	if err != nil {
 		return nil, err
 	}
@@ -371,11 +376,49 @@ func evalContainerSpecs() []containerSpec {
 	}
 }
 
-func packEvalContainers(tmpDir string, opts Options, cfg *validatedConfig, rep *Report) (map[string]string, error) {
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func normalizeZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func isHostCompatible(host microarch.Info, targetOS, targetArch, level string) bool {
+	return host.OS == targetOS && host.Arch == targetArch && microarch.TierSatisfies(targetArch, level, host.Level)
+}
+
+func hostIncompatibleReason(host microarch.Info, targetOS, targetArch, level string) string {
+	if host.OS != targetOS || host.Arch != targetArch {
+		return fmt.Sprintf("requires %s/%s on %s/%s host", targetOS, targetArch, host.OS, host.Arch)
+	}
+	return fmt.Sprintf("requires %s %s > host %s", targetArch, level, host.Level)
+}
+
+func maybeOverhead(baseCompat bool, medianMs, baseMedianMs float64) *float64 {
+	if !baseCompat {
+		return nil
+	}
+	return floatPtr(normalizeZero(medianMs - baseMedianMs))
+}
+
+func packEvalContainers(
+	ctx context.Context,
+	tmpDir string,
+	opts Options,
+	cfg *validatedConfig,
+	rep *Report,
+) (map[string]string, error) {
 	paths := make(map[string]string, len(evalContainerSpecs()))
 	var v2Size int64
 
 	for _, spec := range evalContainerSpecs() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		_, _ = fmt.Fprintf(cfg.logW, "[eval] Packing %s...\n", spec.label)
 		outPath := filepath.Join(tmpDir, spec.id)
 		packOpts := pack.DefaultOptions()
@@ -391,6 +434,9 @@ func packEvalContainers(tmpDir string, opts Options, cfg *validatedConfig, rep *
 		packOpts.FormatVersion = spec.ver
 		packOpts.V3PruneRedundant = spec.prune
 		packOpts.SkipELFValidation = opts.SkipELFValidation
+		packOpts.WarnFunc = func(format string, args ...any) {
+			_, _ = fmt.Fprintf(cfg.logW, "[eval] warning: "+format+"\n", args...)
+		}
 
 		var pruneRep *pack.V3PruneReport
 		packOpts.V3PruneReportCallback = func(r *pack.V3PruneReport) { pruneRep = r }
@@ -421,7 +467,7 @@ func packEvalContainers(tmpDir string, opts Options, cfg *validatedConfig, rep *
 			DeduplicatedBlocks: diag.DeduplicatedBlockCount,
 		}
 		if v2Size > 0 {
-			cr.DeltaVsV2Pct = float64(cr.DeltaVsV2Bytes) / float64(v2Size) * percentScale
+			cr.DeltaVsV2Pct = normalizeZero(float64(cr.DeltaVsV2Bytes) / float64(v2Size) * percentScale)
 		}
 		if pruneRep != nil {
 			for _, a := range pruneRep.Aliased {
@@ -457,12 +503,12 @@ func measureStartupSuite(
 	baseEnv := baseEvalEnv()
 	var baseMedianMs float64
 
-	baseCompat := microarch.TierSatisfies(cfg.targetArch, cfg.baseline, cfg.host.Level)
+	baseCompat := isHostCompatible(cfg.host, cfg.targetOS, cfg.targetArch, cfg.baseline)
 	if !baseCompat {
 		rep.Startup = append(rep.Startup, StartupReport{
 			Target:        cfg.baseline,
 			Mode:          modeRaw,
-			SkippedReason: fmt.Sprintf("requires %s %s > host %s", cfg.targetArch, cfg.baseline, cfg.host.Level),
+			SkippedReason: hostIncompatibleReason(cfg.host, cfg.targetOS, cfg.targetArch, cfg.baseline),
 		})
 	} else {
 		_, _ = fmt.Fprintf(cfg.logW, "[eval] Measuring raw %s startup (%d runs)...\n", cfg.baseline, cfg.startupRuns)
@@ -473,10 +519,12 @@ func measureStartupSuite(
 			return err
 		}
 		baseMedianMs = row.MedianMs
+		row.OverheadVsBaselineMs = floatPtr(0)
 		rep.Startup = append(rep.Startup, row)
 	}
 
-	if highest := highestCompatibleLevel(rep.Variants); highest != "" && highest != cfg.baseline {
+	highest := highestCompatibleLevel(rep.Variants)
+	if highest != "" && highest != cfg.baseline {
 		_, _ = fmt.Fprintf(cfg.logW, "[eval] Measuring raw %s startup (%d runs)...\n", highest, cfg.startupRuns)
 		row, err := runStartupSamples(
 			ctx, cfg.runner, highest, modeRaw, cfg.variants[highest], startupArgs, baseEnv, cfg.startupRuns,
@@ -484,11 +532,19 @@ func measureStartupSuite(
 		if err != nil {
 			return err
 		}
-		row.OverheadVsBaselineMs = row.MedianMs - baseMedianMs
+		row.OverheadVsBaselineMs = maybeOverhead(baseCompat, row.MedianMs, baseMedianMs)
 		rep.Startup = append(rep.Startup, row)
 	}
 
+	hasCompat := highest != ""
 	for _, spec := range evalContainerSpecs() {
+		if !hasCompat {
+			rep.Startup = append(rep.Startup,
+				StartupReport{Target: spec.id, Mode: modeMemfd, SkippedReason: "no host-compatible variant available"},
+				StartupReport{Target: spec.id, Mode: modeCache, SkippedReason: "no host-compatible variant available"},
+			)
+			continue
+		}
 		coldDir, err := makeTempCacheDir(tmpDir, "cold-"+spec.id)
 		if err != nil {
 			return err
@@ -505,7 +561,7 @@ func measureStartupSuite(
 		if err != nil {
 			return err
 		}
-		coldRow.OverheadVsBaselineMs = coldRow.MedianMs - baseMedianMs
+		coldRow.OverheadVsBaselineMs = maybeOverhead(baseCompat, coldRow.MedianMs, baseMedianMs)
 		rep.Startup = append(rep.Startup, coldRow)
 
 		warmDir, err := makeTempCacheDir(tmpDir, "warm-"+spec.id)
@@ -527,7 +583,7 @@ func measureStartupSuite(
 		if err != nil {
 			return err
 		}
-		warmRow.OverheadVsBaselineMs = warmRow.MedianMs - baseMedianMs
+		warmRow.OverheadVsBaselineMs = maybeOverhead(baseCompat, warmRow.MedianMs, baseMedianMs)
 		rep.Startup = append(rep.Startup, warmRow)
 	}
 	return nil
@@ -599,7 +655,16 @@ func measureWorkloadSuite(
 		rep.Workload = append(rep.Workload, row)
 	}
 
+	hasCompat := highestCompatibleLevel(rep.Variants) != ""
 	for _, spec := range evalContainerSpecs() {
+		if !hasCompat {
+			rep.Workload = append(rep.Workload, WorkloadReport{
+				Target:        spec.id,
+				Mode:          modeCache,
+				SkippedReason: "no host-compatible variant available",
+			})
+			continue
+		}
 		warmDir, err := makeTempCacheDir(tmpDir, "bench-"+spec.id)
 		if err != nil {
 			return err
@@ -670,21 +735,24 @@ func populateSummary(rep *Report) {
 		return
 	}
 	smallest := rep.Containers[0]
-	for _, c := range rep.Containers[1:] {
+	for _, c := range rep.Containers {
 		if c.SizeBytes < smallest.SizeBytes {
 			smallest = c
 		}
 		if c.ID == containerIDV3Pruned {
 			rep.Summary.PrunedTierCount = len(c.PrunedVariants)
-			rep.Summary.V3SavingsVsV2Pct = -c.DeltaVsV2Pct
+			rep.Summary.V3SavingsVsV2Pct = normalizeZero(-c.DeltaVsV2Pct)
 		}
 	}
 	rep.Summary.SmallestContainerID = smallest.ID
 	rep.Summary.SmallestSizeBytes = smallest.SizeBytes
+	rep.Summary.SmallestSavingsVsV2Pct = normalizeZero(-smallest.DeltaVsV2Pct)
 
 	for _, s := range rep.Startup {
 		if s.Target == smallest.ID && s.Mode == modeCache && s.SkippedReason == "" {
-			rep.Summary.WarmCacheOverheadMs = s.OverheadVsBaselineMs
+			if s.OverheadVsBaselineMs != nil {
+				rep.Summary.WarmCacheOverheadMs = s.OverheadVsBaselineMs
+			}
 			break
 		}
 	}
