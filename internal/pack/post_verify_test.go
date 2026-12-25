@@ -157,4 +157,96 @@ func TestVerifyStagedArtifact_IntegrityAndDriftSummary(t *testing.T) {
 		{Path: "a"}, {Path: "b"}, {Path: "c"}, {Path: "d"}, {Path: "e"}, {Path: "f"},
 	})
 	assert.Equal(t, "a, b, c, d, e, +1 more", summary)
+
+	require.ErrorContains(t, finalizeVerifiedOutputFile(nil, "", nil), "output options cannot be nil")
+}
+
+func TestV3StreamPackerVerifyOutput_PassAndAtomicDriftFailure(t *testing.T) {
+	t.Parallel()
+	work := t.TempDir()
+	stubPath := filepath.Join(work, "rust-stub")
+	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+	sameDeps := zlibCompress(t, []byte(`{"packages":[
+		{"name":"svc","version":"1.0.0","root":true},
+		{"name":"libc","version":"0.2.192"}
+	]}`))
+	otherDeps := zlibCompress(t, []byte(`{"packages":[
+		{"name":"svc","version":"1.0.0","root":true},
+		{"name":"libc","version":"0.2.190"}
+	]}`))
+
+	v1Same := filepath.Join(work, "v1-same")
+	v3Same := filepath.Join(work, "v3-same")
+	v3Diff := filepath.Join(work, "v3-diff")
+	require.NoError(t, os.WriteFile(v1Same, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: sameDeps}), 0o755))
+	require.NoError(t, os.WriteFile(v3Same, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: sameDeps}), 0o755))
+	require.NoError(t, os.WriteFile(v3Diff, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: otherDeps}), 0o755))
+
+	t.Run("pass", func(t *testing.T) {
+		t.Parallel()
+		outPath := filepath.Join(t.TempDir(), "app-v3")
+		var gotReport *PostPackVerifyReport
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = outPath
+		opts.TargetOS = testOSLinux
+		opts.TargetArch = testArchAMD64
+		opts.FormatVersion = format.FormatVersion3
+		opts.Compression = codec.AlgorithmZstd
+		opts.SkipELFValidation = true
+		opts.VerifyOutput = true
+		opts.VerifyReportCallback = func(rep *PostPackVerifyReport) { gotReport = rep }
+		opts.Variants = map[string]string{"v1": v1Same, "v3": v3Same}
+
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+		require.NoError(t, sp.AddVariant(t.Context(), "v1", v1Same))
+		require.NoError(t, sp.AddVariant(t.Context(), "v3", v3Same))
+		_, err = sp.Finish(t.Context())
+		require.NoError(t, err)
+		require.NotNil(t, gotReport)
+		assert.Len(t, gotReport.Results, 2)
+		assert.False(t, gotReport.BuildInfo.HasDrift)
+	})
+
+	t.Run("drift_leaves_existing_output_untouched", func(t *testing.T) {
+		t.Parallel()
+		outDir := t.TempDir()
+		outPath := filepath.Join(outDir, "app-v3")
+		sentinel := []byte("existing-v3-binary")
+		require.NoError(t, os.WriteFile(outPath, sentinel, 0o755))
+
+		var gotReport *PostPackVerifyReport
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = outPath
+		opts.TargetOS = testOSLinux
+		opts.TargetArch = testArchAMD64
+		opts.FormatVersion = format.FormatVersion3
+		opts.Compression = codec.AlgorithmZstd
+		opts.SkipELFValidation = true
+		opts.VerifyOutput = true
+		opts.VerifyReportCallback = func(rep *PostPackVerifyReport) { gotReport = rep }
+		opts.Variants = map[string]string{"v1": v1Same, "v3": v3Diff}
+
+		sp, err := NewV3StreamPacker(opts)
+		require.NoError(t, err)
+		defer func() { _ = sp.Close() }()
+		require.NoError(t, sp.AddVariant(t.Context(), "v1", v1Same))
+		require.NoError(t, sp.AddVariant(t.Context(), "v3", v3Diff))
+		_, err = sp.Finish(t.Context())
+		require.ErrorIs(t, err, ErrPostPackVerificationFailed)
+		assert.ErrorContains(t, err, "pkg:cargo/libc")
+		require.NotNil(t, gotReport)
+		assert.True(t, gotReport.BuildInfo.HasDrift)
+
+		after, readErr := os.ReadFile(outPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, sentinel, after)
+		entries, dirErr := os.ReadDir(outDir)
+		require.NoError(t, dirErr)
+		assert.Len(t, entries, 1)
+	})
 }

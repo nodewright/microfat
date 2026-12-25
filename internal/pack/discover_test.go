@@ -145,16 +145,68 @@ func TestDiscoverVariants_GoAndNonGoLayouts(t *testing.T) {
 		t.Parallel()
 		root := t.TempDir()
 		p80 := filepath.Join(root, "app_v80")
-		deep := filepath.Join(root, "a", "b")
+		mid := filepath.Join(root, "a")
+		deep := filepath.Join(mid, "b")
 		require.NoError(t, os.MkdirAll(deep, 0o750))
 		v80Mod := "build\tGOOS=linux\nbuild\tGOARCH=arm64\nbuild\tGOARM64=v8.0\n"
+		v81Mod := "build\tGOOS=linux\nbuild\tGOARCH=arm64\nbuild\tGOARM64=v8.1\n"
 		v82Mod := "build\tGOOS=linux\nbuild\tGOARCH=arm64\nbuild\tGOARM64=v8.2\n"
 		require.NoError(t, os.WriteFile(p80, buildGoTierELF(t, elf.EM_AARCH64, v80Mod), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(mid, "app_v81"), buildGoTierELF(t, elf.EM_AARCH64, v81Mod), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(deep, "app_v82"), buildGoTierELF(t, elf.EM_AARCH64, v82Mod), 0o755))
 
 		res, err := DiscoverVariants(DiscoverOptions{Dir: root, TargetArch: microarch.ArchARM64, MaxDepth: 1})
 		require.NoError(t, err)
 		assert.Equal(t, map[string]string{defaultARM64BuildTier: p80}, res.Variants)
+
+		res2, err := DiscoverVariants(DiscoverOptions{Dir: root, TargetArch: microarch.ArchARM64, MaxDepth: 2})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{
+			defaultARM64BuildTier: p80,
+			"v8.1":                filepath.Join(mid, "app_v81"),
+		}, res2.Variants)
+	})
+
+	t.Run("symlinked_root_and_oversized_files", func(t *testing.T) {
+		t.Parallel()
+		realRoot := t.TempDir()
+		linkRoot := filepath.Join(t.TempDir(), "variants-link")
+		require.NoError(t, os.Symlink(realRoot, linkRoot))
+
+		v1Path := filepath.Join(realRoot, "app_v1")
+		v1Mod := "build\tGOOS=linux\nbuild\tGOARCH=amd64\nbuild\tGOAMD64=v1\n"
+		require.NoError(t, os.WriteFile(v1Path, buildGoTierELF(t, elf.EM_X86_64, v1Mod), 0o755))
+
+		bigNonELF := filepath.Join(realRoot, "archive.tar")
+		require.NoError(t, os.WriteFile(bigNonELF, []byte("not-elf"), 0o644))
+		require.NoError(t, os.Truncate(bigNonELF, format.MaxPayloadSize+1))
+
+		bigExcluded := filepath.Join(realRoot, "excluded.elf")
+		require.NoError(t, os.WriteFile(bigExcluded, []byte(elf.ELFMAG), 0o755))
+		require.NoError(t, os.Truncate(bigExcluded, format.MaxPayloadSize+1))
+
+		res, err := DiscoverVariants(DiscoverOptions{
+			Dir:          linkRoot,
+			TargetArch:   testArchAMD64,
+			ExcludePaths: []string{bigExcluded},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"v1": v1Path}, res.Variants)
+		assert.Contains(t, res.Skipped, bigNonELF)
+		assert.Contains(t, res.Skipped, bigExcluded)
+
+		// Oversized unexcluded ELF still fails closed with ErrPayloadTooLarge.
+		_, err = DiscoverVariants(DiscoverOptions{Dir: linkRoot, TargetArch: testArchAMD64})
+		require.ErrorIs(t, err, format.ErrPayloadTooLarge)
+
+		// Confirm non-ELF peek helper returns false for <4 byte files and rejects missing paths.
+		tinyNonELF := filepath.Join(realRoot, "tiny")
+		require.NoError(t, os.WriteFile(tinyNonELF, []byte("x"), 0o644))
+		ok, peekErr := peekHasELFMagic(tinyNonELF)
+		require.NoError(t, peekErr)
+		assert.False(t, ok)
+		_, peekErr = peekHasELFMagic(filepath.Join(realRoot, "absent"))
+		require.ErrorIs(t, peekErr, os.ErrNotExist)
 	})
 }
 
@@ -269,6 +321,13 @@ func TestDiscoverVariants_SkipsCorruptNonELFAndBrokenSymlink(t *testing.T) {
 	require.ErrorIs(t, err, ErrABIResourceLimit)
 	assert.ErrorContains(t, err, "inspecting")
 
+	// Confirm symlink loop fails closed on stat candidate rather than hanging or skipping silently.
+	loopDir := t.TempDir()
+	loopPath := filepath.Join(loopDir, "self-loop")
+	require.NoError(t, os.Symlink(loopPath, loopPath))
+	_, err = DiscoverVariants(DiscoverOptions{Dir: loopDir, TargetArch: testArchAMD64})
+	require.ErrorContains(t, err, "stat candidate")
+
 	// Confirm format.Index helper sanity against unused import guard.
 	var _ *format.Index
 }
@@ -300,6 +359,17 @@ func TestDiscoverVariants_PermissionErrorsWhenNonRoot(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(locked, 0o600) })
 
 		_, err := DiscoverVariants(DiscoverOptions{Dir: root, TargetArch: testArchAMD64})
+		require.ErrorContains(t, err, "opening candidate")
+
+		bigLocked := filepath.Join(root, "big-secret")
+		require.NoError(t, os.WriteFile(bigLocked, []byte("x"), 0o600))
+		require.NoError(t, os.Truncate(bigLocked, format.MaxPayloadSize+1))
+		require.NoError(t, os.Chmod(bigLocked, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(bigLocked, 0o600) })
+		require.NoError(t, os.Chmod(locked, 0o600))
+		require.NoError(t, os.Remove(locked))
+
+		_, err = DiscoverVariants(DiscoverOptions{Dir: root, TargetArch: testArchAMD64})
 		require.ErrorContains(t, err, "opening candidate")
 	})
 }

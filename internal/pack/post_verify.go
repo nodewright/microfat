@@ -17,7 +17,10 @@ type PostPackVerifyReport struct {
 }
 
 func finalizeVerifiedOutputFile(tmpFile *os.File, tmpPath string, opts *Options) error {
-	if opts != nil && opts.VerifyOutput {
+	if opts == nil {
+		return errors.New("output options cannot be nil")
+	}
+	if opts.VerifyOutput {
 		report, verifyErr := verifyStagedArtifact(tmpFile)
 		if opts.VerifyReportCallback != nil && report != nil {
 			opts.VerifyReportCallback(report)
@@ -37,7 +40,7 @@ func verifyStagedArtifact(f *os.File) (*PostPackVerifyReport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: stat staged artifact: %w", ErrPostPackVerificationFailed, err)
 	}
-	_, results, err := VerifyBinary(f, stat.Size())
+	idx, results, err := VerifyBinary(f, stat.Size())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPostPackVerificationFailed, err)
 	}
@@ -47,7 +50,7 @@ func verifyStagedArtifact(f *os.File) (*PostPackVerifyReport, error) {
 				fmt.Errorf("%w: variant %s failed integrity check: %w", ErrPostPackVerificationFailed, r.Level, r.Error)
 		}
 	}
-	_, buildInfo, err := InspectBuildInfo(f, stat.Size())
+	buildInfo, err := InspectBuildInfoWithIndex(f, stat.Size(), idx)
 	if err != nil {
 		return &PostPackVerifyReport{Results: results},
 			fmt.Errorf("%w: inspecting buildinfo: %w", ErrPostPackVerificationFailed, err)

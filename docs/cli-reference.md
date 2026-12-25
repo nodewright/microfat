@@ -665,7 +665,7 @@ Accepts the manifest and compiler flags matching `microfat pack`: `--manifest`,
 `-o`, `--stub`, `--stub-profile`, `--concurrency`, `--profile`, `--compression`,
 `--compression-level`, repeated `--variant-compression`, `--dict`/`--zstd-dict`,
 `--dict-profitable`, `--dict-size`, `--format-version`, `--v3-chunk-size`, `--prune-redundant`, `--prune-min-unique-blocks`, `--fs-verity`, `--keep-intermediates`,
-`--go-binary`, `--cargo-binary`, `--allow-mixed-abi`, `--allow-tier-mismatch`, and `--skip-elf-validation`. Declarative manifests also accept `toolchain`, `cargo`, `exec`, `variants[].rustflags`, `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
+`--go-binary`, `--cargo-binary`, `--allow-mixed-abi`, `--allow-tier-mismatch`, `--skip-elf-validation`, and `--verify`. Declarative manifests also accept `toolchain`, `cargo`, `exec`, `variants[].rustflags`, `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
 follow the same precedence contract above for `pgo-pack` and `pack --manifest`.
 
 > [!NOTE]
