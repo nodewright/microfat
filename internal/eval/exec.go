@@ -12,14 +12,30 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nodewright/microfat/runtimeinfo"
 )
 
 const (
-	binPlaceholder = "{bin}"
-	msPerSecond    = 1000.0
-	halfDivisor    = 2.0
-	medianDivisor  = 2
+	binPlaceholder         = "{bin}"
+	msPerSecond            = 1000.0
+	halfDivisor            = 2.0
+	medianDivisor          = 2
+	maxCapturedStderrBytes = 16 * 1024
+	cmdWaitDelay           = 2 * time.Second
+	truncatedStderrSuffix  = "... (truncated)"
 )
+
+var ambientDispatchOverrideKeys = []string{
+	"MICROFAT_FORCE_LEVEL",
+	"MICROFAT_MAX_LEVEL",
+	"MICROFAT_DISABLE_VARIANTS",
+	"MICROFAT_POLICY",
+	"MICROFAT_AVX512_DOWNCLOCK_PROTECTION",
+	"MICROFAT_DRY_RUN",
+	"MICROFAT_EXEC_MODE",
+	"MICROFAT_CACHE_DIR",
+}
 
 // CommandRunner executes a single binary invocation and returns its wall-clock elapsed duration.
 type CommandRunner interface {
@@ -30,6 +46,42 @@ type execCommandRunner struct {
 	timeout time.Duration
 }
 
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	if b.truncated {
+		return b.buf.String() + truncatedStderrSuffix
+	}
+	return b.buf.String()
+}
+
 func (r execCommandRunner) Run(ctx context.Context, bin string, args []string, env []string) (time.Duration, error) {
 	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
@@ -37,15 +89,20 @@ func (r execCommandRunner) Run(ctx context.Context, bin string, args []string, e
 	// #nosec G204 -- caller explicitly configures the evaluated binary and command template without a shell.
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Env = env
-	var stderr bytes.Buffer
+	cmd.WaitDelay = cmdWaitDelay
+	configureCommandProcessGroup(cmd)
+	stderr := &limitedBuffer{limit: maxCapturedStderrBytes}
 	cmd.Stdout = nil
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 
 	start := time.Now()
 	err := cmd.Run()
 	elapsed := time.Since(start)
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
+		}
 		if msg != "" {
 			return elapsed, fmt.Errorf("executing %s: %w (stderr: %s)", bin, err, msg)
 		}
@@ -54,80 +111,107 @@ func (r execCommandRunner) Run(ctx context.Context, bin string, args []string, e
 	return elapsed, nil
 }
 
+type commandSplitter struct {
+	tokens          []string
+	cur             strings.Builder
+	inToken         bool
+	inSingle        bool
+	inDouble        bool
+	escaped         bool
+	escapedInDouble bool
+}
+
+func (s *commandSplitter) flush() {
+	if s.inToken {
+		s.tokens = append(s.tokens, s.cur.String())
+		s.cur.Reset()
+		s.inToken = false
+	}
+}
+
+func (s *commandSplitter) step(ch byte) {
+	switch {
+	case s.escaped:
+		s.cur.WriteByte(ch)
+		s.inToken = true
+		s.escaped = false
+	case s.escapedInDouble:
+		s.stepDoubleEscape(ch)
+	case s.inSingle:
+		if ch == '\'' {
+			s.inSingle = false
+		} else {
+			s.cur.WriteByte(ch)
+		}
+	case s.inDouble:
+		s.stepDouble(ch)
+	case ch == '\\':
+		s.escaped = true
+		s.inToken = true
+	case ch == '\'':
+		s.inSingle = true
+		s.inToken = true
+	case ch == '"':
+		s.inDouble = true
+		s.inToken = true
+	case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+		s.flush()
+	default:
+		s.cur.WriteByte(ch)
+		s.inToken = true
+	}
+}
+
+func (s *commandSplitter) stepDouble(ch byte) {
+	switch ch {
+	case '"':
+		s.inDouble = false
+	case '\\':
+		s.escapedInDouble = true
+	default:
+		s.cur.WriteByte(ch)
+	}
+}
+
+func (s *commandSplitter) stepDoubleEscape(ch byte) {
+	s.escapedInDouble = false
+	switch ch {
+	case '"', '\\', '$', '`':
+		s.cur.WriteByte(ch)
+	case '\n':
+		// POSIX line continuation inside double quotes consumes both characters.
+	default:
+		s.cur.WriteByte('\\')
+		s.cur.WriteByte(ch)
+	}
+}
+
 // SplitCommandTemplate tokenizes a POSIX-style command template without invoking a shell,
-// supporting single quotes, double quotes, and backslash escapes, and requires at least one {bin} token.
+// supporting single quotes, double quotes, POSIX double-quote backslash escapes, and requires at least one {bin} token.
 func SplitCommandTemplate(tmpl string) ([]string, error) {
-	var (
-		tokens   []string
-		cur      strings.Builder
-		inToken  bool
-		inSingle bool
-		inDouble bool
-		escaped  bool
-	)
-
-	flush := func() {
-		if inToken {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-			inToken = false
-		}
-	}
-
+	var s commandSplitter
 	for i := range len(tmpl) {
-		ch := tmpl[i]
-		switch {
-		case escaped:
-			cur.WriteByte(ch)
-			inToken = true
-			escaped = false
-		case inSingle:
-			if ch == '\'' {
-				inSingle = false
-			} else {
-				cur.WriteByte(ch)
-			}
-		case inDouble:
-			switch ch {
-			case '"':
-				inDouble = false
-			case '\\':
-				escaped = true
-			default:
-				cur.WriteByte(ch)
-			}
-		case ch == '\\':
-			escaped = true
-			inToken = true
-		case ch == '\'':
-			inSingle = true
-			inToken = true
-		case ch == '"':
-			inDouble = true
-			inToken = true
-		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
-			flush()
-		default:
-			cur.WriteByte(ch)
-			inToken = true
-		}
+		s.step(tmpl[i])
 	}
 
-	if escaped {
+	if s.escaped || s.escapedInDouble {
 		return nil, errors.New("bench-cmd ends with a trailing backslash escape")
 	}
-	if inSingle || inDouble {
+	if s.inSingle || s.inDouble {
 		return nil, errors.New("bench-cmd contains an unterminated quote")
 	}
-	flush()
+	s.flush()
 
-	if len(tokens) == 0 {
+	if len(s.tokens) == 0 {
 		return nil, errors.New("bench-cmd must not be empty")
 	}
-	if !slices.ContainsFunc(tokens, func(tok string) bool { return strings.Contains(tok, binPlaceholder) }) {
+	if strings.TrimSpace(s.tokens[0]) == "" {
+		return nil, errors.New("bench-cmd executable token must not be empty")
+	}
+	if !slices.ContainsFunc(s.tokens, func(tok string) bool { return strings.Contains(tok, binPlaceholder) }) {
 		return nil, fmt.Errorf("bench-cmd must include %s placeholder", binPlaceholder)
 	}
-	return tokens, nil
+	return s.tokens, nil
 }
 
 // ExpandCommandTemplate substitutes {bin} across parsed command tokens without invoking a shell.
@@ -159,11 +243,24 @@ func overrideEnv(base []string, overrides map[string]string) []string {
 	return out
 }
 
-func baseEvalEnv() []string {
-	return overrideEnv(os.Environ(), map[string]string{
+func baseEvalEnvFrom(env []string) []string {
+	cleaned := runtimeinfo.CleanChildEnv(env)
+	filtered := make([]string, 0, len(cleaned))
+	for _, entry := range cleaned {
+		k, _, _ := strings.Cut(entry, "=")
+		if slices.Contains(ambientDispatchOverrideKeys, k) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return overrideEnv(filtered, map[string]string{
 		"MICROFAT_LOG":   "",
 		"MICROFAT_DEBUG": "0",
 	})
+}
+
+func baseEvalEnv() []string {
+	return baseEvalEnvFrom(os.Environ())
 }
 
 func computeTimingStats(durations []time.Duration) (medianMs, minMs, maxMs float64) {

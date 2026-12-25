@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,18 +59,20 @@ func TestSplitAndExpandCommandTemplate(t *testing.T) {
 	assert.Equal(t, "/tmp/app", bin)
 	assert.Equal(t, []string{"--msg", "hello world", "--flag=1"}, args)
 
-	// Double-quoted backslash escape.
-	tokens, err = SplitCommandTemplate(`"{bin}" "a\"b"`)
+	// POSIX double-quote backslash escape semantics.
+	tokens, err = SplitCommandTemplate(`"{bin}" "a\"b\\c\$d\` + "`e\\" + "\nf\\wg\"")
 	require.NoError(t, err)
-	assert.Equal(t, []string{binPlaceholder, `a"b`}, tokens)
+	assert.Equal(t, []string{binPlaceholder, `a"b\c$d` + "`e" + `f\wg`}, tokens)
 
 	for _, bad := range []string{
 		"",
 		"   ",
+		`"" {bin}`,
 		"echo no-placeholder",
 		`"{bin}" 'unterminated`,
 		`"{bin}" "unterminated`,
 		`"{bin}" trailing\`,
+		`"{bin}" "trailing\`,
 	} {
 		_, err := SplitCommandTemplate(bad)
 		require.Error(t, err, bad)
@@ -99,6 +102,103 @@ func TestComputeTimingStatsAndOverrideEnv(t *testing.T) {
 
 	env := overrideEnv([]string{"A=1", "B=old"}, map[string]string{"B": "new", "C": "3"})
 	assert.Equal(t, []string{"A=1", "B=new", "C=3"}, env)
+
+	// Ambient dispatch/mode overrides and internal telemetry keys are scrubbed.
+	dirty := []string{
+		"PATH=/usr/bin",
+		"OP_KEY=keep",
+		"MICROFAT_SELECTED_VARIANT=v1",
+		"MICROFAT_FORCE_LEVEL=v4",
+		"MICROFAT_MAX_LEVEL=v2",
+		"MICROFAT_DISABLE_VARIANTS=v3",
+		"MICROFAT_POLICY=legacy",
+		"MICROFAT_AVX512_DOWNCLOCK_PROTECTION=0",
+		"MICROFAT_DRY_RUN=1",
+		"MICROFAT_EXEC_MODE=cache",
+		"MICROFAT_CACHE_DIR=/tmp/bad",
+		"MICROFAT_LOG=json",
+		"MICROFAT_DEBUG=1",
+	}
+	cleaned := baseEvalEnvFrom(dirty)
+	assert.Contains(t, cleaned, "PATH=/usr/bin")
+	assert.Contains(t, cleaned, "OP_KEY=keep")
+	assert.Contains(t, cleaned, "MICROFAT_LOG=")
+	assert.Contains(t, cleaned, "MICROFAT_DEBUG=0")
+	for _, k := range append([]string{"MICROFAT_SELECTED_VARIANT"}, ambientDispatchOverrideKeys...) {
+		assert.False(t, slices.ContainsFunc(cleaned, func(e string) bool {
+			return strings.HasPrefix(e, k+"=")
+		}), "expected %s to be stripped", k)
+	}
+	assert.NotEmpty(t, baseEvalEnv())
+
+	// limitedBuffer truncates past limit and handles zero limit without stalling writes.
+	lb := &limitedBuffer{limit: 5}
+	n, err := lb.Write([]byte("hello"))
+	require.NoError(t, err)
+	assert.Equal(t, 5, n)
+	assert.Equal(t, "hello", lb.String())
+	n, err = lb.Write([]byte(" world"))
+	require.NoError(t, err)
+	assert.Equal(t, 6, n)
+	assert.Equal(t, "hello"+truncatedStderrSuffix, lb.String())
+
+	lbZero := &limitedBuffer{limit: 0}
+	_, err = lbZero.Write([]byte("x"))
+	require.NoError(t, err)
+	assert.Equal(t, truncatedStderrSuffix, lbZero.String())
+	lbSmall := &limitedBuffer{limit: 10}
+	_, err = lbSmall.Write([]byte("0123456789abcdef"))
+	require.NoError(t, err)
+	assert.Equal(t, "0123456789"+truncatedStderrSuffix, lbSmall.String())
+}
+
+func TestExecCommandRunner_RelativePathAndProcessGroupTimeout(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	script := `#!/bin/sh
+case "$1" in
+  stderr-flood)
+    i=0
+    while [ "$i" -lt 400 ]; do
+      printf '01234567890123456789012345678901234567890123456789\n' >&2
+      i=$((i + 1))
+    done
+    exit 3
+    ;;
+  pg-sleep)
+    sleep 10 &
+    wait
+    ;;
+esac
+exit 0
+`
+	relName := "app_v1"
+	require.NoError(t, os.WriteFile(relName, []byte(script), 0o755))
+
+	cfg, err := validateOptions(Options{
+		TargetOS:          testOSLinux,
+		TargetArch:        testArchAMD64,
+		StubPath:          relName,
+		Variants:          map[string]string{"v1": relName},
+		SkipELFValidation: true,
+		SkipExec:          true,
+	})
+	require.NoError(t, err)
+	assert.True(t, filepath.IsAbs(cfg.variants["v1"]), "variant path must be normalized to absolute path")
+
+	r := execCommandRunner{timeout: 5 * time.Second}
+	_, err = r.Run(t.Context(), cfg.variants["v1"], nil, baseEvalEnv())
+	require.NoError(t, err)
+
+	_, err = r.Run(t.Context(), cfg.variants["v1"], []string{"stderr-flood"}, baseEvalEnv())
+	require.ErrorContains(t, err, truncatedStderrSuffix)
+
+	short := execCommandRunner{timeout: 150 * time.Millisecond}
+	start := time.Now()
+	_, err = short.Run(t.Context(), cfg.variants["v1"], []string{"pg-sleep"}, baseEvalEnv())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 4*time.Second)
 }
 
 func TestExecCommandRunner_RealBinary(t *testing.T) {
@@ -212,8 +312,8 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 		TargetArch: "", StubPath: stubPath, Variants: map[string]string{"v1": v1Path, "v3": v3Path},
 		SkipExec: true, SkipELFValidation: true, HostInfo: &hostARM,
 	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "v1")
+	require.ErrorIs(t, err, pack.ErrInvalidVariant)
+	assert.Contains(t, err.Error(), "unrecognized level")
 	rep, err := Run(t.Context(), Options{
 		TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path, "v3": v3Path},
 		SkipExec: true, SkipELFValidation: true, HostInfo: &hostARM,
@@ -371,4 +471,100 @@ func TestRun_ErrorPathsAndHelpers(t *testing.T) {
 	var empty Report
 	populateSummary(&empty)
 	assert.Empty(t, empty.Summary.SmallestContainerID)
+
+	// Negative zero is normalized to +0.0.
+	assert.False(t, math.Signbit(normalizeZero(math.Copysign(0, -1))))
+
+	// Separate smallest-container savings from format_v3_pruned savings.
+	sep := &Report{
+		Containers: []ContainerReport{
+			{ID: containerIDV2, SizeBytes: 100, DeltaVsV2Pct: 0},
+			{ID: containerIDV3, SizeBytes: 70, DeltaVsV2Pct: -30.0},
+			{ID: containerIDV3Pruned, SizeBytes: 80, DeltaVsV2Pct: -20.0, PrunedVariants: []PrunedVariantReport{{Level: "v4"}}},
+		},
+	}
+	populateSummary(sep)
+	assert.Equal(t, containerIDV3, sep.Summary.SmallestContainerID)
+	assert.Equal(t, 30.0, sep.Summary.SmallestSavingsVsV2Pct)
+	assert.Equal(t, 20.0, sep.Summary.V3SavingsVsV2Pct)
+	assert.Equal(t, 1, sep.Summary.PrunedTierCount)
+}
+
+type failingWriter struct {
+	failAt int
+	calls  int
+}
+
+func (fw *failingWriter) Write(p []byte) (int, error) {
+	fw.calls++
+	if fw.calls >= fw.failAt {
+		return 0, errors.New("write failed")
+	}
+	return len(p), nil
+}
+
+func TestRun_ZeroCompatibleAndBaselineSkippedAndCanceledCtx(t *testing.T) {
+	t.Parallel()
+	stubPath, v1Path, v3Path, _ := writeEvalStubAndVariants(t)
+	hostV1 := microarch.Info{OS: testOSLinux, Arch: testArchAMD64, Level: "v1"}
+	hostARM := microarch.Info{OS: testOSLinux, Arch: "arm64", Level: "v8.0"}
+
+	// Pre-canceled context aborts before packing.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := Run(canceledCtx, Options{
+		TargetOS: testOSLinux, TargetArch: testArchAMD64, StubPath: stubPath,
+		Variants: map[string]string{"v1": v1Path}, SkipELFValidation: true, SkipExec: true, HostInfo: &hostV1,
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Cross-arch --skip-exec reports OS/arch mismatch as incompatible.
+	crossRep, err := Run(t.Context(), Options{
+		TargetOS: testOSLinux, TargetArch: testArchAMD64, StubPath: stubPath,
+		Variants: map[string]string{"v1": v1Path}, SkipELFValidation: true, SkipExec: true, HostInfo: &hostARM,
+	})
+	require.NoError(t, err)
+	assert.False(t, crossRep.Variants[0].HostCompatible)
+	assert.Contains(t, crossRep.Variants[0].SkippedReason, "requires linux/amd64 on linux/arm64 host")
+
+	// Zero host-compatible variants skip container startup and workload probes without calling runner.
+	runnerCalls := 0
+	neverRunner := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
+		runnerCalls++
+		return time.Millisecond, nil
+	}}
+	zeroRep, err := Run(t.Context(), Options{
+		TargetOS: testOSLinux, TargetArch: testArchAMD64, StubPath: stubPath,
+		Variants: map[string]string{"v3": v3Path}, StartupRuns: 1, BenchCmd: binPlaceholder, BenchRuns: 1,
+		SkipELFValidation: true, HostInfo: &hostV1, Runner: neverRunner,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, runnerCalls)
+	assert.Nil(t, zeroRep.Summary.WarmCacheOverheadMs)
+	for _, s := range zeroRep.Startup {
+		assert.Nil(t, s.OverheadVsBaselineMs)
+		assert.NotEmpty(t, s.SkippedReason)
+	}
+	for _, w := range zeroRep.Workload {
+		assert.NotEmpty(t, w.SkippedReason)
+	}
+
+	// Incompatible baseline leaves OverheadVsBaselineMs and WarmCacheOverheadMs nil.
+	okRunner := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
+		return 4 * time.Millisecond, nil
+	}}
+	baseSkipRep, err := Run(t.Context(), Options{
+		TargetOS: testOSLinux, TargetArch: testArchAMD64, StubPath: stubPath,
+		Variants: map[string]string{"v1": v1Path, "v3": v3Path}, BaselineLevel: "v3",
+		StartupRuns: 1, SkipELFValidation: true, HostInfo: &hostV1, Runner: okRunner,
+	})
+	require.NoError(t, err)
+	assert.Nil(t, baseSkipRep.Summary.WarmCacheOverheadMs)
+	var buf bytes.Buffer
+	require.NoError(t, RenderText(&buf, baseSkipRep))
+	assert.Contains(t, buf.String(), "baseline skipped")
+	assert.Contains(t, buf.String(), "Warm-cache startup overhead: n/a (baseline skipped)")
+
+	// RenderText propagates sticky write errors.
+	require.ErrorContains(t, RenderText(&failingWriter{failAt: 2}, baseSkipRep), "write failed")
 }

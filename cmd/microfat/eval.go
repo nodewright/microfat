@@ -41,16 +41,16 @@ func newEvalCmd() *cobra.Command {
 		Long: `eval packs supplied or auto-discovered Linux ELF variants into Format v2, Format v3,
 and Format v3 (--prune-redundant) containers inside a temporary directory and reports bundle size,
 deduplication, cold memfd / warm cache startup latency, and optional workload throughput.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateEvalFlags(cmd, startupRuns, benchRuns, timeout, benchCmd, baselineLevel); err != nil {
+				return err
+			}
 			host := microarch.Detect()
 			if targetArch == "" {
 				targetArch = host.Arch
 			}
 			normArch, err := pack.NormalizeTargetArch(targetArch)
-			if err != nil {
-				return err
-			}
-			variants, err := resolveEvalVariants(cmd, variantDir, rawVariants, normArch, stubPath)
 			if err != nil {
 				return err
 			}
@@ -62,6 +62,10 @@ deduplication, cold memfd / warm cache startup latency, and optional workload th
 			})
 			if err != nil {
 				return fmt.Errorf("launcher stub resolution failed: %w", err)
+			}
+			variants, err := resolveEvalVariants(cmd, variantDir, rawVariants, normArch, actualStub)
+			if err != nil {
+				return err
 			}
 
 			logW := cmd.ErrOrStderr()
@@ -111,7 +115,8 @@ deduplication, cold memfd / warm cache startup latency, and optional workload th
 	cmd.Flags().StringVar(&profile, "profile", "", "Compression profile preset: latency, balanced, size")
 	cmd.Flags().StringVar(&compression, "compression", "", "Compression algorithm: lz4, zstd, none")
 	cmd.Flags().StringVar(&compressionLevel, "compression-level", "", "Compression level override")
-	cmd.Flags().StringArrayVar(&startupArgs, "startup-args", nil, "Arguments passed to each binary during startup latency probes")
+	cmd.Flags().StringArrayVar(&startupArgs, "startup-args", nil,
+		"Repeatable argument passed to each binary during startup latency probes (one argument per flag)")
 	cmd.Flags().IntVar(&startupRuns, "startup-runs", eval.DefaultStartupRuns, "Number of startup latency samples per target/mode")
 	cmd.Flags().StringVar(&benchCmd, "bench-cmd", "", "Optional command template containing {bin} for workload throughput comparison")
 	cmd.Flags().IntVar(&benchRuns, "bench-runs", eval.DefaultBenchRuns, "Number of workload benchmark samples per target")
@@ -119,6 +124,31 @@ deduplication, cold memfd / warm cache startup latency, and optional workload th
 	cmd.Flags().BoolVar(&skipExec, "skip-exec", false, "Measure container sizes and deduplication only without executing binaries")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "Emit pure JSON report to stdout (logs routed to stderr)")
 	return cmd
+}
+
+func validateEvalFlags(
+	cmd *cobra.Command,
+	startupRuns, benchRuns int,
+	timeout time.Duration,
+	benchCmd, baselineLevel string,
+) error {
+	flags := cmd.Flags()
+	if flags.Changed("startup-runs") && (startupRuns < 1 || startupRuns > eval.MaxStartupRuns) {
+		return fmt.Errorf("flag --startup-runs must be between 1 and %d (got %d)", eval.MaxStartupRuns, startupRuns)
+	}
+	if flags.Changed("bench-runs") && (benchRuns < 1 || benchRuns > eval.MaxBenchRuns) {
+		return fmt.Errorf("flag --bench-runs must be between 1 and %d (got %d)", eval.MaxBenchRuns, benchRuns)
+	}
+	if flags.Changed("timeout") && timeout <= 0 {
+		return fmt.Errorf("flag --timeout must be positive (got %s)", timeout)
+	}
+	if flags.Changed("bench-cmd") && strings.TrimSpace(benchCmd) == "" {
+		return errors.New("flag --bench-cmd cannot be empty")
+	}
+	if flags.Changed("baseline") && strings.TrimSpace(baselineLevel) == "" {
+		return errors.New("flag --baseline cannot be empty")
+	}
+	return nil
 }
 
 func resolveEvalVariants(

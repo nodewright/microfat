@@ -1268,17 +1268,17 @@ microfat eval -v v1=dist/app_v1 -v v3=dist/app_v3 -v v4=dist/app_v4 \
 | `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (mutually exclusive with `--variant-dir`). |
 | `--variant-dir` | *(none)* | `string` | `""` | Auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0`. |
 | `--arch` | *(none)* | `string` | *(host arch)* | Target architecture (`amd64` or `arm64`). |
-| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations. |
-| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted). |
+| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations (explicit empty value rejected). |
+| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted and excluded from `--variant-dir`). |
 | `--stub-profile` | *(none)* | `string` | `""` | Launcher stub profile: `minimal` (default) or `full`. |
 | `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
 | `--compression` | *(none)* | `string` | `""` | Compression algorithm: `lz4`, `zstd`, `none`. |
 | `--compression-level` | *(none)* | `string` | `""` | Compression level override. |
-| `--startup-args` | *(none)* | `stringArray` | `[]` | Arguments passed to each binary during startup latency probes. |
-| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`). |
-| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell). |
-| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`). |
-| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs. |
+| `--startup-args` | *(none)* | `stringArray` | `[]` | Repeatable argument passed to each binary during startup latency probes (one argument per flag). |
+| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`; explicit out-of-range values rejected). |
+| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell; explicit empty value rejected). |
+| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`; explicit out-of-range values rejected). |
+| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs (must be positive when explicitly set). |
 | `--skip-exec` | *(none)* | `bool` | `false` | Measure container sizes and deduplication only without executing binaries. |
 | `--json` | *(none)* | `bool` | `false` | Emit pure JSON report to stdout (progress logs route to stderr). |
 
