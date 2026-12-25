@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-microfat-stub-core = { path = "../microfat-stub-core" }
+microfat-stub-core = { version = "=0.1.0", path = "../microfat-stub-core" }
 
 [lints]
 workspace = true
