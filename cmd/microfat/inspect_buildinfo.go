@@ -49,10 +49,28 @@ func printInspectBuildInfo(out io.Writer, bi *pack.BinaryBuildInfo) {
 
 	_, _ = fmt.Fprintf(out, "\n  Embedded Variant BuildInfo (%d):\n", len(bi.Variants))
 	for _, v := range bi.Variants {
-		if !v.HasBuildInfo {
-			_, _ = fmt.Fprintf(out, "    • %-6s Go buildinfo: unavailable (%s)\n", v.Level, v.BuildInfoError)
-			continue
+		printVariantBuildInfo(out, v)
+	}
+
+	_, _ = fmt.Fprintf(out, "\n  Dependency Drift:\n")
+	if !bi.HasDrift {
+		_, _ = fmt.Fprintln(out, "    none")
+		return
+	}
+	for _, d := range bi.DependencyDrift {
+		_, _ = fmt.Fprintf(out, "    ! %s\n", d.Path)
+		for _, v := range bi.Variants {
+			if coord, ok := d.Variants[v.Level]; ok {
+				_, _ = fmt.Fprintf(out, "        %s: %s\n", v.Level, coord)
+			}
 		}
+	}
+}
+
+func printVariantBuildInfo(out io.Writer, v pack.VariantBuildInfo) {
+	if !v.HasBuildInfo {
+		_, _ = fmt.Fprintf(out, "    • %-6s Go buildinfo: unavailable (%s)\n", v.Level, v.BuildInfoError)
+	} else {
 		_, _ = fmt.Fprintf(out, "    • %-6s %s | %s@%s (path: %s)", v.Level, v.GoVersion, v.MainModule, v.MainVersion, v.MainPath)
 		if v.GOOS != "" || v.GOARCH != "" {
 			_, _ = fmt.Fprintf(out, " | %s/%s", v.GOOS, v.GOARCH)
@@ -68,19 +86,18 @@ func printInspectBuildInfo(out io.Writer, bi *pack.BinaryBuildInfo) {
 			printGoModuleDep(out, "        ", dep)
 		}
 	}
-
-	_, _ = fmt.Fprintf(out, "\n  Dependency Drift:\n")
-	if !bi.HasDrift {
-		_, _ = fmt.Fprintln(out, "    none")
-		return
+	if v.FDOPackage != nil {
+		_, _ = fmt.Fprintf(out, "        FDO package: %s %s %s\n", v.FDOPackage.Type, v.FDOPackage.Name, v.FDOPackage.Version)
+	} else if v.FDOPackageError != "" {
+		_, _ = fmt.Fprintf(out, "        FDO package: error (%s)\n", v.FDOPackageError)
 	}
-	for _, d := range bi.DependencyDrift {
-		_, _ = fmt.Fprintf(out, "    ! %s\n", d.Path)
-		for _, v := range bi.Variants {
-			if coord, ok := d.Variants[v.Level]; ok {
-				_, _ = fmt.Fprintf(out, "        %s: %s\n", v.Level, coord)
-			}
+	if v.HasRustDeps {
+		_, _ = fmt.Fprintf(out, "        Cargo Crates (%d):\n", len(v.RustDeps))
+		for _, dep := range v.RustDeps {
+			_, _ = fmt.Fprintf(out, "          - %s@%s\n", dep.Name, dep.Version)
 		}
+	} else if v.RustDepsError != "" {
+		_, _ = fmt.Fprintf(out, "        Cargo Crates: error (%s)\n", v.RustDepsError)
 	}
 }
 

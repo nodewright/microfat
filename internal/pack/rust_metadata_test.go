@@ -1,0 +1,441 @@
+package pack
+
+import (
+	"bytes"
+	"compress/zlib"
+	"debug/elf"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/nodewright/microfat/internal/codec"
+	"github.com/nodewright/microfat/internal/format"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func zlibCompress(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zlib.NewWriter(&buf)
+	_, err := zw.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	return buf.Bytes()
+}
+
+type syntheticRustELFOpts struct {
+	depV0Raw      []byte
+	depV0Nobits   bool
+	fdoInPTNote   []byte
+	fdoInSection  []byte
+	badFDOType    bool
+	includeShstrs bool
+}
+
+func buildSyntheticRustVariantELF(t *testing.T, opts syntheticRustELFOpts) []byte {
+	t.Helper()
+	const (
+		ehdrSize  = 64
+		phdrSize  = 56
+		shdrSize  = 64
+		loadVaddr = uint64(0x400000)
+	)
+	le := binary.LittleEndian
+
+	var fdoPTNoteBytes []byte
+	if len(opts.fdoInPTNote) > 0 {
+		var nb bytes.Buffer
+		nt := ntFDOPackagingMeta
+		if opts.badFDOType {
+			nt = 99
+		}
+		appendNoteRecord(&nb, fdoNoteOwner, nt, opts.fdoInPTNote)
+		fdoPTNoteBytes = nb.Bytes()
+	}
+
+	var fdoSecBytes []byte
+	if len(opts.fdoInSection) > 0 {
+		var nb bytes.Buffer
+		appendNoteRecord(&nb, fdoNoteOwner, ntFDOPackagingMeta, opts.fdoInSection)
+		fdoSecBytes = nb.Bytes()
+	}
+
+	phCount := 1 // PT_LOAD
+	if len(fdoPTNoteBytes) > 0 {
+		phCount++
+	}
+
+	var body bytes.Buffer
+	codeOff := uint64(ehdrSize + phCount*phdrSize)
+	body.Write([]byte{0xc3, 0x90, 0x90, 0x90}) // tiny executable bytes
+
+	var fdoPTOff uint64
+	if len(fdoPTNoteBytes) > 0 {
+		fdoPTOff = uint64(ehdrSize+phCount*phdrSize) + uint64(body.Len())
+		body.Write(fdoPTNoteBytes)
+	}
+
+	type sectionSpec struct {
+		name    string
+		secType elf.SectionType
+		offset  uint64
+		size    uint64
+		align   uint64
+	}
+	var secs []sectionSpec
+	var shstrtab bytes.Buffer
+	shstrtab.WriteByte(0)
+	nameOff := make(map[string]uint32)
+	addName := func(n string) uint32 {
+		if off, ok := nameOff[n]; ok {
+			return off
+		}
+		off := uint32(shstrtab.Len())
+		shstrtab.WriteString(n)
+		shstrtab.WriteByte(0)
+		nameOff[n] = off
+		return off
+	}
+
+	if len(opts.depV0Raw) > 0 {
+		off := uint64(ehdrSize+phCount*phdrSize) + uint64(body.Len())
+		secType := elf.SHT_PROGBITS
+		if opts.depV0Nobits {
+			secType = elf.SHT_NOBITS
+		} else {
+			body.Write(opts.depV0Raw)
+		}
+		addName(depV0SectionName)
+		secs = append(secs, sectionSpec{
+			name:    depV0SectionName,
+			secType: secType,
+			offset:  off,
+			size:    uint64(len(opts.depV0Raw)),
+			align:   1,
+		})
+	}
+	if len(fdoSecBytes) > 0 {
+		for body.Len()%4 != 0 {
+			body.WriteByte(0)
+		}
+		off := uint64(ehdrSize+phCount*phdrSize) + uint64(body.Len())
+		body.Write(fdoSecBytes)
+		addName(fdoPackageSectionName)
+		secs = append(secs, sectionSpec{
+			name:    fdoPackageSectionName,
+			secType: elf.SHT_NOTE,
+			offset:  off,
+			size:    uint64(len(fdoSecBytes)),
+			align:   4,
+		})
+	}
+
+	var shoff uint64
+	var shnum, shstrndx uint16
+	if opts.includeShstrs || len(secs) > 0 {
+		addName(".shstrtab")
+		shstrOff := uint64(ehdrSize+phCount*phdrSize) + uint64(body.Len())
+		body.Write(shstrtab.Bytes())
+		secs = append(secs, sectionSpec{
+			name:    ".shstrtab",
+			secType: elf.SHT_STRTAB,
+			offset:  shstrOff,
+			size:    uint64(shstrtab.Len()),
+			align:   1,
+		})
+		for (ehdrSize+phCount*phdrSize+body.Len())%8 != 0 {
+			body.WriteByte(0)
+		}
+		shoff = uint64(ehdrSize + phCount*phdrSize + body.Len())
+		shnum = uint16(1 + len(secs))
+		shstrndx = uint16(len(secs))
+	}
+
+	totalSize := ehdrSize + phCount*phdrSize + body.Len() + int(shnum)*shdrSize
+	out := make([]byte, totalSize)
+	out[0], out[1], out[2], out[3] = elf.ELFMAG[0], elf.ELFMAG[1], elf.ELFMAG[2], elf.ELFMAG[3]
+	out[4] = byte(elf.ELFCLASS64)
+	out[5] = byte(elf.ELFDATA2LSB)
+	out[6] = byte(elf.EV_CURRENT)
+	le.PutUint16(out[16:18], uint16(elf.ET_EXEC))
+	le.PutUint16(out[18:20], uint16(elf.EM_X86_64))
+	le.PutUint32(out[20:24], uint32(elf.EV_CURRENT))
+	le.PutUint64(out[24:32], loadVaddr+codeOff)
+	le.PutUint64(out[32:40], ehdrSize)
+	le.PutUint64(out[40:48], shoff)
+	le.PutUint16(out[52:54], ehdrSize)
+	le.PutUint16(out[54:56], phdrSize)
+	le.PutUint16(out[56:58], uint16(phCount))
+	le.PutUint16(out[58:60], shdrSize)
+	le.PutUint16(out[60:62], shnum)
+	le.PutUint16(out[62:64], shstrndx)
+
+	// PT_LOAD covering the executable bytes.
+	ph := out[ehdrSize : ehdrSize+phdrSize]
+	le.PutUint32(ph[0:4], uint32(elf.PT_LOAD))
+	le.PutUint32(ph[4:8], uint32(elf.PF_R|elf.PF_X))
+	le.PutUint64(ph[8:16], 0)
+	le.PutUint64(ph[16:24], loadVaddr)
+	le.PutUint64(ph[24:32], loadVaddr)
+	le.PutUint64(ph[32:40], codeOff+4)
+	le.PutUint64(ph[40:48], codeOff+4)
+	le.PutUint64(ph[48:56], 0x1000)
+
+	if len(fdoPTNoteBytes) > 0 {
+		np := out[ehdrSize+phdrSize : ehdrSize+2*phdrSize]
+		le.PutUint32(np[0:4], uint32(elf.PT_NOTE))
+		le.PutUint32(np[4:8], uint32(elf.PF_R))
+		le.PutUint64(np[8:16], fdoPTOff)
+		le.PutUint64(np[32:40], uint64(len(fdoPTNoteBytes)))
+		le.PutUint64(np[40:48], uint64(len(fdoPTNoteBytes)))
+		le.PutUint64(np[48:56], 4)
+	}
+
+	copy(out[ehdrSize+phCount*phdrSize:], body.Bytes())
+
+	for i, s := range secs {
+		sh := out[int(shoff)+(i+1)*shdrSize : int(shoff)+(i+2)*shdrSize]
+		le.PutUint32(sh[0:4], nameOff[s.name])
+		le.PutUint32(sh[4:8], uint32(s.secType))
+		le.PutUint64(sh[24:32], s.offset)
+		le.PutUint64(sh[32:40], s.size)
+		le.PutUint64(sh[48:56], s.align)
+	}
+	return out
+}
+
+func TestParseCargoAuditableDepV0AndFDOErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid_with_root_and_dedup", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"packages":[
+			{"name":"myapp","version":"1.2.3","source":"local","root":true},
+			{"name":"zeta","version":"0.2.0","source":"registry"},
+			{"name":"alpha","version":"1.0.0","source":"registry"},
+			{"name":"alpha","version":"1.0.0","source":"registry"},
+			{"name":"alpha","version":"0.9.0","source":"registry"}
+		]}`)
+		rootName, rootVer, deps, err := parseCargoAuditableDepV0(zlibCompress(t, raw))
+		require.NoError(t, err)
+		assert.Equal(t, "myapp", rootName)
+		assert.Equal(t, "1.2.3", rootVer)
+		assert.Equal(t, []CrateDep{
+			{Name: "alpha", Version: "0.9.0"},
+			{Name: "alpha", Version: "1.0.0"},
+			{Name: "zeta", Version: "0.2.0"},
+		}, deps)
+	})
+
+	t.Run("valid_without_root_keeps_all", func(t *testing.T) {
+		t.Parallel()
+		raw := []byte(`{"packages":[{"name":"libc","version":"0.2.192"}]}`)
+		rootName, rootVer, deps, err := parseCargoAuditableDepV0(zlibCompress(t, raw))
+		require.NoError(t, err)
+		assert.Empty(t, rootName)
+		assert.Empty(t, rootVer)
+		assert.Equal(t, []CrateDep{{Name: "libc", Version: "0.2.192"}}, deps)
+	})
+
+	t.Run("dep_v0_rejects_bomb_and_malformed_inputs", func(t *testing.T) {
+		t.Parallel()
+		// Decompression bomb > 4 MiB
+		bomb := zlibCompress(t, bytes.Repeat([]byte("a"), maxDepV0DecompressedBytes+16))
+		_, _, _, err := parseCargoAuditableDepV0(bomb)
+		require.ErrorContains(t, err, "exceeds")
+
+		_, _, _, err = parseCargoAuditableDepV0(nil)
+		require.ErrorContains(t, err, "empty")
+
+		_, _, _, err = parseCargoAuditableDepV0(make([]byte, maxDepV0CompressedBytes+1))
+		require.ErrorContains(t, err, "compressed size")
+
+		_, _, _, err = parseCargoAuditableDepV0([]byte("not-zlib"))
+		require.ErrorContains(t, err, "zlib")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte{0xff, 0xfe}))
+		require.ErrorContains(t, err, "UTF-8")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[]} {}`)))
+		require.ErrorContains(t, err, "trailing")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[{"name":"","version":"1.0.0"}]}`)))
+		require.ErrorContains(t, err, "empty name or version")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte("{\"packages\":[{\"name\":\"a\\nb\",\"version\":\"1.0.0\"}]}")))
+		require.ErrorContains(t, err, "control characters")
+
+		var pkgs strings.Builder
+		pkgs.WriteString(`{"packages":[`)
+		for i := range maxDepV0Packages + 1 {
+			if i > 0 {
+				pkgs.WriteByte(',')
+			}
+			_, _ = fmt.Fprintf(&pkgs, `{"name":"c%d","version":"1.0.0"}`, i)
+		}
+		pkgs.WriteString(`]}`)
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(pkgs.String())))
+		require.ErrorContains(t, err, "package count")
+	})
+
+	t.Run("fdo_note_valid_and_invalid", func(t *testing.T) {
+		t.Parallel()
+		meta, err := parseFDOPackageNoteJSON([]byte(`{"type":"deb","name":"ripgrep","version":"14.1.0","os":"ubuntu"}\x00\x00`))
+		require.Error(t, err) // literal \x00 escape is invalid trailing JSON; real NUL follows:
+		assert.Nil(t, meta)
+
+		meta, err = parseFDOPackageNoteJSON(append([]byte(`{"type":"deb","name":"ripgrep","version":"14.1.0","os":"ubuntu"}`), 0, 0))
+		require.NoError(t, err)
+		assert.Equal(t, "ripgrep", meta.Name)
+		assert.Equal(t, "14.1.0", meta.Version)
+
+		_, err = parseFDOPackageNoteJSON([]byte{0, 0})
+		require.ErrorContains(t, err, "empty FDO")
+
+		_, err = parseFDOPackageNoteJSON(bytes.Repeat([]byte("a"), maxFDONoteBytes+1))
+		require.ErrorContains(t, err, "exceeds")
+
+		_, err = parseFDOPackageNoteJSON([]byte(`{"name":"a\nb"}`))
+		require.ErrorContains(t, err, "control characters")
+
+		_, err = parseFDOPackageNoteJSON([]byte(`{"os":"linux"}`))
+		require.ErrorContains(t, err, "non-empty name or type")
+
+		_, err = parseFDOPackageNoteJSON([]byte(`{bad json`))
+		require.ErrorContains(t, err, "decoding FDO")
+	})
+
+	t.Run("stripped_and_invalid_elfs_return_gracefully", func(t *testing.T) {
+		t.Parallel()
+		res := extractVariantRustAndFDOMetadata(nil, 0)
+		assert.False(t, res.hasRustDeps)
+		assert.Nil(t, res.fdo)
+
+		res = extractVariantRustAndFDOMetadata(bytes.NewReader([]byte("not an elf")), 10)
+		assert.False(t, res.hasRustDeps)
+		assert.Nil(t, res.fdo)
+
+		stripped := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{includeShstrs: true})
+		res = extractVariantRustAndFDOMetadata(bytes.NewReader(stripped), int64(len(stripped)))
+		assert.False(t, res.hasRustDeps)
+		assert.NoError(t, res.rustErr)
+		assert.Nil(t, res.fdo)
+		assert.NoError(t, res.fdoErr)
+
+		// .dep-v0 as SHT_NOBITS is skipped, non-FDO PT_NOTE is ignored.
+		nobits := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{
+			depV0Raw:    zlibCompress(t, []byte(`{"packages":[]}`)),
+			depV0Nobits: true,
+			fdoInPTNote: []byte(`{"type":"rpm","name":"ignored"}`),
+			badFDOType:  true,
+		})
+		res = extractVariantRustAndFDOMetadata(bytes.NewReader(nobits), int64(len(nobits)))
+		assert.False(t, res.hasRustDeps)
+		assert.Nil(t, res.fdo)
+	})
+}
+
+func TestInspectBuildInfoRustDepV0FDOAndDriftAcrossFormats(t *testing.T) {
+	t.Parallel()
+
+	work := t.TempDir()
+	stubPath := filepath.Join(work, "rust-stub")
+	require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+	v1Deps := zlibCompress(t, []byte(`{"packages":[
+		{"name":"rustsvc","version":"2.0.0","root":true},
+		{"name":"libc","version":"0.2.190"},
+		{"name":"shared","version":"1.0.0"},
+		{"name":"onlyv1","version":"0.1.0"}
+	]}`))
+	v3Deps := zlibCompress(t, []byte(`{"packages":[
+		{"name":"rustsvc","version":"2.0.0","root":true},
+		{"name":"libc","version":"0.2.192"},
+		{"name":"shared","version":"1.0.0"}
+	]}`))
+	fdoJSON, err := json.Marshal(FDOPackageMetadata{Type: "deb", Name: "rustsvc-fdo", Version: "2.0.0", OS: "ubuntu"})
+	require.NoError(t, err)
+
+	v1Bin := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: v1Deps, fdoInPTNote: fdoJSON})
+	v3Bin := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: v3Deps, fdoInSection: fdoJSON})
+	v4Bin := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{fdoInSection: fdoJSON})
+
+	v1Path := filepath.Join(work, "v1")
+	v3Path := filepath.Join(work, "v3")
+	v4Path := filepath.Join(work, "v4")
+	require.NoError(t, os.WriteFile(v1Path, v1Bin, 0o755))
+	require.NoError(t, os.WriteFile(v3Path, v3Bin, 0o755))
+	require.NoError(t, os.WriteFile(v4Path, v4Bin, 0o755))
+
+	for _, fmtVer := range []int{format.FormatVersion2, format.FormatVersion3} {
+		outPath := filepath.Join(work, fmt.Sprintf("rust-fat-v%d", fmtVer))
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = outPath
+		opts.AppName = "rustsvc"
+		opts.TargetOS = testOSLinux
+		opts.TargetArch = testArchAMD64
+		opts.FormatVersion = fmtVer
+		opts.Compression = codec.AlgorithmZstd
+		opts.SkipELFValidation = true
+		opts.Variants = map[string]string{"v1": v1Path, "v3": v3Path, "v4": v4Path}
+		_, packErr := Pack(opts)
+		require.NoError(t, packErr)
+
+		f, openErr := os.Open(outPath)
+		require.NoError(t, openErr)
+		st, statErr := f.Stat()
+		require.NoError(t, statErr)
+
+		_, bi, inspErr := InspectBuildInfo(f, st.Size())
+		_ = f.Close()
+		require.NoError(t, inspErr)
+
+		require.Len(t, bi.Variants, 3)
+		assert.True(t, bi.HasDrift)
+		require.Len(t, bi.DependencyDrift, 2)
+		assert.Equal(t, "pkg:cargo/libc", bi.DependencyDrift[0].Path)
+		assert.Equal(t, "cargo", bi.DependencyDrift[0].Ecosystem)
+		assert.Equal(t, "0.2.190", bi.DependencyDrift[0].Variants["v1"])
+		assert.Equal(t, "0.2.192", bi.DependencyDrift[0].Variants["v3"])
+		assert.Equal(t, "pkg:cargo/onlyv1", bi.DependencyDrift[1].Path)
+		assert.Equal(t, absentModuleCoordinate, bi.DependencyDrift[1].Variants["v3"])
+
+		// Verify MainModule fallback for .dep-v0 root vs FDO-only variant.
+		assert.Equal(t, "rustsvc", bi.Variants[0].MainModule)
+		assert.Equal(t, "2.0.0", bi.Variants[0].MainVersion)
+		assert.Equal(t, "rustsvc-fdo", bi.Variants[2].MainModule)
+		require.NotNil(t, bi.Variants[2].FDOPackage)
+		assert.Equal(t, "deb", bi.Variants[2].FDOPackage.Type)
+
+		cloned := cloneVariantBuildInfo(bi.Variants[0], "v2", bi.Variants[0].SHA256)
+		assert.Equal(t, bi.Variants[0].RustDeps, cloned.RustDeps)
+		require.NotNil(t, cloned.FDOPackage)
+		cloned.FDOPackage.Name = "mutated"
+		assert.Equal(t, "rustsvc-fdo", bi.Variants[0].FDOPackage.Name)
+	}
+
+	// Single Rust variant has no cross-variant drift.
+	assert.Nil(t, computeCargoDependencyDrift([]VariantBuildInfo{{Level: "v1", HasRustDeps: true}}))
+
+	// Corrupt .dep-v0 and malformed FDO section populate error fields without aborting inspect.
+	badDep := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: []byte("corrupt"), fdoInSection: []byte("{bad")})
+	res := extractVariantRustAndFDOMetadata(bytes.NewReader(badDep), int64(len(badDep)))
+	assert.False(t, res.hasRustDeps)
+	require.Error(t, res.rustErr)
+	require.Error(t, res.fdoErr)
+
+	// Bounds checks on oversized sections.
+	bigDep := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{depV0Raw: make([]byte, maxDepV0CompressedBytes+1)})
+	resBig := extractVariantRustAndFDOMetadata(bytes.NewReader(bigDep), int64(len(bigDep)))
+	require.ErrorContains(t, resBig.rustErr, "exceeds")
+
+	bigFDO := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{fdoInSection: make([]byte, maxFDONoteBytes+1)})
+	resBigFDO := extractVariantRustAndFDOMetadata(bytes.NewReader(bigFDO), int64(len(bigFDO)))
+	require.ErrorContains(t, resBigFDO.fdoErr, "exceeds")
+}
