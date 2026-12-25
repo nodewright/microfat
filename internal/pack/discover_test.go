@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -259,6 +260,14 @@ func TestDiscoverVariants_SkipsCorruptNonELFAndBrokenSymlink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, res.Entries, 1)
 	assert.Len(t, res.Skipped, 1)
+
+	corruptDir := t.TempDir()
+	overBudgetGo := buildGoTierELF(t, elf.EM_X86_64, "path\t"+strings.Repeat("a", MaxABIStringBytesPerInput)+"\n")
+	require.NoError(t, os.WriteFile(filepath.Join(corruptDir, "corrupt_go"), overBudgetGo, 0o755))
+	_, err = DiscoverVariants(DiscoverOptions{Dir: corruptDir, TargetArch: testArchAMD64})
+	require.ErrorIs(t, err, ErrInvalidELF)
+	require.ErrorIs(t, err, ErrABIResourceLimit)
+	assert.ErrorContains(t, err, "inspecting")
 
 	// Confirm format.Index helper sanity against unused import guard.
 	var _ *format.Index

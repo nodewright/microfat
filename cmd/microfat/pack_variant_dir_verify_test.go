@@ -235,6 +235,16 @@ func TestCLIPackVariantDirAndAtomicVerify(t *testing.T) {
 	after, readErr := os.ReadFile(existing)
 	require.NoError(t, readErr)
 	assert.Equal(t, sentinel, after)
+
+	// Invalid --variant-compression with --variant-dir fails after discovery.
+	badCompCmd := newPackCmd()
+	badCompCmd.SetArgs([]string{
+		flagStub, stubPath,
+		flagVariantDir, distDir,
+		"--variant-compression", "v1=bogus",
+		flagOutput, filepath.Join(work, "bad-comp-out"),
+	})
+	require.ErrorContains(t, badCompCmd.Execute(), "bogus")
 }
 
 func TestCLIPackVariantDirFlagConflicts(t *testing.T) {

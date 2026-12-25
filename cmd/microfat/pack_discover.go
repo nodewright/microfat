@@ -27,13 +27,9 @@ func validateDirectPackVariantFlags(cmd *cobra.Command, variantDir string, rawVa
 func resolveDirectPackVariants(
 	cmd *cobra.Command,
 	variantDir, targetOS, targetArch, stubPath, outputPath string,
-	rawVariants []string,
 ) (map[string]string, error) {
 	if variantDir == "" {
-		if len(rawVariants) == 0 {
-			return nil, errors.New("required flag(s) \"variant\" not set (use --variant-dir or specify --manifest)")
-		}
-		return parseRawVariants(rawVariants)
+		return nil, errors.New("required flag(s) \"variant\" not set (use --variant-dir or specify --manifest)")
 	}
 	res, err := pack.DiscoverVariants(pack.DiscoverOptions{
 		Dir:          variantDir,

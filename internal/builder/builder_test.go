@@ -444,13 +444,18 @@ func main() {
 
 	var stdoutBuf bytes.Buffer
 	var receivedReport *pack.ArtifactABIReport
+	var receivedVerifyReport *pack.PostPackVerifyReport
 	res, err := builder.BuildAndPack(context.Background(), m, builder.BuildOptions{
 		Concurrency:       2,
 		KeepIntermediates: true,
 		SkipELFValidation: false,
+		VerifyOutput:      true,
 		Stdout:            &stdoutBuf,
 		ABIReportCallback: func(report *pack.ArtifactABIReport) {
 			receivedReport = report
+		},
+		VerifyReportCallback: func(report *pack.PostPackVerifyReport) {
+			receivedVerifyReport = report
 		},
 	})
 	require.NoError(t, err, "BuildAndPack failed")
@@ -459,6 +464,8 @@ func main() {
 	}
 	require.NotNil(t, receivedReport, "expected ABIReportCallback to be invoked")
 	require.Equal(t, res.ABIReport, receivedReport)
+	require.NotNil(t, receivedVerifyReport, "expected VerifyReportCallback to be invoked")
+	require.Equal(t, res.VerifyReport, receivedVerifyReport)
 	if res.OutputPath != outFile {
 		t.Errorf("expected OutputPath %s, got %s", outFile, res.OutputPath)
 	}

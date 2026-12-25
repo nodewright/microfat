@@ -966,7 +966,7 @@ func runDirectPack(
 		return errors.New("required flag(s) \"output\" not set (or specify --manifest)")
 	}
 	if variants == nil {
-		variants, err = resolveDirectPackVariants(cmd, variantDir, targetOS, targetArch, actualStubPath, flags.OutputPath, rawVariants)
+		variants, err = resolveDirectPackVariants(cmd, variantDir, targetOS, targetArch, actualStubPath, flags.OutputPath)
 		if err != nil {
 			return err
 		}
