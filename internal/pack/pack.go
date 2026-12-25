@@ -85,6 +85,7 @@ type Options struct {
 	CreatedUnix            *int64                                    // Optional creation epoch in Unix seconds; nil uses wall clock
 	SkipELFValidation      bool                                      // Bypass ELF validation (primarily for tests)
 	AllowMixedABI          bool                                      // Allow packaging variants with differing declared ABI requirements
+	AllowTierMismatch      bool                                      // Allow declared microarchitecture tier mismatches with warning
 	ABIReportCallback      func(report *ArtifactABIReport)           // Optional callback receiving the aggregate ABI report
 	WarnFunc               WarnFunc                                  // Optional diagnostic warning callback for non-fatal assembly telemetry
 	VariantValidator       func(level, snapshottedPath string) error // Optional validator on snapshotted variants

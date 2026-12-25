@@ -374,7 +374,7 @@ Microfat provides an ARM64 compatibility model based on the Arm Architecture Ref
 ### Architectural Layering: Compiler Semantics vs Runtime Probing vs ISA
 
 Microfat strictly distinguishes between three complementary layers:
-1. **Go Toolchain Target Levels (`GOARM64`)**: The Go toolchain (`src/internal/buildcfg/cfg.go`) defines accepted compilation targets (`GOARM64=v8.0`..`v9.5`). The compiler emits instruction subsets gated by compile-time flags (e.g., mandatory LSE atomics starting at `v8.1`).
+1. **Toolchain Target Levels (`GOARM64` & Canonical `RUSTFLAGS`)**: The Go toolchain (`src/internal/buildcfg/cfg.go`) defines accepted compilation targets (`GOARM64=v8.0`..`v9.5`). For Rust (`toolchain: cargo` and `internal/microarch/rustflags.go`), `microfat` maps `v8.0`–`v9.5` strictly to deterministic `-C target-feature=<comma-joined>` subsets derived from `arm64LevelRequirements` while rejecting named `-C target-cpu` presets and optional non-DAG crypto/security extensions (`aes`, `sha2`, `sha3`, `pmull`, `crypto`, `mte`, `paca`, etc.). The compiler emits instruction subsets gated by compile-time flags (e.g., mandatory LSE atomics starting at `v8.1`).
 2. **Microfat ARM ISA Compatibility Model**: Microfat defines a granular, forward-compatible hardware capability contract derived from Arm Architecture Reference Manual Armv8-A / Armv9-A specifications for each milestone (including `v8.8` MOPS/NMI/HBC and `v8.9` GCS/THE).
 3. **Runtime CPU Probing (`auxv` / `AT_HWCAP`)**: The launcher stub never assumes compilation targets. It probes the host kernel via Linux Auxiliary Vectors (`AT_HWCAP`, `AT_HWCAP2`) or Darwin `sysctl` to dynamically match the highest satisfied tier, safely degrading execution if any prerequisite is missing.
 
@@ -413,6 +413,23 @@ is separate from native hardware evidence.
 | :--- | :--- | :--- | :--- | :--- |
 | **Minimal Stub (Default)** | `task build` (`rust/crates/microfat-stub-minimal`) | `~217–225 KiB` (`230,160 B` `amd64`; `222,496 B` `arm64`) | Fast binary table decoding (Format v2 + v3), cache-first auto/sealed memfd dispatch, cgroup auto-tuning. Meta-commands rejected fail-closed. | Default profile (`--stub-profile=minimal`): production containers, microVMs, CLIs, general cloud services. |
 | **Standard Full Stub** | `task build` (`rust/crates/microfat-stub-full`) | `~285–302 KiB` (`309,504 B` `amd64`; `292,024 B` `arm64`) | Same verified runtime dispatch plus full interactive meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:specialize`). | Opt-in (`--stub-profile=full`) standalone troubleshooting and on-host inspection/specialization. |
+
+---
+
+## 10. Non-Go ELF Tier Validation, Dynamic RPATH Diagnostics & Toolchain Drivers
+
+`microfat` packages both Go and non-Go Linux ELFs (`ET_EXEC` / `ET_DYN` 64-bit static or dynamic executables) under the same Format v2/v3 container and runtime dispatch model ([ADR-0017](adr/ADR-0017-first-class-rust-and-exec-elf-packaging.md), [SPEC-0005](specs/SPEC-0005-packaging-codecs-and-dictionaries.md)):
+
+1. **Bounded `NT_GNU_PROPERTY_TYPE_0` Tier Validation (`internal/pack/tier_validation.go`)**:
+   - Non-Go `amd64` variant ELFs and launcher stubs are inspected via bounded `PT_NOTE` reads (`<= 1 MiB` per `PT_NOTE` segment, `<= 2 MiB` aggregate per variant, `<= 4 KiB` for stub `MICROFAT` provenance notes; supporting both `p_align == 8` and `p_align == 4` ELF note layouts).
+   - `GNU_PROPERTY_X86_ISA_1_NEEDED` (`0xc0008002` inside `owner == "GNU"`, `n_type == 5`) bitmasks (`0x01` baseline/`v1`, `0x02` `v2`, `0x04` `v3`, `0x08` `v4`, OR-combined across records) determine the minimum required x86-64 tier. Unknown bits outside `0x0f`, malformed notes, or tier mismatches fail closed with `ErrInvalidELF` unless `--allow-tier-mismatch` (`AllowTierMismatch`) is supplied, which emits an `[OVERRIDDEN]` warning without bypassing structural ELF or `PT_NOTE` bounds checks. Absent property notes are accepted for compatibility with `rust-lld`, default `rustc` + `ld.bfd`, and third-party ELFs, emitting at most one diagnostic warning per `amd64` variant (`arm64` non-Go variants never emit x86 note warnings). On `x86-64-v3`-baseline distributions (such as Ubuntu 26.04 or RHEL 10), dynamic `gnu` binaries inherit `v3` ISA notes from distro `Scrt1.o`, so `v1`/`v2` slots require static `musl` builds or a `v1` sysroot.
+   - For Rust payloads, Format v2 (`zstd+dict`) can produce smaller archives via whole-file Zstandard windows, whereas Format v3 (`elffilter`, `128 KiB` FastCDC chunks) deduplicates shared blocks across tiers and accelerates parallel `memfd` cold-start decode on large binaries (strip debug symbols via `strip = true` / `-C strip=symbols` to minimize SHA-256 and decode latency).
+2. **`$ORIGIN` `DT_RPATH` / `DT_RUNPATH` ABI Diagnostics (`internal/pack/abi.go`)**:
+   - Because `microfat` dispatches payloads through `/proc/self/fd/<fd>` (`memfd_create`) or `$XDG_CACHE_HOME/microfat/<sha256>`, dynamically linked payloads containing `$ORIGIN` or `${ORIGIN}` in `DT_RPATH` (`15`) or `DT_RUNPATH` (`29`) resolve shared libraries relative to the kernel descriptor or cache directory rather than the outer fat binary.
+   - `internal/pack/abi.go` scans `DT_RPATH`/`DT_RUNPATH` entries within bounded dynamic-entry budgets, matches colon-delimited `$ORIGIN`/`${ORIGIN}` tokens (avoiding false positives on prefixes such as `$ORIGINAL`), and surfaces non-fatal warnings in `VariantABIReport`, `ArtifactABIReport`, stderr `WarnFunc`, and rendered ABI reports.
+3. **Canonical `RUSTFLAGS` & Manifest Toolchain Drivers (`internal/microarch/rustflags.go`, `internal/builder/`)**:
+   - `CanonicalRustflagsForTier` and `ValidateRustflagsForTier` enforce `amd64` `-C target-cpu=x86-64`/`x86-64-v{2..4}` and `arm64` `-C target-feature=<DAG-derived>` rules, rejecting named ARM64 `-C target-cpu` presets, `-C target-cpu=native`, optional non-DAG crypto/security extensions, and `0x1f`/`\x00` bytes.
+   - Build manifests (`microfat pack --manifest` / `microfat pgo-pack`) default to `toolchain: "go"` and support opt-in `toolchain: "cargo"` (isolated per-variant `--target-dir`, `--locked` default, `CARGO_ENCODED_RUSTFLAGS`, optional LLVM PGO `-C profile-use=...`, cross-musl `rust-lld`, `SOURCE_DATE_EPOCH` preservation) and `toolchain: "exec"` (shell-free command-template expansion with `{output}`/`{pgo}` placeholders and `os.Lstat` regular-file verification), followed by bounded ELF and tier validation.
 
 ---
 

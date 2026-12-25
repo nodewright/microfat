@@ -429,10 +429,17 @@ microfat pack --manifest pgo.yaml -o bin/myapp
 | `--fs-verity` | *(none)* | `bool` | `false` | Format v3 only: compute and embed deterministic SHA-256 (`4096`-byte block, unsalted) `fs-verity` Merkle root digests (`FsVeritySHA256`) for O(1) warm-cache verification (`FS_IOC_MEASURE_VERITY`). Fails closed unless `--format-version 3` (or manifest `format_version: 3` with `fs_verity: true`) is active. |
 | `--skip-elf-validation` | *(none)* | `bool` | `false` | Skip ELF architecture, executable type, load segment and entry-point checks. |
 | `--allow-mixed-abi` | *(none)* | `bool` | `false` | Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions). |
+| `--allow-tier-mismatch` | *(none)* | `bool` | `false` | Allow packaging variants or stubs whose declared microarchitecture tier mismatches `NT_GNU_PROPERTY_TYPE_0` or Go `buildinfo` metadata (emits an `[OVERRIDDEN]` warning instead of failing closed; does not bypass ELF bounds validation). |
 | `--manifest` | `-m` | `string` | `""` | Path to YAML or JSON declarative build manifest. |
 | `--concurrency` | `-j` | `int` | `NumCPU` | Concurrent compiler workers when building via manifest. |
 | `--keep-intermediates` | *(none)* | `bool` | `false` | Retain intermediate compiled variant binaries when building via manifest. |
 | `--go-binary` | *(none)* | `string` | `""` | Path to custom Go toolchain binary (defaults to `$GO` or `go`). |
+| `--cargo-binary` | *(none)* | `string` | `""` | Path to custom Cargo binary for `toolchain: cargo` manifests (defaults to `$CARGO` or `cargo`). |
+
+#### Non-Go ELF Tier Validation and Dynamic Path Warnings
+
+- **AMD64 `NT_GNU_PROPERTY_TYPE_0` Tier Verification**: For non-Go `amd64` variant ELFs and launcher stubs, `pack` performs bounded `PT_NOTE` inspection (`<= 1 MiB` per `PT_NOTE` segment, `<= 2 MiB` aggregate per variant, supporting `p_align == 4` and `8`) for `NT_GNU_PROPERTY_TYPE_0` (`GNU_PROPERTY_X86_ISA_1_NEEDED`: `0x01` baseline/`v1`, `0x02` `v2`, `0x04` `v3`, `0x08` `v4`). If a binary requires a higher x86-64 tier than its declared `--variant` slot (for example, packing an `x86-64-v3` Rust payload under `-v v1=...`) or sets unknown ISA bits outside `0x0f`, packaging fails closed unless `--allow-tier-mismatch` is specified. When `NT_GNU_PROPERTY_TYPE_0` is absent (for example, `rust-lld` outputs without property notes), `pack` accepts the variant for compatibility and emits a single non-fatal diagnostic warning on `amd64` (never on `arm64`).
+- **`$ORIGIN` Dynamic RPATH / RUNPATH Warnings**: Dynamically linked ELFs (such as `*-unknown-linux-gnu` Rust binaries) are inspected within bounded dynamic-entry limits for `DT_RPATH` and `DT_RUNPATH` entries containing colon-delimited `$ORIGIN` or `${ORIGIN}` tokens (without false positives on `$ORIGINAL`). Because `microfat` executes payloads from `/proc/self/fd/<fd>` (`memfd_create`) or the node cache directory (`$XDG_CACHE_HOME/microfat`), `$ORIGIN` resolves relative to the kernel fd or cache directory rather than the outer fat executable. Matching entries emit a non-fatal warning on stderr and in the ABI report (`VariantABIReport.Warnings` / `ArtifactABIReport.Warnings`).
 
 #### Reproducible Creation Epoch
 
@@ -645,11 +652,54 @@ Accepts the manifest and compiler flags matching `microfat pack`: `--manifest`,
 `-o`, `--stub`, `--stub-profile`, `--concurrency`, `--profile`, `--compression`,
 `--compression-level`, repeated `--variant-compression`, `--dict`/`--zstd-dict`,
 `--dict-profitable`, `--dict-size`, `--format-version`, `--v3-chunk-size`, `--prune-redundant`, `--prune-min-unique-blocks`, `--fs-verity`, `--keep-intermediates`,
-`--go-binary`, `--allow-mixed-abi`, and `--skip-elf-validation`. Declarative manifests also accept `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
+`--go-binary`, `--cargo-binary`, `--allow-mixed-abi`, `--allow-tier-mismatch`, and `--skip-elf-validation`. Declarative manifests also accept `toolchain`, `cargo`, `exec`, `variants[].rustflags`, `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
 follow the same precedence contract above for `pgo-pack` and `pack --manifest`.
 
 > [!NOTE]
-> **Authoritative Target Policy**: `GOOS`, `GOARCH`, `GOAMD64`, and `GOARM64` are reserved target variables. Ambient values for these variables are sanitized during compilation. Contradictory values declared in manifest `env` (at root or variant level) are rejected before compilation begins. In addition, every compiled Go artifact is validated via `debug/buildinfo` prior to packaging to ensure binary settings match declared variant levels.
+> **Authoritative Target Policy**: For `toolchain: go` (the default), `GOOS`, `GOARCH`, `GOAMD64`, and `GOARM64` are reserved target variables; ambient values are sanitized, contradictory manifest `env` values are rejected, and every compiled Go artifact is validated via `debug/buildinfo`. For `toolchain: cargo`, `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, and `CARGO_TARGET_*_RUSTFLAGS` are reserved and rejected in manifest `env`, while ambient `SOURCE_DATE_EPOCH` is preserved unchanged for reproducible builds.
+
+#### Non-Go Toolchain Manifest Drivers (`cargo` and `exec`)
+
+Declarative manifests default to `toolchain: go` when `toolchain` is omitted or empty, and opt into native Rust (`toolchain: cargo`) or generic shell-free command templates (`toolchain: exec`):
+
+```yaml
+# Rust Cargo manifest example with optional LLVM PGO
+name: rust-service
+toolchain: cargo
+target_os: linux
+target_arch: amd64
+cargo:
+  manifest_path: ./Cargo.toml
+  binary: rust-service
+  target: x86_64-unknown-linux-musl   # default for amd64 (or x86_64-unknown-linux-gnu)
+  profile: release                    # default; omit or "dev" for debug
+  locked: true                        # default true (--locked)
+  features: ["metrics"]
+  no_default_features: false
+  rustflags: ["-C", "lto=thin"]
+variants:
+  - level: v1
+    pgo: "off"
+  - level: v3
+    pgo: profiles/merged.profdata
+    rustflags: ["-C", "opt-level=3"]
+```
+
+- **`toolchain: cargo` Driver Contract**:
+  - Supported `cargo.target` triples: `x86_64-unknown-linux-musl` (default on `amd64`) and `x86_64-unknown-linux-gnu`; `aarch64-unknown-linux-musl` (default on `arm64`) and `aarch64-unknown-linux-gnu`. Cross-architecture or non-Linux triples fail validation.
+  - Each variant compiles with an isolated `--target-dir`, `--message-format=json` (separate `stdout` and `stderr` buffers), `--locked` (unless `cargo.locked: false`), `CARGO_INCREMENTAL=0` (unless overridden in `env`), and authoritative `CARGO_ENCODED_RUSTFLAGS` (`0x1f`-delimited) combining canonical tier flags, automatic cross-musl `-C linker=rust-lld -C linker-flavor=ld.lld` when cross-compiling `*-musl` without an explicit linker, optional LLVM PGO (`-C profile-use=<abs>` from `variants[].pgo` / `default_pgo`; Go `default.pgo` auto-discovery is disabled), `--remap-path-prefix`, and validated `cargo.rustflags` / `variants[].rustflags`.
+  - Conflicting Cargo orchestration flags (`--message-format`, `--target`, `--target-dir`, `--manifest-path`, `-p`, `--package`, `--bin`) in `build_flags` / `variants[].flags`, Go-only `tags`, and `\x00`/`\x1f` bytes in flags are rejected before spawning `cargo`.
+  - **Canonical `RUSTFLAGS` Mapping**: `amd64` maps `v1`..`v4` to `-C target-cpu=x86-64` and `x86-64-v{2,3,4}`. `arm64` maps `v8.0`..`v9.5` strictly to deterministic `-C target-feature=<comma-joined>` subsets derived from `microfat`'s ARM64 ISA DAG (`v8.0`: `+neon`; `v8.1`: `+neon,+lse,+crc`; `v8.2`: `...+fp16`; `v8.3`: `...+jsconv,+fcma,+rcpc`; `v8.4`: `...+dpb,+dotprod`; `v8.5`: `...+dit`; `v8.6`: `...+i8mm,+bf16`; `v9.0`: `...+dit,+sve`; `v9.1`: `...+i8mm,+bf16,+sve`; `v9.2`: `...+sve2`; etc.). `@file` response files, named ARM64 `-C target-cpu=<core>` presets (other than `generic`), `-C target-cpu=native`, ARM64 ISA meta-features (`+v8.1a`..`+v9.5a`, `+v9a`), out-of-tier ISA features, and optional non-DAG crypto/security extensions (`aes`, `sha2`, `sha3`, `sm4`, `pmull`, `crypto`, `rand`, `mte`, `paca`, `pacg`, `bti`, etc.) are rejected; `-C target-feature=-crt-static` (glibc dynamic) and `+crt-static` are permitted. On `rustc 1.100.1`, `v8.7`–`v8.9` (`wfxt`, `mops`, `hbc`, `gcs`, `the`) and `v9.3`–`v9.5` (`sme`, `sme2`) emit compiler warnings while exiting `0` unless `-D warnings` is passed.
+- **`toolchain: exec` Driver Contract**:
+  - Configured via `exec.command` (non-empty `argv` array containing `{output}` in at least one argument) and optional `exec.work_dir` (relative to manifest directory). Executes directly without a shell, resolving relative `argv[0]` containing a path separator against `exec.work_dir`.
+  - Expands single-pass placeholders `{output}`, `{level}`, `{arch}`, `{os}`, `{pgo}`, `{package}`, and `{manifest_dir}` across `exec.command`, `build_flags`, and `variants[].flags` (`{pgo}` expands to `""` when unset or `"off"`), and exports `MICROFAT_BUILD_OUTPUT`, `MICROFAT_BUILD_LEVEL`, `MICROFAT_BUILD_ARCH`, `MICROFAT_BUILD_OS`, and `MICROFAT_BUILD_PGO`.
+  - Both `cargo` and `exec` drivers verify the staged output via `os.Lstat` (non-symlink regular non-empty file) and run bounded ELF and `NT_GNU_PROPERTY_TYPE_0` tier validation unless `--skip-elf-validation` is set.
+
+**Practical Notes for Real-World Rust Applications**:
+- **`musl` vs `gnu` with C-allocator crates**: Crates embedding C code (such as `tikv-jemalloc-sys`, `libmimalloc-sys`, or `cc` build scripts) require a musl C cross-compiler (`x86_64-linux-musl-gcc` or `CC_x86_64_unknown_linux_musl`) when targeting `x86_64-unknown-linux-musl`; alternatively set `cargo.target: x86_64-unknown-linux-gnu` to link with the host glibc toolchain.
+- **Strip debug info for fast cold starts**: Upstream release profiles that retain line-table or full debug symbols inflate payload bytes (for example, `ripgrep` `16.0.0` shrinks from `~31.8 MB` unstripped to `~5.4 MB` stripped), directly increasing `memfd` decompression and SHA-256 verification latency on both cold and warm starts. Prefer Cargo `[profile.release] strip = true` or `cargo.rustflags: ["-C", "strip=symbols"]`.
+- **Real-world `NT_GNU_PROPERTY_TYPE_0` behavior**: Default `rustc` + `ld.bfd`/`rust-lld` invocations often omit x86 ISA property notes unless `-C link-arg=-Wl,-z,x86-64-v<N>` is passed, producing a non-fatal absent-note warning. Conversely, `x86-64-v3`-baseline Linux distributions (such as Ubuntu 26.04 or RHEL 10) tag dynamic `gnu` binaries via distro `Scrt1.o`, causing `v1`/`v2` slots to fail closed unless built statically with `musl` or against a `v1` sysroot.
+- **Format v2 (`zstd+dict`) vs Format v3 (`elffilter`) & benchmarking**: Format v2 `zstd+dict` can yield smaller archives on Rust ELFs because whole-file Zstandard compression uses a larger window than Format v3's `128 KiB` FastCDC chunks; Format v3 trades some archive density for parallel `memfd` cold-start decode on large binaries and cross-tier block deduplication. Benchmark target workloads before shipping extra tiers for crates that already perform runtime SIMD dispatch.
 
 ---
 

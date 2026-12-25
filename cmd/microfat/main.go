@@ -599,8 +599,8 @@ func newPackCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "pack [--manifest <file> | [--stub <stub>] -v <level>=<path> ... -o <output>]",
-		Short: "Package multiple Go microarchitecture binaries into a single fat binary",
-		Long: `Package multiple Go microarchitecture binaries into a single fat binary.
+		Short: "Package multiple Linux ELF microarchitecture binaries into a single fat binary",
+		Long: `Package multiple Linux ELF microarchitecture binaries into a single fat binary.
 Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible creation metadata.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			epoch, err := sourceDateEpoch()
@@ -983,6 +983,7 @@ func runDirectPack(
 	opts.CreatedUnix = flags.CreatedUnix
 	opts.SkipELFValidation = flags.SkipELFValidation
 	opts.AllowMixedABI = flags.AllowMixedABI
+	opts.AllowTierMismatch = flags.AllowTierMismatch
 	var artifactABIReport *pack.ArtifactABIReport
 	opts.ABIReportCallback = func(report *pack.ArtifactABIReport) {
 		artifactABIReport = report
@@ -1066,8 +1067,12 @@ func bindManifestBuildFlags(cmd *cobra.Command, flags *builder.BuildOptions, raw
 		"Skip ELF platform, architecture and executable structure validation")
 	cmd.Flags().BoolVar(&flags.AllowMixedABI, "allow-mixed-abi", false,
 		"Allow packaging variants with differing declared ABI requirements (interpreters, dependencies, symbol versions)")
+	cmd.Flags().BoolVar(&flags.AllowTierMismatch, "allow-tier-mismatch", false,
+		"Allow packaging ELF variants or stubs whose microarchitecture tier metadata mismatches the declared tier")
 	cmd.Flags().BoolVar(&flags.KeepIntermediates, "keep-intermediates", false, "Keep intermediate compiled variant ELF binaries")
 	cmd.Flags().StringVar(&flags.GoBinary, "go-binary", "", "Path to Go toolchain binary (defaults to $GO or 'go')")
+	cmd.Flags().StringVar(&flags.CargoBinary, "cargo-binary", "",
+		"Path to Cargo toolchain binary for toolchain: cargo manifests (defaults to $CARGO or 'cargo')")
 }
 
 func newPgoPackCmd() *cobra.Command {
@@ -1077,8 +1082,9 @@ func newPgoPackCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pgo-pack --manifest <manifest-file> [-o <output>]",
 		Short: "Compile and package microarchitecture variants with Profile-Guided Optimization (PGO)",
-		Long: `pgo-pack automates concurrent Go compilation across multiple microarchitecture levels
-(e.g., v1, v3, v4 on AMD64 or v8.0, v8.2 on ARM64) with Profile-Guided Optimization (-pgo) profiles,
+		Long: `pgo-pack automates concurrent compilation across multiple microarchitecture levels
+(e.g., v1, v3, v4 on AMD64 or v8.0, v8.2 on ARM64) for Go (default), Rust (toolchain: cargo),
+or generic (toolchain: exec) manifests with optional Profile-Guided Optimization profiles,
 then packages them into a self-dispatching microfat binary.
 Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible creation metadata.`,
 		RunE: func(cmd *cobra.Command, args []string) error {

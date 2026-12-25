@@ -188,10 +188,12 @@ func TestDirectPack_ABIMismatchRejectionAndPreservation(t *testing.T) {
 	const canary = "PRESERVED_FILE_CONTENT_DO_NOT_OVERWRITE"
 	require.NoError(t, os.WriteFile(outFat, []byte(canary), privateFilePerm))
 
-	// R6: Explicit --arch currentHostArch and architecture-appropriate variant labels
+	// Host /bin/true on x86-64-v3-default distros (e.g. Ubuntu 26.04) carries
+	// GNU_PROPERTY_X86_ISA_1_NEEDED: x86-64-v3; allow tier mismatch so this test isolates ABI checks.
 	cmd := exec.Command(cliPath,
 		"pack",
 		"--arch", currentHostArch,
+		"--allow-tier-mismatch",
 		"--stub", stubPath,
 		"-o", outFat,
 		"-v", v1Label+"="+staticELF,
@@ -223,11 +225,13 @@ func TestDirectPack_AllowMixedABIOverride(t *testing.T) {
 	dir := t.TempDir()
 	outFat := filepath.Join(dir, "app-allowed.fat")
 
-	// R6: Explicit --arch currentHostArch and architecture-appropriate variant labels
+	// Host /bin/true on x86-64-v3-default distros (e.g. Ubuntu 26.04) carries
+	// GNU_PROPERTY_X86_ISA_1_NEEDED: x86-64-v3; allow tier mismatch so this test isolates --allow-mixed-abi.
 	cmd := exec.Command(cliPath,
 		"pack",
 		"--arch", currentHostArch,
 		"--allow-mixed-abi",
+		"--allow-tier-mismatch",
 		"--stub", stubPath,
 		"-o", outFat,
 		"-v", v1Label+"="+staticELF,
@@ -432,8 +436,11 @@ int main(void) {
 			t.Parallel()
 
 			fatBin := filepath.Join(dir, "app-fat-"+sc.name)
+			// Host gcc binaries on x86-64-v3-default distros (e.g. Ubuntu 26.04) inherit x86-64-v3 notes;
+			// allow tier mismatch so this test isolates version-provider runtime acceptance.
 			packCmd := exec.Command(cliPath, "pack",
 				"--arch", currentHostArch,
+				"--allow-tier-mismatch",
 				"--stub", sc.path,
 				"-o", fatBin,
 				"-v", v1Label+"="+payloadPath,
@@ -570,8 +577,11 @@ int main(void) {
 
 	for _, sc := range stubs {
 		fatBin := filepath.Join(dir, "fat-missing-interp-"+sc.name)
+		// Host gcc binaries on x86-64-v3-default distros (e.g. Ubuntu 26.04) inherit x86-64-v3 notes;
+		// allow tier mismatch so this test isolates missing-interpreter runtime handling.
 		packCmd := exec.Command(cliPath, "pack",
 			"--arch", currentHostArch,
+			"--allow-tier-mismatch",
 			"--stub", sc.stub,
 			"-o", fatBin,
 			"-v", v1Label+"="+payloadPath,

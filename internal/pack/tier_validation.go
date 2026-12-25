@@ -26,8 +26,32 @@ const (
 	maxStubNoteSegmentBytes = 4 * 1024
 	elfNoteHeaderSize       = 12
 	elfNoteAlign            = 4
+	elfNoteAlign8           = 8
 	elfNoteKVParts          = 2
+
+	gnuNoteOwner               = "GNU"
+	ntGNUPropertyType0         = uint32(5)
+	gnuPropertyX86ISA1Needed   = uint32(0xc0008002)
+	gnuPropX86ISA1NeededBase   = uint32(1 << 0)
+	gnuPropX86ISA1NeededV2     = uint32(1 << 1)
+	gnuPropX86ISA1NeededV3     = uint32(1 << 2)
+	gnuPropX86ISA1NeededV4     = uint32(1 << 3)
+	gnuPropX86ISA1KnownMask    = uint32(0x0f)
+	gnuPropHeaderSize          = 8
+	gnuPropX86ISA1DataSize     = 4
+	gnuPropTypeFieldEnd        = 4
+	elfNoteNameszEnd           = 4
+	elfNoteDescszEnd           = 8
+	maxVariantNoteSegmentBytes = 1024 * 1024
+	maxVariantTotalNoteBytes   = 2 * 1024 * 1024
 )
+
+// TierValidationOptions configures microarchitecture tier validation for ELF variants.
+type TierValidationOptions struct {
+	AllowMismatch         bool
+	EmitAbsentNoteWarning bool
+	Warn                  WarnFunc
+}
 
 var validARM64BuildTiers = map[string]struct{}{
 	"v8.0": {}, "v8.1": {}, "v8.2": {}, "v8.3": {}, "v8.4": {},
@@ -35,23 +59,40 @@ var validARM64BuildTiers = map[string]struct{}{
 	"v9.0": {}, "v9.1": {}, "v9.2": {}, "v9.3": {}, "v9.4": {}, "v9.5": {},
 }
 
+func emitTierWarn(warn WarnFunc, formatStr string, args ...any) {
+	if warn != nil {
+		warn(formatStr, args...)
+	}
+}
+
+// ValidateELFVariantTier verifies that the ELF binary at path is compatible with declaredLevel for targetArch.
+func ValidateELFVariantTier(declaredLevel, path, targetArch string, opts TierValidationOptions) error {
+	return validateVariantMicroarchTierWithOpener(declaredLevel, path, targetArch, opts, openBoundedReaderAt)
+}
+
 func validateInputMicroarchTiers(opts *Options, levels []string) error {
+	tierOpts := TierValidationOptions{
+		AllowMismatch:         opts.AllowTierMismatch,
+		EmitAbsentNoteWarning: true,
+		Warn:                  opts.warnf,
+	}
 	for _, lvl := range levels {
 		if err := validateVariantMicroarchTierWithOpener(
-			lvl, opts.Variants[lvl], opts.TargetArch, opts.openVariantBoundedReaderAt,
+			lvl, opts.Variants[lvl], opts.TargetArch, tierOpts, opts.openVariantBoundedReaderAt,
 		); err != nil {
 			return err
 		}
 	}
-	return validateStubMicroarchTier(opts.StubPath, opts.TargetArch, levels)
+	return validateStubMicroarchTierWithOptions(opts.StubPath, opts.TargetArch, levels, opts.AllowTierMismatch, opts.warnf)
 }
 
 func validateVariantMicroarchTier(declaredLevel, path, targetArch string) error {
-	return validateVariantMicroarchTierWithOpener(declaredLevel, path, targetArch, openBoundedReaderAt)
+	return ValidateELFVariantTier(declaredLevel, path, targetArch, TierValidationOptions{})
 }
 
 func validateVariantMicroarchTierWithOpener(
 	declaredLevel, path, targetArch string,
+	opts TierValidationOptions,
 	opener func(string, int64) (*os.File, int64, error),
 ) error {
 	f, size, err := opener(path, format.MaxPayloadSize)
@@ -69,22 +110,84 @@ func validateVariantMicroarchTierWithOpener(
 	if err != nil {
 		return fmt.Errorf("%w: inspecting variant %s buildinfo: %w", ErrInvalidELF, declaredLevel, err)
 	}
+	expectedTier := format.NormalizeVariant(declaredLevel)
 	if info == nil {
-		return nil
+		if canonicalArch(targetArch) != microarch.ArchAMD64 {
+			return nil
+		}
+		return validateVariantX86GNUPropertyTier(f, unsignedSize, elfFile, declaredLevel, expectedTier, path, opts)
 	}
 	actualTier, extraLSE, extraCrypto, err := extractGoTierFromBuildInfo(info, targetArch)
 	if err != nil {
 		return fmt.Errorf("%w: variant %s: %w", ErrInvalidELF, declaredLevel, err)
 	}
-	expectedTier := format.NormalizeVariant(declaredLevel)
 	if actualTier != expectedTier || extraLSE || extraCrypto {
+		if opts.AllowMismatch {
+			emitTierWarn(opts.Warn,
+				"[OVERRIDDEN] variant %s declared as %s was compiled for %s (extra_lse=%t, extra_crypto=%t)",
+				EscapeMetadata(declaredLevel), expectedTier, actualTier, extraLSE, extraCrypto)
+			return nil
+		}
 		return fmt.Errorf("%w: variant %s declared as %s was compiled for %s (extra_lse=%t, extra_crypto=%t)",
 			ErrInvalidELF, declaredLevel, expectedTier, actualTier, extraLSE, extraCrypto)
 	}
 	return nil
 }
 
+func validateVariantX86GNUPropertyTier(
+	r readAtSizer,
+	fileSize uint64,
+	f *elf.File,
+	declaredLevel, expectedTier, path string,
+	opts TierValidationOptions,
+) error {
+	mask, found, err := extractX86ISA1NeededReaderAt(r, fileSize, f)
+	if err != nil {
+		return fmt.Errorf("%w: inspecting variant %s NT_GNU_PROPERTY_TYPE_0: %w", ErrInvalidELF, declaredLevel, err)
+	}
+	if !found {
+		if opts.EmitAbsentNoteWarning {
+			emitTierWarn(opts.Warn,
+				"variant %s (%s) has no NT_GNU_PROPERTY_TYPE_0 x86 ISA tier note; "+
+					"declared tier %s could not be verified from ELF metadata",
+				EscapeMetadata(declaredLevel), EscapeMetadata(path), expectedTier)
+		}
+		return nil
+	}
+	if mask&^gnuPropX86ISA1KnownMask != 0 {
+		if opts.AllowMismatch {
+			emitTierWarn(opts.Warn,
+				"[OVERRIDDEN] variant %s (%s) declared as %s has unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x%x",
+				EscapeMetadata(declaredLevel), EscapeMetadata(path), expectedTier, mask)
+			return nil
+		}
+		return fmt.Errorf("%w: variant %s declared as %s has unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x%x",
+			ErrInvalidELF, declaredLevel, expectedTier, mask)
+	}
+	reqTier := highestX86ISA1Tier(mask)
+	if !microarch.TierSatisfies(microarch.ArchAMD64, reqTier, expectedTier) {
+		if opts.AllowMismatch {
+			emitTierWarn(opts.Warn,
+				"[OVERRIDDEN] variant %s declared as %s requires x86-64 %s per NT_GNU_PROPERTY_TYPE_0",
+				EscapeMetadata(declaredLevel), expectedTier, reqTier)
+			return nil
+		}
+		return fmt.Errorf("%w: variant %s declared as %s requires x86-64 %s per NT_GNU_PROPERTY_TYPE_0",
+			ErrInvalidELF, declaredLevel, expectedTier, reqTier)
+	}
+	return nil
+}
+
 func validateStubMicroarchTier(stubPath, targetArch string, levels []string) error {
+	return validateStubMicroarchTierWithOptions(stubPath, targetArch, levels, false, nil)
+}
+
+func validateStubMicroarchTierWithOptions(
+	stubPath, targetArch string,
+	levels []string,
+	allowMismatch bool,
+	warn WarnFunc,
+) error {
 	f, size, err := openBoundedReaderAt(stubPath, format.MaxPayloadSize)
 	if err != nil {
 		return fmt.Errorf("%w: reading stub %s: %w", ErrInvalidELF, stubPath, err)
@@ -101,27 +204,83 @@ func validateStubMicroarchTier(stubPath, targetArch string, levels []string) err
 		return fmt.Errorf("%w: inspecting stub buildinfo: %w", ErrInvalidELF, err)
 	}
 	if info != nil {
-		return validateGoStubBuildInfoTier(info, targetArch, levels)
+		return validateGoStubBuildInfoTier(info, targetArch, levels, allowMismatch, warn)
 	}
 
 	kv, found, err := extractMicrofatStubNoteReaderAt(f, unsignedSize, elfFile)
 	if err != nil {
 		return fmt.Errorf("%w: inspecting stub provenance note: %w", ErrInvalidELF, err)
 	}
+	if found {
+		if err := validateStubNoteCompatibility(kv, targetArch, levels, allowMismatch, warn); err != nil {
+			return err
+		}
+	}
+	if canonicalArch(targetArch) == microarch.ArchAMD64 {
+		return validateStubX86GNUPropertyTier(f, unsignedSize, elfFile, levels, allowMismatch, warn)
+	}
+	return nil
+}
+
+func validateStubX86GNUPropertyTier(
+	r readAtSizer,
+	fileSize uint64,
+	f *elf.File,
+	levels []string,
+	allowMismatch bool,
+	warn WarnFunc,
+) error {
+	mask, found, err := extractX86ISA1NeededReaderAt(r, fileSize, f)
+	if err != nil {
+		return fmt.Errorf("%w: inspecting stub NT_GNU_PROPERTY_TYPE_0: %w", ErrInvalidELF, err)
+	}
 	if !found {
 		return nil
 	}
-	return validateStubNoteCompatibility(kv, targetArch, levels)
+	if mask&^gnuPropX86ISA1KnownMask != 0 {
+		if allowMismatch {
+			emitTierWarn(warn, "[OVERRIDDEN] launcher stub has unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x%x", mask)
+			return nil
+		}
+		return fmt.Errorf("%w: launcher stub has unknown NT_GNU_PROPERTY_TYPE_0 x86 ISA mask 0x%x", ErrInvalidELF, mask)
+	}
+	reqTier := highestX86ISA1Tier(mask)
+	for _, lvl := range levels {
+		if !microarch.TierSatisfies(microarch.ArchAMD64, reqTier, lvl) {
+			if allowMismatch {
+				emitTierWarn(warn,
+					"[OVERRIDDEN] launcher stub requires x86-64 %s per NT_GNU_PROPERTY_TYPE_0, "+
+						"incompatible with embedded variant %s",
+					reqTier, EscapeMetadata(lvl))
+				continue
+			}
+			return fmt.Errorf(
+				"%w: launcher stub requires x86-64 %s per NT_GNU_PROPERTY_TYPE_0, incompatible with embedded variant %s",
+				ErrInvalidELF, reqTier, lvl)
+		}
+	}
+	return nil
 }
 
-func validateGoStubBuildInfoTier(info *debug.BuildInfo, targetArch string, levels []string) error {
+func validateGoStubBuildInfoTier(
+	info *debug.BuildInfo,
+	targetArch string,
+	levels []string,
+	allowMismatch bool,
+	warn WarnFunc,
+) error {
 	stubTier, extraLSE, extraCrypto, err := extractGoTierFromBuildInfo(info, targetArch)
 	if err != nil {
 		return fmt.Errorf("%w: launcher stub: %w", ErrInvalidELF, err)
 	}
 	if extraCrypto {
-		return fmt.Errorf("%w: launcher stub compiled with optional crypto feature is not guaranteed by standard %s tiers",
-			ErrInvalidELF, targetArch)
+		if !allowMismatch {
+			return fmt.Errorf("%w: launcher stub compiled with optional crypto feature is not guaranteed by standard %s tiers",
+				ErrInvalidELF, targetArch)
+		}
+		emitTierWarn(warn,
+			"[OVERRIDDEN] launcher stub compiled with optional crypto feature is not guaranteed by standard %s tiers",
+			EscapeMetadata(targetArch))
 	}
 	effectiveReq := stubTier
 	if extraLSE && stubTier == microarch.ARM64v8_0 {
@@ -130,6 +289,12 @@ func validateGoStubBuildInfoTier(info *debug.BuildInfo, targetArch string, level
 	}
 	for _, lvl := range levels {
 		if !microarch.TierSatisfies(targetArch, effectiveReq, lvl) {
+			if allowMismatch {
+				emitTierWarn(warn,
+					"[OVERRIDDEN] launcher stub compiled for %s is incompatible with embedded variant %s (must be <= every variant tier)",
+					stubTier, EscapeMetadata(lvl))
+				continue
+			}
 			return fmt.Errorf("%w: launcher stub compiled for %s is incompatible with embedded variant %s (must be <= every variant tier)",
 				ErrInvalidELF, stubTier, lvl)
 		}
@@ -233,12 +398,47 @@ func extractMicrofatStubNoteReaderAt(r readAtSizer, fileSize uint64, f *elf.File
 		if err != nil {
 			return nil, false, err
 		}
-		kv, found, err := parseMicrofatNoteSegment(data, f.ByteOrder)
+		kv, found, err := parseMicrofatNoteSegment(data, f.ByteOrder, p.Align)
 		if err != nil || found {
 			return kv, found, err
 		}
 	}
 	return nil, false, nil
+}
+
+func extractX86ISA1NeededReaderAt(r readAtSizer, fileSize uint64, f *elf.File) (uint32, bool, error) {
+	var totalBytes uint64
+	var mask uint32
+	found := false
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_NOTE || p.Filesz == 0 {
+			continue
+		}
+		if p.Filesz > maxVariantNoteSegmentBytes {
+			return 0, false, fmt.Errorf("PT_NOTE segment size %d exceeds budget %d", p.Filesz, maxVariantNoteSegmentBytes)
+		}
+		if p.Filesz > maxVariantTotalNoteBytes-totalBytes {
+			return 0, false, fmt.Errorf("aggregate PT_NOTE bytes (%d+%d) exceed budget %d",
+				totalBytes, p.Filesz, maxVariantTotalNoteBytes)
+		}
+		totalBytes += p.Filesz
+		if p.Off > fileSize || p.Filesz > fileSize-p.Off {
+			return 0, false, fmt.Errorf("PT_NOTE segment (%d+%d) extends beyond file size %d", p.Off, p.Filesz, fileSize)
+		}
+		data, err := readExactAt(r, p.Off, p.Filesz)
+		if err != nil {
+			return 0, false, err
+		}
+		segMask, segFound, err := parseNoteSegmentX86ISA1Needed(data, f.ByteOrder, p.Align)
+		if err != nil {
+			return 0, false, err
+		}
+		if segFound {
+			mask |= segMask
+			found = true
+		}
+	}
+	return mask, found, nil
 }
 
 type readAtSizer interface {
@@ -249,43 +449,145 @@ func alignUp4(n uint64) uint64 {
 	return (n + elfNoteAlign - 1) &^ (elfNoteAlign - 1)
 }
 
-func parseMicrofatNoteSegment(data []byte, order binary.ByteOrder) (map[string]string, bool, error) {
+func alignUp8(n uint64) uint64 {
+	return (n + elfNoteAlign8 - 1) &^ (elfNoteAlign8 - 1)
+}
+
+func iterateELFNotes(
+	data []byte,
+	order binary.ByteOrder,
+	pAlign uint64,
+	visit func(owner string, noteType uint32, desc []byte) (bool, error),
+) error {
 	pos := uint64(0)
 	total := uint64(len(data))
 	for pos < total {
 		if total-pos < elfNoteHeaderSize {
-			return nil, false, fmt.Errorf("truncated ELF note header at offset %d", pos)
+			return fmt.Errorf("truncated ELF note header at offset %d", pos)
 		}
 		hdr := data[pos : pos+elfNoteHeaderSize]
-		namesz := order.Uint32(hdr[0:4])
-		descsz := order.Uint32(hdr[4:8])
-		noteType := order.Uint32(hdr[8:12])
+		namesz := order.Uint32(hdr[0:elfNoteNameszEnd])
+		descsz := order.Uint32(hdr[elfNoteNameszEnd:elfNoteDescszEnd])
+		noteType := order.Uint32(hdr[elfNoteDescszEnd:elfNoteHeaderSize])
 		pos += elfNoteHeaderSize
 
-		nameAligned := alignUp4(uint64(namesz))
-		descAligned := alignUp4(uint64(descsz))
-		if nameAligned > total-pos {
-			return nil, false, fmt.Errorf("truncated ELF note name (%d bytes)", namesz)
+		var nameStep, descStep uint64
+		if pAlign == elfNoteAlign8 {
+			nameStep = alignUp8(elfNoteHeaderSize+uint64(namesz)) - elfNoteHeaderSize
+			descStep = alignUp8(uint64(descsz))
+		} else {
+			nameStep = alignUp4(uint64(namesz))
+			descStep = alignUp4(uint64(descsz))
+		}
+
+		if uint64(namesz) > total-pos || nameStep > total-pos {
+			return fmt.Errorf("truncated ELF note name (%d bytes)", namesz)
 		}
 		nameBytes := data[pos : pos+uint64(namesz)]
-		pos += nameAligned
+		pos += nameStep
 
-		if descAligned > total-pos {
-			return nil, false, fmt.Errorf("truncated ELF note descriptor (%d bytes)", descsz)
+		if uint64(descsz) > total-pos || descStep > total-pos {
+			return fmt.Errorf("truncated ELF note descriptor (%d bytes)", descsz)
 		}
 		descBytes := data[pos : pos+uint64(descsz)]
-		pos += descAligned
+		pos += descStep
 
 		trimmedName := string(bytes.TrimRight(nameBytes, "\x00"))
-		if trimmedName == microfatStubNoteName && noteType == microfatStubNoteType {
-			kv, err := parseMicrofatStubNoteDesc(descBytes)
-			if err != nil {
-				return nil, false, err
-			}
-			return kv, true, nil
+		stop, err := visit(trimmedName, noteType, descBytes)
+		if err != nil {
+			return err
+		}
+		if stop {
+			return nil
 		}
 	}
-	return nil, false, nil
+	return nil
+}
+
+func parseNoteSegmentX86ISA1Needed(data []byte, order binary.ByteOrder, pAlign uint64) (uint32, bool, error) {
+	var mask uint32
+	found := false
+	err := iterateELFNotes(data, order, pAlign, func(owner string, noteType uint32, desc []byte) (bool, error) {
+		if owner == gnuNoteOwner && noteType == ntGNUPropertyType0 {
+			noteMask, noteFound, err := parseGNUPropertyX86ISA1Needed(desc, order)
+			if err != nil {
+				return false, err
+			}
+			if noteFound {
+				mask |= noteMask
+				found = true
+			}
+		}
+		return false, nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return mask, found, nil
+}
+
+func parseGNUPropertyX86ISA1Needed(desc []byte, order binary.ByteOrder) (uint32, bool, error) {
+	pos := uint64(0)
+	total := uint64(len(desc))
+	var mask uint32
+	found := false
+	for pos < total {
+		if total-pos < gnuPropHeaderSize {
+			return 0, false, fmt.Errorf("truncated GNU property header at offset %d", pos)
+		}
+		prType := order.Uint32(desc[pos : pos+gnuPropTypeFieldEnd])
+		prDatasz := order.Uint32(desc[pos+gnuPropTypeFieldEnd : pos+gnuPropHeaderSize])
+		rem := total - pos - gnuPropHeaderSize
+		if uint64(prDatasz) > rem {
+			return 0, false, fmt.Errorf("truncated GNU property data (%d bytes)", prDatasz)
+		}
+		dataStart := pos + gnuPropHeaderSize
+		dataEnd := dataStart + uint64(prDatasz)
+		if prType == gnuPropertyX86ISA1Needed {
+			if prDatasz != gnuPropX86ISA1DataSize {
+				return 0, false, fmt.Errorf("invalid GNU_PROPERTY_X86_ISA_1_NEEDED size %d (expected %d)",
+					prDatasz, gnuPropX86ISA1DataSize)
+			}
+			mask |= order.Uint32(desc[dataStart:dataEnd])
+			found = true
+		}
+		pos += alignUp8(gnuPropHeaderSize + uint64(prDatasz))
+	}
+	return mask, found, nil
+}
+
+func highestX86ISA1Tier(mask uint32) string {
+	switch {
+	case mask&gnuPropX86ISA1NeededV4 != 0:
+		return microarch.AMD64v4
+	case mask&gnuPropX86ISA1NeededV3 != 0:
+		return microarch.AMD64v3
+	case mask&gnuPropX86ISA1NeededV2 != 0:
+		return microarch.AMD64v2
+	default:
+		return microarch.AMD64v1
+	}
+}
+
+func parseMicrofatNoteSegment(data []byte, order binary.ByteOrder, pAlign uint64) (map[string]string, bool, error) {
+	var kv map[string]string
+	found := false
+	err := iterateELFNotes(data, order, pAlign, func(owner string, noteType uint32, desc []byte) (bool, error) {
+		if owner == microfatStubNoteName && noteType == microfatStubNoteType {
+			parsed, err := parseMicrofatStubNoteDesc(desc)
+			if err != nil {
+				return false, err
+			}
+			kv = parsed
+			found = true
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return kv, found, nil
 }
 
 func parseMicrofatStubNoteDesc(desc []byte) (map[string]string, error) {
@@ -313,7 +615,13 @@ func parseMicrofatStubNoteDesc(desc []byte) (map[string]string, error) {
 	return kv, nil
 }
 
-func validateStubNoteCompatibility(kv map[string]string, targetArch string, levels []string) error {
+func validateStubNoteCompatibility(
+	kv map[string]string,
+	targetArch string,
+	levels []string,
+	allowMismatch bool,
+	warn WarnFunc,
+) error {
 	arch := canonicalArch(targetArch)
 	if triple := kv["target_triple"]; triple != "" {
 		wantPrefix := "x86_64-"
@@ -331,6 +639,12 @@ func validateStubNoteCompatibility(kv map[string]string, targetArch string, leve
 		}
 		for _, lvl := range levels {
 			if !microarch.TierSatisfies(arch, norm, lvl) {
+				if allowMismatch {
+					emitTierWarn(warn,
+						"[OVERRIDDEN] stub provenance baseline_tier %s is incompatible with embedded variant %s",
+						norm, EscapeMetadata(lvl))
+					continue
+				}
 				return fmt.Errorf("%w: stub provenance baseline_tier %s is incompatible with embedded variant %s", ErrInvalidELF, norm, lvl)
 			}
 		}

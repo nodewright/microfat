@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	testLdLinux    = "/lib64/ld-linux-x86-64.so.2"
-	testMuslLoader = "/lib/ld-musl-x86_64.so.1"
-	testLibc       = "libc.so.6"
-	testLibm       = "libm.so.6"
-	testGlibc225   = "GLIBC_2.2.5"
-	testGlibc214   = "GLIBC_2.14"
+	testLdLinux     = "/lib64/ld-linux-x86-64.so.2"
+	testMuslLoader  = "/lib/ld-musl-x86_64.so.1"
+	testLibc        = "libc.so.6"
+	testLibm        = "libm.so.6"
+	testGlibc225    = "GLIBC_2.2.5"
+	testGlibc214    = "GLIBC_2.14"
+	testOriginalLib = "$ORIGINAL/lib"
 )
 
 type syntheticVerneed struct {
@@ -44,6 +45,8 @@ type syntheticELFOpts struct {
 	duplicateInterp           bool
 	interpRaw                 []byte
 	dependencies              []string
+	rpaths                    []string
+	runpaths                  []string
 	verneeds                  []syntheticVerneed
 	loadVaddr                 uint64
 	noDynamicNull             bool
@@ -133,7 +136,8 @@ func buildSyntheticELF(tb testing.TB, opts syntheticELFOpts) []byte {
 	if opts.duplicateInterp {
 		phnum++
 	}
-	hasDyn := len(opts.dependencies) > 0 || len(opts.verneeds) > 0 || opts.noDynamicNull
+	hasDyn := len(opts.dependencies) > 0 || len(opts.rpaths) > 0 || len(opts.runpaths) > 0 ||
+		len(opts.verneeds) > 0 || opts.noDynamicNull
 	if hasDyn {
 		phnum++
 	}
@@ -184,6 +188,14 @@ func buildSyntheticELF(tb testing.TB, opts syntheticELFOpts) []byte {
 	depOffsets := make([]uint32, len(opts.dependencies))
 	for i, d := range opts.dependencies {
 		depOffsets[i] = getStringOffset(d)
+	}
+	rpathOffsets := make([]uint32, len(opts.rpaths))
+	for i, p := range opts.rpaths {
+		rpathOffsets[i] = getStringOffset(p)
+	}
+	runpathOffsets := make([]uint32, len(opts.runpaths))
+	for i, p := range opts.runpaths {
+		runpathOffsets[i] = getStringOffset(p)
 	}
 
 	type encodedVerneed struct {
@@ -322,6 +334,18 @@ func buildSyntheticELF(tb testing.TB, opts syntheticELFOpts) []byte {
 		// DT_NEEDED entries
 		for _, off := range depOffsets {
 			_ = binary.Write(buf, order, int64(elf.DT_NEEDED))
+			_ = binary.Write(buf, order, uint64(off))
+		}
+
+		// DT_RPATH entries
+		for _, off := range rpathOffsets {
+			_ = binary.Write(buf, order, int64(elf.DT_RPATH))
+			_ = binary.Write(buf, order, uint64(off))
+		}
+
+		// DT_RUNPATH entries
+		for _, off := range runpathOffsets {
+			_ = binary.Write(buf, order, int64(elf.DT_RUNPATH))
 			_ = binary.Write(buf, order, uint64(off))
 		}
 
@@ -2064,5 +2088,239 @@ func TestCompareVariantABIs_AdditionalBranches(t *testing.T) {
 		assert.Equal(t, ComparisonUnknown, res.Status)
 		assert.Contains(t, res.Warnings, "baseline warning")
 		assert.Contains(t, res.Warnings, "current warning")
+	})
+}
+
+const testOriginToken = "$ORIGIN"
+
+func TestContainsOriginToken(t *testing.T) {
+	t.Parallel()
+
+	positive := []string{
+		testOriginToken,
+		"$ORIGIN/lib",
+		"${ORIGIN}",
+		"${ORIGIN}/lib",
+		"/opt/lib:$ORIGIN/lib",
+		"/opt/${ORIGIN}/lib",
+		"$ORIGINAL:$ORIGIN/lib",
+		"$ORIGINAL/$ORIGIN",
+		"/app/foo$ORIGIN",
+		"/app/$ORIGIN/bin:/usr/lib",
+	}
+	for _, s := range positive {
+		assert.True(t, containsOriginToken(s), "expected true for %q", s)
+	}
+
+	negative := []string{
+		"",
+		"/usr/lib:/opt/lib",
+		"$ORIGINAL",
+		testOriginalLib,
+		"$ORIGIN_DIR",
+		"$ORIG",
+		"ORIGIN",
+		"$origin/lib",
+	}
+	for _, s := range negative {
+		assert.False(t, containsOriginToken(s), "expected false for %q", s)
+	}
+}
+
+func TestInspectAndPack_OriginRPathAndRunPathWarnings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("inspect DT_RPATH and DT_RUNPATH with ORIGIN tokens and non-matching ORIGINAL", func(t *testing.T) {
+		t.Parallel()
+		raw := buildSyntheticELF(t, syntheticELFOpts{
+			eType:        uint16(elf.ET_DYN),
+			interp:       testLdLinux,
+			dependencies: []string{testLibc},
+			rpaths:       []string{"$ORIGIN/lib\x1b[31m"},
+			runpaths:     []string{"/opt/lib:${ORIGIN}/../lib", testOriginalLib},
+		})
+
+		rep, err := InspectELFABI(raw)
+		require.NoError(t, err)
+		assert.Equal(t, LinkageDynamic, rep.Linkage)
+		assert.Equal(t, []string{"$ORIGIN/lib\x1b[31m"}, rep.RPaths)
+		assert.Equal(t, []string{"/opt/lib:${ORIGIN}/../lib", testOriginalLib}, rep.RunPaths)
+		require.Len(t, rep.Warnings, 2)
+		assert.Contains(t, rep.Warnings[0], "DT_RPATH")
+		assert.Contains(t, rep.Warnings[0], testOriginToken)
+		assert.Contains(t, rep.Warnings[0], "\\x1b")
+		assert.Contains(t, rep.Warnings[1], "DT_RUNPATH")
+		assert.Contains(t, rep.Warnings[1], "${ORIGIN}")
+
+		// Comparison remains Consistent and propagates warnings.
+		rep.Level = "v1"
+		rep2, err := InspectELFABI(raw)
+		require.NoError(t, err)
+		rep2.Level = "v3"
+		artRep, err := CompareVariantABIs([]*VariantABIReport{rep, rep2}, false)
+		require.NoError(t, err)
+		assert.Equal(t, ComparisonConsistent, artRep.Status)
+		assert.True(t, artRep.Consistent)
+		assert.Len(t, artRep.Warnings, 4)
+
+		// RenderABIReport and MeasureABIReportPresentation stay byte-exact and render warnings.
+		measured, err := MeasureABIReportPresentation(artRep)
+		require.NoError(t, err)
+		var buf bytes.Buffer
+		require.NoError(t, RenderABIReport(&buf, artRep))
+		assert.Equal(t, measured, uint64(buf.Len()))
+		assert.Contains(t, buf.String(), "  [!] Warning: payload declares DT_RPATH")
+		assert.Contains(t, buf.String(), "  [!] Warning: payload declares DT_RUNPATH")
+	})
+
+	t.Run("DT_RUNPATH with $ORIGINAL produces no $ORIGIN warning", func(t *testing.T) {
+		t.Parallel()
+		raw := buildSyntheticELF(t, syntheticELFOpts{
+			eType:        uint16(elf.ET_DYN),
+			interp:       testLdLinux,
+			dependencies: []string{testLibc},
+			runpaths:     []string{testOriginalLib},
+		})
+		rep, err := InspectELFABI(raw)
+		require.NoError(t, err)
+		assert.Equal(t, []string{testOriginalLib}, rep.RunPaths)
+		assert.Empty(t, rep.Warnings)
+	})
+
+	t.Run("DT_RPATH without DT_NEEDED still resolves STRTAB and validates", func(t *testing.T) {
+		t.Parallel()
+		raw := buildSyntheticELF(t, syntheticELFOpts{
+			eType:    uint16(elf.ET_DYN),
+			interp:   testLdLinux,
+			runpaths: []string{testOriginToken},
+		})
+		rep, err := InspectELFABI(raw)
+		require.NoError(t, err)
+		assert.Equal(t, []string{testOriginToken}, rep.RunPaths)
+		require.Len(t, rep.Warnings, 1)
+		assert.Contains(t, rep.Warnings[0], "DT_RUNPATH")
+	})
+
+	t.Run("Pack emits $ORIGIN warnings via WarnFunc and ABIReportCallback", func(t *testing.T) {
+		t.Parallel()
+		tempDir := t.TempDir()
+		stubPath := filepath.Join(tempDir, "stub")
+		stubRaw := buildSyntheticELF(t, syntheticELFOpts{eType: uint16(elf.ET_EXEC)})
+		require.NoError(t, os.WriteFile(stubPath, stubRaw, 0o755))
+
+		v1Path := filepath.Join(tempDir, "v1")
+		v1Raw := buildSyntheticELF(t, syntheticELFOpts{
+			eType:        uint16(elf.ET_DYN),
+			interp:       testLdLinux,
+			dependencies: []string{testLibc},
+			runpaths:     []string{"$ORIGIN/lib"},
+		})
+		require.NoError(t, os.WriteFile(v1Path, v1Raw, 0o755))
+
+		var warnings []string
+		var gotReport *ArtifactABIReport
+		opts := DefaultOptions()
+		opts.StubPath = stubPath
+		opts.OutputPath = filepath.Join(tempDir, "origin.fat")
+		opts.Variants = map[string]string{"v1": v1Path}
+		opts.WarnFunc = func(f string, a ...any) {
+			warnings = append(warnings, fmt.Sprintf(f, a...))
+		}
+		opts.ABIReportCallback = func(r *ArtifactABIReport) {
+			gotReport = r
+		}
+		_, err := Pack(opts)
+		require.NoError(t, err)
+		require.NotNil(t, gotReport)
+		assert.True(t, gotReport.Consistent)
+		require.Len(t, gotReport.Warnings, 1)
+		assert.Contains(t, gotReport.Warnings[0], testOriginToken)
+		assert.True(t, func() bool {
+			for _, w := range warnings {
+				if strings.Contains(w, "DT_RUNPATH") && strings.Contains(w, testOriginToken) {
+					return true
+				}
+			}
+			return false
+		}(), "expected Pack WarnFunc to emit DT_RUNPATH $ORIGIN warning, got %v", warnings)
+	})
+
+	t.Run("DT_RPATH and DT_RUNPATH parse and warning budget error paths", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			rpaths    []string
+			runpaths  []string
+			maxStr    uint64
+			maxScan   uint64
+			wantLimit bool
+		}{
+			{
+				name:      "rpath_scan_budget_error",
+				rpaths:    []string{"$ORIGIN/lib"},
+				maxStr:    MaxABIStringBytesPerInput,
+				maxScan:   4,
+				wantLimit: true,
+			},
+			{
+				name:      "rpath_warning_budget_error",
+				rpaths:    []string{testOriginToken},
+				maxStr:    16,
+				maxScan:   MaxABIStringBytesPerInput,
+				wantLimit: true,
+			},
+			{
+				name:      "runpath_scan_budget_error",
+				runpaths:  []string{"$ORIGIN/lib"},
+				maxStr:    MaxABIStringBytesPerInput,
+				maxScan:   4,
+				wantLimit: true,
+			},
+			{
+				name:      "runpath_warning_budget_error",
+				runpaths:  []string{testOriginToken},
+				maxStr:    16,
+				maxScan:   MaxABIStringBytesPerInput,
+				wantLimit: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				raw := buildSyntheticELF(t, syntheticELFOpts{
+					eType:    uint16(elf.ET_DYN),
+					interp:   testLdLinux,
+					rpaths:   tc.rpaths,
+					runpaths: tc.runpaths,
+				})
+				ef, err := elf.NewFile(bytes.NewReader(raw))
+				require.NoError(t, err)
+				defer func() { _ = ef.Close() }()
+
+				var dynSeg *loadSegment
+				var loads []loadSegment
+				for _, p := range ef.Progs {
+					if p.Type == elf.PT_DYNAMIC {
+						dynSeg = &loadSegment{vaddr: p.Vaddr, off: p.Off, filesz: p.Filesz}
+					}
+					if p.Type == elf.PT_LOAD {
+						loads = append(loads, loadSegment{vaddr: p.Vaddr, off: p.Off, filesz: p.Filesz})
+					}
+				}
+				require.NotNil(t, dynSeg)
+
+				acc := &inputAccounting{
+					maxMetadataBytes:   MaxMetadataBytesPerInput,
+					maxStringBytes:     tc.maxStr,
+					maxStringScanBytes: tc.maxScan,
+					maxVersionRecords:  MaxVersionRecordsPerInput,
+				}
+				rep := &VariantABIReport{}
+				err = parseDynamicMetadataReaderAt(bytes.NewReader(raw), dynSeg, loads, uint64(len(raw)), ef.ByteOrder, acc, rep)
+				require.Error(t, err)
+				if tc.wantLimit {
+					assert.ErrorIs(t, err, ErrABIResourceLimit)
+				}
+			})
+		}
 	})
 }
