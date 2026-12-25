@@ -6,7 +6,9 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -438,4 +440,128 @@ func TestInspectBuildInfoRustDepV0FDOAndDriftAcrossFormats(t *testing.T) {
 	bigFDO := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{fdoInSection: make([]byte, maxFDONoteBytes+1)})
 	resBigFDO := extractVariantRustAndFDOMetadata(bytes.NewReader(bigFDO), int64(len(bigFDO)))
 	require.ErrorContains(t, resBigFDO.fdoErr, "exceeds")
+}
+
+type failAtOffsetReader struct {
+	data    []byte
+	failOff int64
+}
+
+func (r failAtOffsetReader) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.failOff {
+		return 0, errors.New("injected read error")
+	}
+	if off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestRustMetadataBoundedELFEdgeCases(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	t.Run("readBoundedNamedSections_header_and_strtab_bounds", func(t *testing.T) {
+		t.Parallel()
+		assert.Nil(t, readBoundedNamedSections(bytes.NewReader(nil), elf64EhdrBytes-1, le, depV0SectionName))
+		shortEhdr := failAtOffsetReader{data: make([]byte, elf64EhdrBytes), failOff: 0}
+		assert.Nil(t, readBoundedNamedSections(shortEhdr, elf64EhdrBytes, le, depV0SectionName))
+
+		base := make([]byte, 256)
+		le.PutUint64(base[elf64ShoffOff:elf64ShoffOff+8], 64)
+		le.PutUint16(base[elf64ShentsizeOff:elf64ShentsizeOff+2], elf64ShdrBytes)
+		le.PutUint16(base[elf64ShnumOff:elf64ShnumOff+2], 2)
+		le.PutUint16(base[elf64ShstrndxOff:elf64ShstrndxOff+2], 1)
+
+		mut := func(fn func(b []byte)) []byte {
+			cp := append([]byte(nil), base...)
+			fn(cp)
+			return cp
+		}
+
+		cases := []struct {
+			name string
+			buf  []byte
+		}{
+			{"shoff_zero", mut(func(b []byte) { le.PutUint64(b[elf64ShoffOff:elf64ShoffOff+8], 0) })},
+			{"bad_shentsize", mut(func(b []byte) { le.PutUint16(b[elf64ShentsizeOff:elf64ShentsizeOff+2], 32) })},
+			{"shnum_too_large", mut(func(b []byte) { le.PutUint16(b[elf64ShnumOff:elf64ShnumOff+2], maxELFSectionHeaders+1) })},
+			{"shstrndx_zero", mut(func(b []byte) { le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], 0) })},
+			{"shstrndx_oob", mut(func(b []byte) { le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], 2) })},
+			{"shstrndx_extended", mut(func(b []byte) { le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], elfExtendedStrndx) })},
+			{"shtable_oob", mut(func(b []byte) { le.PutUint64(b[elf64ShoffOff:elf64ShoffOff+8], 200) })},
+			{"strtab_zero_size", mut(func(b []byte) { le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 0) })},
+			{"strtab_oversize", mut(func(b []byte) { le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], maxELFShstrtabBytes+1) })},
+			{"strtab_oob", mut(func(b []byte) {
+				le.PutUint64(b[128+elf64ShOffOff:128+elf64ShOffOff+8], 240)
+				le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 32)
+			})},
+		}
+		for _, tc := range cases {
+			assert.Nil(t, readBoundedNamedSections(bytes.NewReader(tc.buf), uint64(len(tc.buf)), le, depV0SectionName), tc.name)
+		}
+
+		// Read errors on section table and shstrtab.
+		validHdr := mut(func(b []byte) {
+			le.PutUint64(b[128+elf64ShOffOff:128+elf64ShOffOff+8], 192)
+			le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 16)
+		})
+		assert.Nil(t, readBoundedNamedSections(failAtOffsetReader{data: validHdr, failOff: 64}, uint64(len(validHdr)), le, depV0SectionName))
+		assert.Nil(t, readBoundedNamedSections(failAtOffsetReader{data: validHdr, failOff: 192}, uint64(len(validHdr)), le, depV0SectionName))
+
+		// nameIdx >= strSize and missing NUL terminator are skipped without error.
+		badNames := mut(func(b []byte) {
+			le.PutUint64(b[elf64ShoffOff:elf64ShoffOff+8], 64)
+			le.PutUint16(b[elf64ShnumOff:elf64ShnumOff+2], 3)
+			le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], 2)
+			// Section 0 has nameIdx beyond strSize; section 1 points to non-NUL-terminated bytes.
+			le.PutUint32(b[64:68], 99)
+			le.PutUint32(b[128:132], 0)
+			le.PutUint64(b[192+elf64ShOffOff:192+elf64ShOffOff+8], 256-4)
+			le.PutUint64(b[192+elf64ShSizeOff:192+elf64ShSizeOff+8], 4)
+			copy(b[256-4:], "abcd")
+		})
+		found := readBoundedNamedSections(bytes.NewReader(badNames), uint64(len(badNames)), le, depV0SectionName)
+		assert.Empty(t, found)
+	})
+
+	t.Run("extractDepV0_and_FDO_section_and_prog_bounds", func(t *testing.T) {
+		t.Parallel()
+		data := []byte("0123456789abcdef")
+
+		_, _, _, _, err := extractDepV0Section(bytes.NewReader(data), uint64(len(data)), boundedELFSection{offset: 10, size: 10})
+		require.ErrorContains(t, err, "exceeds file size")
+
+		failReader := failAtOffsetReader{data: data, failOff: 0}
+		_, _, _, _, err = extractDepV0Section(failReader, uint64(len(data)), boundedELFSection{offset: 0, size: 4})
+		require.ErrorContains(t, err, "reading section")
+
+		elfEmpty := &elf.File{FileHeader: elf.FileHeader{ByteOrder: le}}
+		_, err = extractFDOPackageMetadata(bytes.NewReader(data), uint64(len(data)), elfEmpty, map[string]boundedELFSection{
+			fdoPackageSectionName: {secType: elf.SHT_NOTE, offset: 10, size: 10},
+		})
+		require.ErrorContains(t, err, "exceeds file size")
+
+		_, err = extractFDOPackageMetadata(failAtOffsetReader{data: data, failOff: 0}, uint64(len(data)), elfEmpty, map[string]boundedELFSection{
+			fdoPackageSectionName: {secType: elf.SHT_NOTE, offset: 0, size: 4},
+		})
+		require.ErrorContains(t, err, "reading section")
+
+		elfProgs := &elf.File{
+			FileHeader: elf.FileHeader{ByteOrder: le},
+			Progs: []*elf.Prog{
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 0, Filesz: maxVariantNoteSegmentBytes + 1}},
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 10, Filesz: 10}},
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 0, Filesz: 4}},
+			},
+		}
+		meta, found, err := extractFDONoteFromProgs(failAtOffsetReader{data: data, failOff: 0}, uint64(len(data)), elfProgs)
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Nil(t, meta)
+	})
 }
