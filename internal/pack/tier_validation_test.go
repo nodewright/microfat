@@ -7,6 +7,7 @@ import (
 	"debug/elf"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1135,4 +1136,35 @@ func TestPackAndV3StreamAllowTierMismatchAndStubProperties(t *testing.T) {
 		assert.Contains(t, err.Error(), "requires x86-64 v3")
 		require.NoError(t, ValidateELFVariantTier("v3", bin, microarch.ArchAMD64, TierValidationOptions{}))
 	})
+
+	t.Run("stub malformed PT_NOTE and note short-read error paths", func(t *testing.T) {
+		t.Parallel()
+		// Non-Go amd64 stub with a truncated NT_GNU_PROPERTY_TYPE_0 descriptor fails closed.
+		badStubNote := encodeELFNoteWithAlign(binary.LittleEndian, elfNoteAlign8, gnuNoteOwner, ntGNUPropertyType0, []byte{1, 2, 3})
+		badStubBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: badStubNote},
+		})
+		badStubPath := writePlatformELF(t, badStubBytes)
+		err := validateStubMicroarchTierWithOptions(badStubPath, microarch.ArchAMD64, []string{"v1"}, false, nil)
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "inspecting stub NT_GNU_PROPERTY_TYPE_0")
+
+		// Short read while reading PT_NOTE segment returns error cleanly.
+		okNote := encodeX86ISA1Note(binary.LittleEndian, elfNoteAlign8, gnuPropX86ISA1NeededBase)
+		okELFBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: okNote},
+		})
+		ef, err := elf.NewFile(bytes.NewReader(okELFBytes))
+		require.NoError(t, err)
+		defer func() { _ = ef.Close() }()
+
+		_, _, err = extractX86ISA1NeededReaderAt(shortReadAtStub{}, uint64(len(okELFBytes)), ef)
+		require.Error(t, err)
+	})
+}
+
+type shortReadAtStub struct{}
+
+func (shortReadAtStub) ReadAt([]byte, int64) (int, error) {
+	return 0, io.ErrUnexpectedEOF
 }

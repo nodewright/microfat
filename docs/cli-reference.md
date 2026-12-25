@@ -695,6 +695,12 @@ variants:
   - Expands single-pass placeholders `{output}`, `{level}`, `{arch}`, `{os}`, `{pgo}`, `{package}`, and `{manifest_dir}` across `exec.command`, `build_flags`, and `variants[].flags` (`{pgo}` expands to `""` when unset or `"off"`), and exports `MICROFAT_BUILD_OUTPUT`, `MICROFAT_BUILD_LEVEL`, `MICROFAT_BUILD_ARCH`, `MICROFAT_BUILD_OS`, and `MICROFAT_BUILD_PGO`.
   - Both `cargo` and `exec` drivers verify the staged output via `os.Lstat` (non-symlink regular non-empty file) and run bounded ELF and `NT_GNU_PROPERTY_TYPE_0` tier validation unless `--skip-elf-validation` is set.
 
+**Practical Notes for Real-World Rust Applications**:
+- **`musl` vs `gnu` with C-allocator crates**: Crates embedding C code (such as `tikv-jemalloc-sys`, `libmimalloc-sys`, or `cc` build scripts) require a musl C cross-compiler (`x86_64-linux-musl-gcc` or `CC_x86_64_unknown_linux_musl`) when targeting `x86_64-unknown-linux-musl`; alternatively set `cargo.target: x86_64-unknown-linux-gnu` to link with the host glibc toolchain.
+- **Strip debug info for fast cold starts**: Upstream release profiles that retain line-table or full debug symbols inflate payload bytes (for example, `ripgrep` `16.0.0` shrinks from `~31.8 MB` unstripped to `~5.4 MB` stripped), directly increasing `memfd` decompression and SHA-256 verification latency on both cold and warm starts. Prefer Cargo `[profile.release] strip = true` or `cargo.rustflags: ["-C", "strip=symbols"]`.
+- **Real-world `NT_GNU_PROPERTY_TYPE_0` behavior**: Default `rustc` + `ld.bfd`/`rust-lld` invocations often omit x86 ISA property notes unless `-C link-arg=-Wl,-z,x86-64-v<N>` is passed, producing a non-fatal absent-note warning. Conversely, `x86-64-v3`-baseline Linux distributions (such as Ubuntu 26.04 or RHEL 10) tag dynamic `gnu` binaries via distro `Scrt1.o`, causing `v1`/`v2` slots to fail closed unless built statically with `musl` or against a `v1` sysroot.
+- **Format v2 (`zstd+dict`) vs Format v3 (`elffilter`) & benchmarking**: Format v2 `zstd+dict` can yield smaller archives on Rust ELFs because whole-file Zstandard compression uses a larger window than Format v3's `128 KiB` FastCDC chunks; Format v3 trades some archive density for parallel `memfd` cold-start decode on large binaries and cross-tier block deduplication. Benchmark target workloads before shipping extra tiers for crates that already perform runtime SIMD dispatch.
+
 ---
 
 ### `microfat trim <binary>`

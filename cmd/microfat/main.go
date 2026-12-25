@@ -599,8 +599,8 @@ func newPackCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "pack [--manifest <file> | [--stub <stub>] -v <level>=<path> ... -o <output>]",
-		Short: "Package multiple Go microarchitecture binaries into a single fat binary",
-		Long: `Package multiple Go microarchitecture binaries into a single fat binary.
+		Short: "Package multiple Linux ELF microarchitecture binaries into a single fat binary",
+		Long: `Package multiple Linux ELF microarchitecture binaries into a single fat binary.
 Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible creation metadata.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			epoch, err := sourceDateEpoch()

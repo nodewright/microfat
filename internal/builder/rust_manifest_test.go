@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/pack"
@@ -24,6 +25,7 @@ const (
 	testISA1MaskV1      = uint32(1 << 0)
 	testISA1MaskV3      = uint32(1 << 2)
 	testCrateDir        = "rustpkg"
+	testRustCrateDir    = "crate"
 	testCustomTag       = "rusttag"
 	testAMD64MuslTriple = "x86_64-unknown-linux-musl"
 	testARM64MuslTriple = "aarch64-unknown-linux-musl"
@@ -558,7 +560,7 @@ func TestBuildAndPack_CargoRealOfflineAndCrossLinker(t *testing.T) {
 		}
 
 		tmpDir := t.TempDir()
-		crateDir := filepath.Join(tmpDir, "crate")
+		crateDir := filepath.Join(tmpDir, testRustCrateDir)
 		createOfflineRustCrate(t, crateDir, "rust_m3_test")
 		stub := createDummyELF(t, tmpDir, "stub", runtime.GOARCH)
 		outBin := filepath.Join(tmpDir, "out", "rust_fat")
@@ -580,7 +582,7 @@ exec %q "$@"
 		m := &Manifest{
 			AppName:    "rust-m3",
 			Toolchain:  ToolchainCargo,
-			Package:    "crate",
+			Package:    testRustCrateDir,
 			Output:     outBin,
 			Stub:       stub,
 			TargetOS:   testOSLinux,
@@ -630,7 +632,7 @@ exec %q "$@"
 
 	t.Run("arm64_cross_musl_sets_rust_lld_unless_overridden_and_passes_pgo", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		crateDir := filepath.Join(tmpDir, "crate")
+		crateDir := filepath.Join(tmpDir, testRustCrateDir)
 		require.NoError(t, os.MkdirAll(crateDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(crateDir, "Cargo.toml"), []byte("[package]\nname=\"demo\"\n"), 0o644))
 
@@ -705,7 +707,7 @@ exec %q "$@"
 
 		// Fake cargo script emitting stderr on failure.
 		tmpDir := t.TempDir()
-		crateDir := filepath.Join(tmpDir, "crate")
+		crateDir := filepath.Join(tmpDir, testRustCrateDir)
 		require.NoError(t, os.MkdirAll(crateDir, 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(crateDir, "Cargo.toml"), []byte("[package]\nname=\"x\"\n"), 0o644))
 		stub := createDummyELF(t, tmpDir, "stub", testArchAMD64)
@@ -714,7 +716,7 @@ exec %q "$@"
 
 		m := &Manifest{
 			Toolchain: ToolchainCargo,
-			Package:   "crate",
+			Package:   testRustCrateDir,
 			Output:    filepath.Join(tmpDir, "out"),
 			Stub:      stub,
 			Variants:  []VariantConfig{{Level: "v1"}},
@@ -1069,4 +1071,279 @@ func TestValidateManifest_CargoControlledShortFlagBypass(t *testing.T) {
 			require.ErrorIs(t, ValidateManifest(m), ErrInvalidManifest)
 		})
 	}
+}
+
+func TestCargoExecManifestAndBuilderErrorBranches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("manifest_validation_nul_and_unsupported_arch", func(t *testing.T) {
+		t.Parallel()
+		require.ErrorIs(t, ValidateManifest(nil), ErrInvalidManifest)
+		assert.False(t, isSupportedCargoTarget("mips64", "mips64-unknown-linux-gnuabi64"))
+
+		cases := []struct {
+			name string
+			m    *Manifest
+		}{
+			{
+				name: "cargo_manifest_path_nul",
+				m: &Manifest{
+					Toolchain: ToolchainCargo,
+					Cargo:     &CargoConfig{ManifestPath: "a\x00b"},
+					Variants:  []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "cargo_features_nul",
+				m: &Manifest{
+					Toolchain: ToolchainCargo,
+					Cargo:     &CargoConfig{Features: []string{"ok", "bad\x00"}},
+					Variants:  []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "cargo_build_flags_nul",
+				m: &Manifest{
+					Toolchain:  ToolchainCargo,
+					BuildFlags: []string{"--offline\x00"},
+					Variants:   []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "exec_workdir_nul",
+				m: &Manifest{
+					Toolchain: ToolchainExec,
+					Exec:      &ExecConfig{WorkDir: "a\x00b", Command: []string{"tool", execOutputPlaceholder}},
+					Variants:  []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "exec_command_nul",
+				m: &Manifest{
+					Toolchain: ToolchainExec,
+					Exec:      &ExecConfig{Command: []string{"tool\x00", execOutputPlaceholder}},
+					Variants:  []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "exec_build_flags_nul",
+				m: &Manifest{
+					Toolchain:  ToolchainExec,
+					BuildFlags: []string{"flag\x00"},
+					Exec:       &ExecConfig{Command: []string{"tool", execOutputPlaceholder}},
+					Variants:   []VariantConfig{{Level: "v1"}},
+				},
+			},
+			{
+				name: "exec_variant_flags_nul",
+				m: &Manifest{
+					Toolchain: ToolchainExec,
+					Exec:      &ExecConfig{Command: []string{"tool", execOutputPlaceholder}},
+					Variants:  []VariantConfig{{Level: "v1", Flags: []string{"x\x00"}}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				require.ErrorIs(t, ValidateManifest(tc.m), ErrInvalidManifest)
+			})
+		}
+	})
+
+	t.Run("cargo_compile_and_copy_error_branches", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		crateDir := filepath.Join(tmpDir, testRustCrateDir)
+		require.NoError(t, os.MkdirAll(crateDir, 0o755))
+		tomlPath := filepath.Join(crateDir, "Cargo.toml")
+		require.NoError(t, os.WriteFile(tomlPath, []byte("[package]\nname=\"demo\"\n"), 0o644))
+
+		budget := pack.NewMemoryBudget()
+
+		_, err := cargoTargetTriple(&Manifest{TargetArch: "mips64"})
+		require.ErrorIs(t, err, ErrUnsupportedArch)
+
+		// Missing Cargo.toml and unsupported arch in compileCargoVariant.
+		_, err = compileCargoVariant(
+			t.Context(), defaultCargoBinary, &Manifest{Dir: tmpDir, Package: "missing", TargetArch: testArchAMD64},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+		_, err = compileCargoVariant(
+			t.Context(), defaultCargoBinary, &Manifest{Dir: tmpDir, Package: testRustCrateDir, TargetArch: "mips64"},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, ErrUnsupportedArch)
+
+		// Invalid tier and control byte in buildCargoEncodedRustflags.
+		mValid := &Manifest{Dir: tmpDir, Package: testRustCrateDir, TargetArch: testArchAMD64}
+		_, err = buildCargoEncodedRustflags(mValid, VariantConfig{Level: "v9"}, testAMD64MuslTriple, "", crateDir, tmpDir, nil)
+		require.Error(t, err)
+		_, err = buildCargoEncodedRustflags(
+			mValid, VariantConfig{Level: "v1", Rustflags: []string{"-C", "opt-level=3\x1f"}},
+			testAMD64MuslTriple, "", crateDir, tmpDir, nil,
+		)
+		require.Error(t, err)
+
+		// Cancelled context on budget acquire and during cmd.Run.
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = compileCargoVariant(
+			canceledCtx, defaultCargoBinary, mValid, VariantConfig{Level: "v1"}, "",
+			filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, context.Canceled)
+
+		slowCargo := filepath.Join(tmpDir, "slow-cargo.sh")
+		require.NoError(t, os.WriteFile(slowCargo, []byte("#!/usr/bin/env bash\nexec sleep 5\n"), 0o755))
+		runCtx, runCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer runCancel()
+		_, err = compileCargoVariant(
+			runCtx, slowCargo, mValid, VariantConfig{Level: "v1"}, "",
+			filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// Invalid NDJSON, missing artifact source, and non-ELF artifact from fake cargo.
+		badJSONCargo := filepath.Join(tmpDir, "bad-json-cargo.sh")
+		require.NoError(t, os.WriteFile(badJSONCargo, []byte("#!/usr/bin/env bash\necho '{bad'\n"), 0o755))
+		_, err = compileCargoVariant(
+			t.Context(), badJSONCargo, mValid, VariantConfig{Level: "v1"}, "",
+			filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+
+		missingBin := filepath.Join(tmpDir, "nonexistent-bin")
+		missingArtCargo := filepath.Join(tmpDir, "missing-art-cargo.sh")
+		artFmt := "#!/usr/bin/env bash\n" +
+			"echo '{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"demo\"},\"executable\":\"%s\"}'\n"
+		require.NoError(t, os.WriteFile(missingArtCargo, []byte(fmt.Sprintf(artFmt, missingBin)), 0o755))
+		_, err = compileCargoVariant(
+			t.Context(), missingArtCargo, mValid, VariantConfig{Level: "v1"}, "",
+			filepath.Join(tmpDir, "out"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+
+		nonELFSrc := filepath.Join(tmpDir, "not-elf")
+		require.NoError(t, os.WriteFile(nonELFSrc, []byte("plain text"), 0o755))
+		nonELFCargo := filepath.Join(tmpDir, "non-elf-cargo.sh")
+		require.NoError(t, os.WriteFile(nonELFCargo, []byte(fmt.Sprintf(artFmt, nonELFSrc)), 0o755))
+		_, err = compileCargoVariant(
+			t.Context(), nonELFCargo, &Manifest{Dir: tmpDir, Package: testRustCrateDir, TargetOS: testOSLinux, TargetArch: testArchAMD64},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "out-nonelf"), tmpDir, nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+
+		// atomicCopyFile error branches (missing src, missing dst dir, dst is existing dir).
+		require.Error(t, atomicCopyFile(filepath.Join(tmpDir, "missing"), filepath.Join(tmpDir, "dst"), cargoBinaryMode))
+		require.Error(t, atomicCopyFile(nonELFSrc, filepath.Join(tmpDir, "missing-dir", "dst"), cargoBinaryMode))
+		existingDir := filepath.Join(tmpDir, "existing-dir")
+		require.NoError(t, os.MkdirAll(existingDir, 0o755))
+		require.Error(t, atomicCopyFile(nonELFSrc, existingDir, cargoBinaryMode))
+
+		// rustflagsContainLinker non-codegen / token without '=' and lookupEffectiveEnv precedence.
+		assert.False(t, rustflagsContainLinker([]string{"--cfg", "foo", "-C", "prefer-dynamic"}))
+		assert.Equal(t, "from-variant", lookupEffectiveEnv(
+			[]string{"K=ambient"}, map[string]string{"K": "from-root"}, map[string]string{"K": "from-variant"}, "K",
+		))
+		assert.Equal(t, "from-root", lookupEffectiveEnv([]string{"K=ambient"}, map[string]string{"K": "from-root"}, nil, "K"))
+		assert.Equal(t, tomlPath, func() string {
+			p, e := resolveCargoManifestPath(mValid)
+			require.NoError(t, e)
+			return p
+		}())
+	})
+
+	t.Run("exec_and_builder_helper_error_branches", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		budget := pack.NewMemoryBudget()
+
+		// resolveExecWorkDir empty Dir defaults to cwd.
+		wd, err := resolveExecWorkDir(&Manifest{})
+		require.NoError(t, err)
+		assert.True(t, filepath.IsAbs(wd))
+
+		// Nil/empty exec config and missing work_dir.
+		_, err = compileExecVariant(
+			t.Context(), &Manifest{}, VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "o"), nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, ErrInvalidManifest)
+		_, err = compileExecVariant(
+			t.Context(), &Manifest{Dir: tmpDir, Exec: &ExecConfig{WorkDir: "nope", Command: []string{"true", execOutputPlaceholder}}},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "o"), nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+
+		// Empty resolved argv[0].
+		_, err = compileExecVariant(
+			t.Context(), &Manifest{Dir: tmpDir, Exec: &ExecConfig{Command: []string{"{pgo}", execOutputPlaceholder}}},
+			VariantConfig{Level: "v1"}, "off", filepath.Join(tmpDir, "o"), nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, ErrInvalidManifest)
+
+		// BuildFlags and v.Flags placeholder expansion + non-ELF output rejection.
+		nonELFScript := filepath.Join(tmpDir, "write-nonelf.sh")
+		require.NoError(t, os.WriteFile(nonELFScript, []byte("#!/usr/bin/env bash\nprintf 'nope:%s:%s' \"$2\" \"$3\" > \"$1\"\n"), 0o755))
+		outNonELF := filepath.Join(tmpDir, "exec-nonelf")
+		_, err = compileExecVariant(
+			t.Context(),
+			&Manifest{
+				Dir:        tmpDir,
+				TargetOS:   testOSLinux,
+				TargetArch: testArchAMD64,
+				BuildFlags: []string{"{arch}"},
+				Exec:       &ExecConfig{Command: []string{"./write-nonelf.sh", execOutputPlaceholder}},
+			},
+			VariantConfig{Level: "v1", Flags: []string{"{level}"}}, "", outNonELF, nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+		data, rErr := os.ReadFile(outNonELF)
+		require.NoError(t, rErr)
+		assert.Equal(t, "nope:amd64:v1", string(data))
+
+		// Cancelled context on budget acquire and during command execution.
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = compileExecVariant(
+			canceledCtx,
+			&Manifest{Dir: tmpDir, Exec: &ExecConfig{Command: []string{"./write-nonelf.sh", execOutputPlaceholder}}},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "canceled"), nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, context.Canceled)
+
+		slowExec := filepath.Join(tmpDir, "slow-exec.sh")
+		require.NoError(t, os.WriteFile(slowExec, []byte("#!/usr/bin/env bash\nexec sleep 5\n"), 0o755))
+		execCtx, execCancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer execCancel()
+		_, err = compileExecVariant(
+			execCtx,
+			&Manifest{Dir: tmpDir, Exec: &ExecConfig{Command: []string{"./slow-exec.sh", execOutputPlaceholder}}},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "timeout"), nil, BuildOptions{}, budget,
+		)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// Unreadable output file (non-root only).
+		if os.Geteuid() != 0 {
+			unreadableScript := filepath.Join(tmpDir, "write-unreadable.sh")
+			unreadableBody := "#!/usr/bin/env bash\nprintf 'data' > \"$1\"\nchmod 000 \"$1\"\n"
+			require.NoError(t, os.WriteFile(unreadableScript, []byte(unreadableBody), 0o755))
+			_, err = compileExecVariant(
+				t.Context(),
+				&Manifest{Dir: tmpDir, Exec: &ExecConfig{Command: []string{"./write-unreadable.sh", execOutputPlaceholder}}},
+				VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "unreadable"), nil, BuildOptions{}, budget,
+			)
+			require.Error(t, err)
+		}
+
+		// resolveNonGoVariantPGO default_pgo="off", captureStagedIdentity missing path, and validateNonGoVariantELF invalid ELF.
+		pgoVal, err := resolveNonGoVariantPGO(VariantConfig{Level: "v1"}, "OFF", tmpDir)
+		require.NoError(t, err)
+		assert.Empty(t, pgoVal)
+		_, err = captureStagedIdentity(filepath.Join(tmpDir, "missing-identity"))
+		require.Error(t, err)
+		err = validateNonGoVariantELF("v1", outNonELF, testOSLinux, testArchAMD64, BuildOptions{})
+		require.Error(t, err)
+	})
 }

@@ -2091,11 +2091,13 @@ func TestCompareVariantABIs_AdditionalBranches(t *testing.T) {
 	})
 }
 
+const testOriginToken = "$ORIGIN"
+
 func TestContainsOriginToken(t *testing.T) {
 	t.Parallel()
 
 	positive := []string{
-		"$ORIGIN",
+		testOriginToken,
 		"$ORIGIN/lib",
 		"${ORIGIN}",
 		"${ORIGIN}/lib",
@@ -2145,7 +2147,7 @@ func TestInspectAndPack_OriginRPathAndRunPathWarnings(t *testing.T) {
 		assert.Equal(t, []string{"/opt/lib:${ORIGIN}/../lib", testOriginalLib}, rep.RunPaths)
 		require.Len(t, rep.Warnings, 2)
 		assert.Contains(t, rep.Warnings[0], "DT_RPATH")
-		assert.Contains(t, rep.Warnings[0], "$ORIGIN")
+		assert.Contains(t, rep.Warnings[0], testOriginToken)
 		assert.Contains(t, rep.Warnings[0], "\\x1b")
 		assert.Contains(t, rep.Warnings[1], "DT_RUNPATH")
 		assert.Contains(t, rep.Warnings[1], "${ORIGIN}")
@@ -2190,11 +2192,11 @@ func TestInspectAndPack_OriginRPathAndRunPathWarnings(t *testing.T) {
 		raw := buildSyntheticELF(t, syntheticELFOpts{
 			eType:    uint16(elf.ET_DYN),
 			interp:   testLdLinux,
-			runpaths: []string{"$ORIGIN"},
+			runpaths: []string{testOriginToken},
 		})
 		rep, err := InspectELFABI(raw)
 		require.NoError(t, err)
-		assert.Equal(t, []string{"$ORIGIN"}, rep.RunPaths)
+		assert.Equal(t, []string{testOriginToken}, rep.RunPaths)
 		require.Len(t, rep.Warnings, 1)
 		assert.Contains(t, rep.Warnings[0], "DT_RUNPATH")
 	})
@@ -2232,14 +2234,93 @@ func TestInspectAndPack_OriginRPathAndRunPathWarnings(t *testing.T) {
 		require.NotNil(t, gotReport)
 		assert.True(t, gotReport.Consistent)
 		require.Len(t, gotReport.Warnings, 1)
-		assert.Contains(t, gotReport.Warnings[0], "$ORIGIN")
+		assert.Contains(t, gotReport.Warnings[0], testOriginToken)
 		assert.True(t, func() bool {
 			for _, w := range warnings {
-				if strings.Contains(w, "DT_RUNPATH") && strings.Contains(w, "$ORIGIN") {
+				if strings.Contains(w, "DT_RUNPATH") && strings.Contains(w, testOriginToken) {
 					return true
 				}
 			}
 			return false
 		}(), "expected Pack WarnFunc to emit DT_RUNPATH $ORIGIN warning, got %v", warnings)
+	})
+
+	t.Run("DT_RPATH and DT_RUNPATH parse and warning budget error paths", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			rpaths    []string
+			runpaths  []string
+			maxStr    uint64
+			maxScan   uint64
+			wantLimit bool
+		}{
+			{
+				name:      "rpath_scan_budget_error",
+				rpaths:    []string{"$ORIGIN/lib"},
+				maxStr:    MaxABIStringBytesPerInput,
+				maxScan:   4,
+				wantLimit: true,
+			},
+			{
+				name:      "rpath_warning_budget_error",
+				rpaths:    []string{testOriginToken},
+				maxStr:    16,
+				maxScan:   MaxABIStringBytesPerInput,
+				wantLimit: true,
+			},
+			{
+				name:      "runpath_scan_budget_error",
+				runpaths:  []string{"$ORIGIN/lib"},
+				maxStr:    MaxABIStringBytesPerInput,
+				maxScan:   4,
+				wantLimit: true,
+			},
+			{
+				name:      "runpath_warning_budget_error",
+				runpaths:  []string{testOriginToken},
+				maxStr:    16,
+				maxScan:   MaxABIStringBytesPerInput,
+				wantLimit: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				raw := buildSyntheticELF(t, syntheticELFOpts{
+					eType:    uint16(elf.ET_DYN),
+					interp:   testLdLinux,
+					rpaths:   tc.rpaths,
+					runpaths: tc.runpaths,
+				})
+				ef, err := elf.NewFile(bytes.NewReader(raw))
+				require.NoError(t, err)
+				defer func() { _ = ef.Close() }()
+
+				var dynSeg *loadSegment
+				var loads []loadSegment
+				for _, p := range ef.Progs {
+					if p.Type == elf.PT_DYNAMIC {
+						dynSeg = &loadSegment{vaddr: p.Vaddr, off: p.Off, filesz: p.Filesz}
+					}
+					if p.Type == elf.PT_LOAD {
+						loads = append(loads, loadSegment{vaddr: p.Vaddr, off: p.Off, filesz: p.Filesz})
+					}
+				}
+				require.NotNil(t, dynSeg)
+
+				acc := &inputAccounting{
+					maxMetadataBytes:   MaxMetadataBytesPerInput,
+					maxStringBytes:     tc.maxStr,
+					maxStringScanBytes: tc.maxScan,
+					maxVersionRecords:  MaxVersionRecordsPerInput,
+				}
+				rep := &VariantABIReport{}
+				err = parseDynamicMetadataReaderAt(bytes.NewReader(raw), dynSeg, loads, uint64(len(raw)), ef.ByteOrder, acc, rep)
+				require.Error(t, err)
+				if tc.wantLimit {
+					assert.ErrorIs(t, err, ErrABIResourceLimit)
+				}
+			})
+		}
 	})
 }

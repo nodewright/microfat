@@ -454,4 +454,11 @@ func TestValidateRustflagsForTier_CodegenAliasAndUnderscores(t *testing.T) {
 			require.Error(t, err, "expected rustflags %v to be rejected for %s/%s", tc.flags, tc.arch, tc.tier)
 		})
 	}
+
+	t.Run("empty comma token in target-feature and internal arch defaults", func(t *testing.T) {
+		t.Parallel()
+		require.NoError(t, ValidateRustflagsForTier(ArchAMD64, AMD64v3, []string{"-C", "target-feature=+avx2,,+fma"}))
+		require.Error(t, validateTargetCPUForTier("riscv64", "v1", "generic"))
+		require.Error(t, validatePositiveISAFeature("riscv64", "v1", "avx2"))
+	})
 }

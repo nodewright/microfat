@@ -213,22 +213,14 @@ func CanonicalRustflagsForTier(arch, tier string) ([]string, error) {
 		return nil, err
 	}
 
-	switch canonArch {
-	case ArchAMD64:
-		cpu, ok := amd64CanonicalTargetCPUs[normTier]
-		if !ok {
-			return nil, fmt.Errorf("unsupported amd64 microarchitecture tier %q", tier)
-		}
-		return []string{rustCodegenFlag, rustCodegenTargetCPU + "=" + cpu}, nil
-	case ArchARM64:
-		feats, err := ARM64RustTargetFeatures(normTier)
-		if err != nil {
-			return nil, err
-		}
-		return []string{rustCodegenFlag, rustCodegenTargetFeature + "=" + strings.Join(feats, ",")}, nil
-	default:
-		return nil, fmt.Errorf("unsupported target architecture %q for rustflags", arch)
+	if canonArch == ArchAMD64 {
+		return []string{rustCodegenFlag, rustCodegenTargetCPU + "=" + amd64CanonicalTargetCPUs[normTier]}, nil
 	}
+	feats, err := ARM64RustTargetFeatures(normTier)
+	if err != nil {
+		return nil, err
+	}
+	return []string{rustCodegenFlag, rustCodegenTargetFeature + "=" + strings.Join(feats, ",")}, nil
 }
 
 // ValidateRustflagsForTier validates user-supplied RUSTFLAGS elements against the declared
