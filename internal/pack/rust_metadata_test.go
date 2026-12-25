@@ -219,8 +219,10 @@ func TestParseCargoAuditableDepV0AndFDOErrors(t *testing.T) {
 		raw := []byte(`{"packages":[
 			{"name":"myapp","version":"1.2.3","source":"local","root":true},
 			{"name":"zeta","version":"0.2.0","source":"registry"},
-			{"name":"alpha","version":"1.0.0","source":"registry"},
-			{"name":"alpha","version":"1.0.0","source":"registry"},
+			{"name":"alpha","version":"1.0.0","source":"registry","kind":"runtime"},
+			{"name":"alpha","version":"1.0.0","source":"registry","kind":"build"},
+			{"name":"alpha","version":"1.0.0","source":"registry","kind":"runtime"},
+			{"name":"alpha","version":"1.0.0","source":"local","kind":"runtime"},
 			{"name":"alpha","version":"0.9.0","source":"registry"}
 		]}`)
 		rootName, rootVer, deps, err := parseCargoAuditableDepV0(zlibCompress(t, raw))
@@ -228,9 +230,11 @@ func TestParseCargoAuditableDepV0AndFDOErrors(t *testing.T) {
 		assert.Equal(t, "myapp", rootName)
 		assert.Equal(t, "1.2.3", rootVer)
 		assert.Equal(t, []CrateDep{
-			{Name: "alpha", Version: "0.9.0"},
-			{Name: "alpha", Version: "1.0.0"},
-			{Name: "zeta", Version: "0.2.0"},
+			{Name: "alpha", Version: "0.9.0", Source: "registry"},
+			{Name: "alpha", Version: "1.0.0", Source: "local", Kind: "runtime"},
+			{Name: "alpha", Version: "1.0.0", Source: "registry", Kind: "build"},
+			{Name: "alpha", Version: "1.0.0", Source: "registry", Kind: "runtime"},
+			{Name: "zeta", Version: "0.2.0", Source: "registry"},
 		}, deps)
 	})
 
@@ -266,11 +270,26 @@ func TestParseCargoAuditableDepV0AndFDOErrors(t *testing.T) {
 		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[]} {}`)))
 		require.ErrorContains(t, err, "trailing")
 
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{}`)))
+		require.ErrorContains(t, err, "missing packages array")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":null}`)))
+		require.ErrorContains(t, err, "missing packages array")
+
 		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[{"name":"","version":"1.0.0"}]}`)))
 		require.ErrorContains(t, err, "empty name or version")
 
 		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte("{\"packages\":[{\"name\":\"a\\nb\",\"version\":\"1.0.0\"}]}")))
 		require.ErrorContains(t, err, "control characters")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte("{\"packages\":[{\"name\":\"a\u009bb\",\"version\":\"1.0.0\"}]}")))
+		require.ErrorContains(t, err, "control characters")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[{"name":"a b","version":"1.0.0"}]}`)))
+		require.ErrorContains(t, err, "whitespace")
+
+		_, _, _, err = parseCargoAuditableDepV0(zlibCompress(t, []byte(`{"packages":[{"name":"a","version":"1.0 0"}]}`)))
+		require.ErrorContains(t, err, "whitespace")
 
 		var pkgs strings.Builder
 		pkgs.WriteString(`{"packages":[`)
@@ -303,6 +322,9 @@ func TestParseCargoAuditableDepV0AndFDOErrors(t *testing.T) {
 		require.ErrorContains(t, err, "exceeds")
 
 		_, err = parseFDOPackageNoteJSON([]byte(`{"name":"a\nb"}`))
+		require.ErrorContains(t, err, "control characters")
+
+		_, err = parseFDOPackageNoteJSON([]byte("{\"name\":\"a\u009bb\"}"))
 		require.ErrorContains(t, err, "control characters")
 
 		_, err = parseFDOPackageNoteJSON([]byte(`{"os":"linux"}`))
@@ -440,6 +462,19 @@ func TestInspectBuildInfoRustDepV0FDOAndDriftAcrossFormats(t *testing.T) {
 	bigFDO := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{fdoInSection: make([]byte, maxFDONoteBytes+1)})
 	resBigFDO := extractVariantRustAndFDOMetadata(bytes.NewReader(bigFDO), int64(len(bigFDO)))
 	require.ErrorContains(t, resBigFDO.fdoErr, "exceeds")
+
+	// FDO-only note without Name still populates MainVersion on VariantBuildInfo.
+	fdoVerOnly, err := json.Marshal(FDOPackageMetadata{Type: "deb", Version: "3.4.5"})
+	require.NoError(t, err)
+	verOnlyBin := buildSyntheticRustVariantELF(t, syntheticRustELFOpts{fdoInSection: fdoVerOnly})
+	verOnlyInfo := inspectVariantPayloadBuildInfoReader(
+		format.VariantEntry{Level: "v1", UncompressedSize: int64(len(verOnlyBin))},
+		bytes.NewReader(verOnlyBin),
+	)
+	assert.Empty(t, verOnlyInfo.MainModule)
+	assert.Equal(t, "3.4.5", verOnlyInfo.MainVersion)
+	require.NotNil(t, verOnlyInfo.FDOPackage)
+	assert.Equal(t, "deb", verOnlyInfo.FDOPackage.Type)
 }
 
 type failAtOffsetReader struct {
@@ -494,9 +529,19 @@ func TestRustMetadataBoundedELFEdgeCases(t *testing.T) {
 			{"shstrndx_oob", mut(func(b []byte) { le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], 2) })},
 			{"shstrndx_extended", mut(func(b []byte) { le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], elfExtendedStrndx) })},
 			{"shtable_oob", mut(func(b []byte) { le.PutUint64(b[elf64ShoffOff:elf64ShoffOff+8], 200) })},
-			{"strtab_zero_size", mut(func(b []byte) { le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 0) })},
-			{"strtab_oversize", mut(func(b []byte) { le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], maxELFShstrtabBytes+1) })},
+			{"strtab_wrong_type", mut(func(b []byte) {
+				le.PutUint32(b[128+elf64ShTypeOff:128+elf64ShTypeEnd], uint32(elf.SHT_PROGBITS))
+			})},
+			{"strtab_zero_size", mut(func(b []byte) {
+				le.PutUint32(b[128+elf64ShTypeOff:128+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
+				le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 0)
+			})},
+			{"strtab_oversize", mut(func(b []byte) {
+				le.PutUint32(b[128+elf64ShTypeOff:128+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
+				le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], maxELFShstrtabBytes+1)
+			})},
 			{"strtab_oob", mut(func(b []byte) {
+				le.PutUint32(b[128+elf64ShTypeOff:128+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
 				le.PutUint64(b[128+elf64ShOffOff:128+elf64ShOffOff+8], 240)
 				le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 32)
 			})},
@@ -507,26 +552,45 @@ func TestRustMetadataBoundedELFEdgeCases(t *testing.T) {
 
 		// Read errors on section table and shstrtab.
 		validHdr := mut(func(b []byte) {
+			le.PutUint32(b[128+elf64ShTypeOff:128+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
 			le.PutUint64(b[128+elf64ShOffOff:128+elf64ShOffOff+8], 192)
 			le.PutUint64(b[128+elf64ShSizeOff:128+elf64ShSizeOff+8], 16)
 		})
 		assert.Nil(t, readBoundedNamedSections(failAtOffsetReader{data: validHdr, failOff: 64}, uint64(len(validHdr)), le, depV0SectionName))
 		assert.Nil(t, readBoundedNamedSections(failAtOffsetReader{data: validHdr, failOff: 192}, uint64(len(validHdr)), le, depV0SectionName))
 
-		// nameIdx >= strSize and missing NUL terminator are skipped without error.
+		// nameIdx >= strSize and missing NUL terminator are skipped; duplicate names keep first match.
 		badNames := mut(func(b []byte) {
 			le.PutUint64(b[elf64ShoffOff:elf64ShoffOff+8], 64)
 			le.PutUint16(b[elf64ShnumOff:elf64ShnumOff+2], 3)
 			le.PutUint16(b[elf64ShstrndxOff:elf64ShstrndxOff+2], 2)
-			// Section 0 has nameIdx beyond strSize; section 1 points to non-NUL-terminated bytes.
 			le.PutUint32(b[64:68], 99)
 			le.PutUint32(b[128:132], 0)
+			le.PutUint32(b[192+elf64ShTypeOff:192+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
 			le.PutUint64(b[192+elf64ShOffOff:192+elf64ShOffOff+8], 256-4)
 			le.PutUint64(b[192+elf64ShSizeOff:192+elf64ShSizeOff+8], 4)
 			copy(b[256-4:], "abcd")
 		})
 		found := readBoundedNamedSections(bytes.NewReader(badNames), uint64(len(badNames)), le, depV0SectionName)
 		assert.Empty(t, found)
+
+		dupBuf := make([]byte, 512)
+		le.PutUint64(dupBuf[elf64ShoffOff:elf64ShoffOff+8], 64)
+		le.PutUint16(dupBuf[elf64ShentsizeOff:elf64ShentsizeOff+2], elf64ShdrBytes)
+		le.PutUint16(dupBuf[elf64ShnumOff:elf64ShnumOff+2], 4)
+		le.PutUint16(dupBuf[elf64ShstrndxOff:elf64ShstrndxOff+2], 3)
+		// Section 1 and Section 2 both named ".dep-v0"; first must win.
+		le.PutUint32(dupBuf[128:132], 1)
+		le.PutUint64(dupBuf[128+elf64ShOffOff:128+elf64ShOffOff+8], 384)
+		le.PutUint32(dupBuf[192:196], 1)
+		le.PutUint64(dupBuf[192+elf64ShOffOff:192+elf64ShOffOff+8], 400)
+		le.PutUint32(dupBuf[256+elf64ShTypeOff:256+elf64ShTypeEnd], uint32(elf.SHT_STRTAB))
+		le.PutUint64(dupBuf[256+elf64ShOffOff:256+elf64ShOffOff+8], 320)
+		le.PutUint64(dupBuf[256+elf64ShSizeOff:256+elf64ShSizeOff+8], 16)
+		copy(dupBuf[321:], depV0SectionName+"\x00")
+		dupFound := readBoundedNamedSections(bytes.NewReader(dupBuf), uint64(len(dupBuf)), le, depV0SectionName)
+		require.Contains(t, dupFound, depV0SectionName)
+		assert.Equal(t, uint64(384), dupFound[depV0SectionName].offset)
 	})
 
 	t.Run("extractDepV0_and_FDO_section_and_prog_bounds", func(t *testing.T) {
@@ -563,5 +627,58 @@ func TestRustMetadataBoundedELFEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, found)
 		assert.Nil(t, meta)
+
+		// Corrupt unrelated PT_NOTE, OOB huge PT_NOTE (must not starve budget), and 4-byte FDO note in p_align==8 segment.
+		var goodNote bytes.Buffer
+		appendNoteRecord(&goodNote, fdoNoteOwner, ntFDOPackagingMeta, []byte(`{"type":"rpm","name":"fdo-ok","version":"1.2.3"}`))
+		var corruptSeg bytes.Buffer
+		_ = binary.Write(&corruptSeg, le, uint32(100)) // absurd namesz causes framing error
+		_ = binary.Write(&corruptSeg, le, uint32(0))
+		_ = binary.Write(&corruptSeg, le, uint32(1))
+
+		var combined bytes.Buffer
+		corruptOff := uint64(combined.Len())
+		combined.Write(corruptSeg.Bytes())
+		goodOff := uint64(combined.Len())
+		combined.Write(goodNote.Bytes())
+
+		elfMixed := &elf.File{
+			FileHeader: elf.FileHeader{ByteOrder: le},
+			Progs: []*elf.Prog{
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: corruptOff, Filesz: uint64(corruptSeg.Len()), Align: elfNoteAlign}},
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 0, Filesz: maxVariantTotalNoteBytes + 64, Align: elfNoteAlign}},
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: goodOff, Filesz: uint64(goodNote.Len()), Align: elfNoteAlign8}},
+			},
+		}
+		meta, found, err = extractFDONoteFromProgs(bytes.NewReader(combined.Bytes()), uint64(combined.Len()), elfMixed)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.NotNil(t, meta)
+		assert.Equal(t, "fdo-ok", meta.Name)
+
+		// Oversized in-bounds PT_NOTE exceeds per-segment cap and is skipped safely.
+		elfOversize := &elf.File{
+			FileHeader: elf.FileHeader{ByteOrder: le},
+			Progs: []*elf.Prog{
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 0, Filesz: maxVariantNoteSegmentBytes + 1}},
+			},
+		}
+		meta, found, err = extractFDONoteFromProgs(bytes.NewReader(data), maxVariantNoteSegmentBytes+16, elfOversize)
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Nil(t, meta)
+
+		// Invalid JSON inside a genuine FDO note fails closed immediately without scanning further.
+		var badFDONote bytes.Buffer
+		appendNoteRecord(&badFDONote, fdoNoteOwner, ntFDOPackagingMeta, []byte(`{bad`))
+		elfBadFDO := &elf.File{
+			FileHeader: elf.FileHeader{ByteOrder: le},
+			Progs: []*elf.Prog{
+				{ProgHeader: elf.ProgHeader{Type: elf.PT_NOTE, Off: 0, Filesz: uint64(badFDONote.Len()), Align: elfNoteAlign}},
+			},
+		}
+		_, found, err = extractFDONoteFromProgs(bytes.NewReader(badFDONote.Bytes()), uint64(badFDONote.Len()), elfBadFDO)
+		require.ErrorIs(t, err, errFDONoteInvalid)
+		assert.False(t, found)
 	})
 }

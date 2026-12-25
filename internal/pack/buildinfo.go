@@ -34,10 +34,12 @@ type ModuleDep struct {
 	ReplaceSum  string `json:"replace_sum,omitempty"`
 }
 
-// CrateDep represents a Rust Cargo crate dependency extracted from a stub ELF provenance note.
+// CrateDep represents a Rust Cargo crate dependency extracted from stub provenance or .dep-v0 metadata.
 type CrateDep struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	Source  string `json:"source,omitempty"`
+	Kind    string `json:"kind,omitempty"`
 }
 
 // StubBuildInfo captures provenance metadata for the outer launcher stub ELF.
@@ -521,9 +523,13 @@ func inspectVariantPayloadBuildInfoReader(entry format.VariantEntry, r io.Reader
 		if rustMeta.depRootName != "" {
 			v.MainModule = rustMeta.depRootName
 			v.MainVersion = rustMeta.depRootVer
-		} else if rustMeta.fdo != nil && rustMeta.fdo.Name != "" {
-			v.MainModule = rustMeta.fdo.Name
-			v.MainVersion = rustMeta.fdo.Version
+		} else if rustMeta.fdo != nil {
+			if rustMeta.fdo.Name != "" {
+				v.MainModule = rustMeta.fdo.Name
+			}
+			if rustMeta.fdo.Version != "" {
+				v.MainVersion = rustMeta.fdo.Version
+			}
 		}
 	}
 	return v

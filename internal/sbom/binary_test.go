@@ -230,10 +230,15 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 		BinarySHA256:    digestFor("rustsvc-fat"),
 		Stub:            artifact.Stub,
 		Variants: []VariantInventory{{
-			Level:             "v1",
-			SHA256:            digestFor("rustsvc-v1"),
-			HasRustDeps:       true,
-			RustDeps:          []CrateDep{{Name: "serde", Version: "1.0.219"}, artifact.Stub.RustDeps[0]},
+			Level:       "v1",
+			SHA256:      digestFor("rustsvc-v1"),
+			HasRustDeps: true,
+			MainVersion: "(devel)",
+			RustDeps: []CrateDep{
+				{Name: "serde", Version: "1.0.219", Source: "registry", Kind: "runtime"},
+				{Name: "local-lib", Version: "0.1.0", Source: "local", Kind: "runtime"},
+				artifact.Stub.RustDeps[0],
+			},
 			FDOPackageType:    "deb",
 			FDOPackageName:    "rustsvc",
 			FDOPackageVersion: "2.1.0",
@@ -250,9 +255,33 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 	} {
 		out, genErr := tc.gen(rustArtifact, meta)
 		require.NoError(t, genErr, tc.name)
-		assert.Contains(t, string(out), "pkg:cargo/serde@1.0.219", tc.name)
-		assert.Contains(t, string(out), "microfat:fdo_package_name", tc.name)
-		assert.Contains(t, string(out), "2.1.0", tc.name)
+		outStr := string(out)
+		assert.Contains(t, outStr, "pkg:cargo/serde@1.0.219", tc.name)
+		assert.NotContains(t, outStr, "pkg:cargo/local-lib@", tc.name)
+		assert.Contains(t, outStr, "local-workspace", tc.name)
+		assert.Contains(t, outStr, "not available in Rust binary provenance", tc.name)
+		assert.Contains(t, outStr, "microfat:fdo_package_name", tc.name)
+		assert.Contains(t, outStr, "2.1.0", tc.name)
+		if tc.name == "cdx17" {
+			rustCat, readErr := ReadCycloneDX(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, "2.1.0", rustCat.Components["variant-v1"].Version)
+			assert.Equal(t, "pkg:generic/rustsvc-variant-v1@2.1.0", rustCat.Components["variant-v1"].PackageURL)
+			var sawLocalCrate bool
+			for _, comp := range rustCat.Components {
+				if comp.Name == "local-lib" {
+					sawLocalCrate = true
+					assert.Empty(t, comp.PackageURL)
+					require.NotNil(t, comp.Supplier)
+					assert.Equal(t, "local-workspace", comp.Supplier.Name)
+					props, pErr := Properties(comp)
+					require.NoError(t, pErr)
+					assert.Equal(t, "local", props["microfat:crate_source"])
+					assert.Equal(t, "runtime", props["microfat:crate_kind"])
+				}
+			}
+			assert.True(t, sawLocalCrate)
+		}
 	}
 
 	spdxBytes1, err := GenerateBinarySPDX(artifact, meta)
