@@ -29,11 +29,12 @@ func newSbomCmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:          "sbom <binary> [--format cyclonedx-json|spdx-json] [-o <path|->]",
-		Short:        "Generate a standalone CycloneDX 1.7 or SPDX 3.0.1 SBOM from a fat binary",
+		Use:          "sbom <binary> [--format cyclonedx-json|cyclonedx-1.6-json|spdx-json|spdx-2.3-json] [-o <path|->]",
+		Short:        "Generate a standalone CycloneDX or SPDX SBOM from a fat binary",
 		SilenceUsage: true,
-		Long: `Generate a self-validated CycloneDX 1.7 or SPDX 3.0.1 JSON-LD SBOM combining outer
-Rust/Go launcher stub provenance and embedded Go variant buildinfo without external Node/cdxgen tools.
+		Long: `Generate a self-validated CycloneDX 1.7 (default) or SPDX 3.0.1 JSON-LD SBOM, or an
+opt-in CycloneDX 1.6 / SPDX 2.3 JSON compatibility export, combining outer Rust/Go launcher stub
+provenance and embedded Go variant buildinfo without external Node/cdxgen tools.
 Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifiers.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -129,7 +130,7 @@ Set SOURCE_DATE_EPOCH for reproducible SBOM generation timestamps and identifier
 	}
 
 	cmd.Flags().StringVarP(&rawFormat, "format", "f", sbom.FormatCycloneDX,
-		"SBOM output format: cyclonedx-json or spdx-json")
+		"SBOM output format: cyclonedx-json (1.7), cyclonedx-1.6-json, spdx-json (3.0.1), or spdx-2.3-json")
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "-",
 		"Destination file path or '-' for stdout")
 	cmd.Flags().StringVar(&supplierName, "supplier", "",
@@ -161,10 +162,17 @@ func renderBinarySBOM(formatName string, artifact sbom.BinaryArtifact, meta sbom
 		payload []byte
 		err     error
 	)
-	if formatName == sbom.FormatSPDX {
-		payload, err = sbom.GenerateBinarySPDX(artifact, meta)
-	} else {
+	switch formatName {
+	case sbom.FormatCycloneDX:
 		payload, err = sbom.GenerateBinaryCycloneDX(artifact, meta)
+	case sbom.FormatCycloneDX16:
+		payload, err = sbom.GenerateBinaryCycloneDX16(artifact, meta)
+	case sbom.FormatSPDX:
+		payload, err = sbom.GenerateBinarySPDX(artifact, meta)
+	case sbom.FormatSPDX23:
+		payload, err = sbom.GenerateBinarySPDX23(artifact, meta)
+	default:
+		return nil, fmt.Errorf("unsupported SBOM format %q", formatName)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("generating %s SBOM: %w", formatName, err)
@@ -179,11 +187,15 @@ func normalizeSBOMFormat(raw string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case sbom.FormatCycloneDX, "cyclonedx":
 		return sbom.FormatCycloneDX, nil
+	case sbom.FormatCycloneDX16, "cyclonedx-1.6":
+		return sbom.FormatCycloneDX16, nil
 	case sbom.FormatSPDX, "spdx":
 		return sbom.FormatSPDX, nil
+	case sbom.FormatSPDX23, "spdx-2.3":
+		return sbom.FormatSPDX23, nil
 	default:
-		return "", fmt.Errorf("unsupported SBOM format %q (expected %s or %s)",
-			raw, sbom.FormatCycloneDX, sbom.FormatSPDX)
+		return "", fmt.Errorf("unsupported SBOM format %q (expected %s, %s, %s, or %s)",
+			raw, sbom.FormatCycloneDX, sbom.FormatCycloneDX16, sbom.FormatSPDX, sbom.FormatSPDX23)
 	}
 }
 
