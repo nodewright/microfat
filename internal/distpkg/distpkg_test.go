@@ -322,6 +322,8 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	require.Error(t, err)
 	badTimeSpec := spec
 	badTimeSpec.CreatedUnix = 1 << 40
+	_, err = BuildDeb(badTimeSpec, archAMD64, archBytes)
+	require.ErrorContains(t, err, "control.tar.gz")
 	_, err = BuildRPM(badTimeSpec, archAMD64, archBytes)
 	require.ErrorContains(t, err, "uint32")
 
@@ -358,6 +360,20 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	require.ErrorIs(t, buildDeterministicTarGzTo(&failingWriter{failAt: 2, err: errBoom}, modTime, func(tw *tar.Writer) error {
 		return writeTarReg(tw, "microfat", incompressible, executableMode, modTime)
 	}), errBoom)
+	require.Error(t, buildDeterministicTarGzTo(io.Discard, modTime, func(tw *tar.Writer) error {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "short",
+			Typeflag: tar.TypeReg,
+			Mode:     executableMode,
+			Size:     10,
+			ModTime:  modTime,
+			Format:   tar.FormatUSTAR,
+		}); err != nil {
+			return err
+		}
+		_, err := tw.Write([]byte("short"))
+		return err
+	}))
 	require.ErrorIs(t, gzipDeterministicTo(&failingWriter{failAt: 1, err: errBoom}, incompressible, modTime), errBoom)
 	require.ErrorIs(t, gzipDeterministicTo(&failingWriter{failAt: 2, err: errBoom}, bytes.Repeat([]byte("x"), 1024), modTime), errBoom)
 }
