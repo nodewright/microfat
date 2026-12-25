@@ -298,6 +298,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return nil, fmt.Errorf("creating eval temp dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }()
+	// #nosec G302 -- owner-only 0o700 temporary directory
 	if err := os.Chmod(tmpDir, evalTempDirMod); err != nil {
 		return nil, fmt.Errorf("securing eval temp dir: %w", err)
 	}
