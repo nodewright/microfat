@@ -1246,6 +1246,42 @@ Whenever the launcher stub executes a payload variant, it exports runtime metada
 | `MICROFAT_CGROUP_GOGC_SKIPPED_REASON` | `string` | `live_heap_missing` | Reason automatic `GOGC` tuning was skipped when `GOGC` is unset in the parent environment. |
 | `MICROFAT_CGROUP_GC_PROFILE` | `string` | `latency_critical` | Active GC workload profile name. |
 
+### `microfat eval`
+
+Run a single-command ROI evaluation comparing supplied or auto-discovered Linux ELF microarchitecture variants across Format v2, Format v3, and Format v3 `--prune-redundant` containers inside a private temporary directory. Reports bundle size, block deduplication, pruned tier aliases, cold `memfd` / warm `cache` startup latency, and optional `--bench-cmd` workload throughput without executing variants above the host CPU tier.
+
+```bash
+# Auto-discover variants and report size + startup latency
+microfat eval --variant-dir dist --startup-args --version
+
+# Measure size and Format v3 pruning only (safe for cross-arch CI runners)
+microfat eval --arch arm64 -v v8.0=dist/app_v80 -v v8.2=dist/app_v82 --skip-exec --json
+
+# Include a custom workload throughput command ({bin} substituted without a shell)
+microfat eval -v v1=dist/app_v1 -v v3=dist/app_v3 -v v4=dist/app_v4 \
+  --bench-cmd "{bin} bench --iters 1000" --bench-runs 3
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (mutually exclusive with `--variant-dir`). |
+| `--variant-dir` | *(none)* | `string` | `""` | Auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0`. |
+| `--arch` | *(none)* | `string` | *(host arch)* | Target architecture (`amd64` or `arm64`). |
+| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations. |
+| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted). |
+| `--stub-profile` | *(none)* | `string` | `""` | Launcher stub profile: `minimal` (default) or `full`. |
+| `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
+| `--compression` | *(none)* | `string` | `""` | Compression algorithm: `lz4`, `zstd`, `none`. |
+| `--compression-level` | *(none)* | `string` | `""` | Compression level override. |
+| `--startup-args` | *(none)* | `stringArray` | `[]` | Arguments passed to each binary during startup latency probes. |
+| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`). |
+| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell). |
+| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`). |
+| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs. |
+| `--skip-exec` | *(none)* | `bool` | `false` | Measure container sizes and deduplication only without executing binaries. |
+| `--json` | *(none)* | `bool` | `false` | Emit pure JSON report to stdout (progress logs route to stderr). |
+
 ### `microfat benchmark`
 
 Run the built-in baseline benchmark harness or the paired Fortio server experiment suite (`run`, `verify`, `report`, `compare`, `qualify`, `calibrate`, `gate`).
