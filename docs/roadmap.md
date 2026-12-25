@@ -1,5 +1,18 @@
 # Production roadmap
 
+Updated 2026-12-26 (v0.7.0 promotion & v0.8.0 language expansion): Promoted enterprise hardening
+and ecosystem distribution tracks ([#815](https://github.com/nodewright/microfat/issues/815),
+[#816](https://github.com/nodewright/microfat/issues/816),
+[#817](https://github.com/nodewright/microfat/issues/817),
+[#818](https://github.com/nodewright/microfat/issues/818)) into active
+[Milestone `v0.7.0`](https://github.com/nodewright/microfat/milestone/19) Wave 4 alongside open PRs
+`#841`–`#849`, and refocused
+[Milestone `v0.8.0`](https://github.com/nodewright/microfat/milestone/20) on **Official Zig, C, C++,
+Fortran, Odin, and Nim Support** ([#850](https://github.com/nodewright/microfat/issues/850),
+[#851](https://github.com/nodewright/microfat/issues/851),
+[#852](https://github.com/nodewright/microfat/issues/852),
+[#853](https://github.com/nodewright/microfat/issues/853),
+[#854](https://github.com/nodewright/microfat/issues/854)).
 Updated 2026-12-21 (roadmap split): Split the former 14-item `v0.7.0` backlog into active
 [Milestone `v0.7.0`](https://github.com/nodewright/microfat/milestone/19) (runtime/cache hardening,
 first-class Rust/`exec` ELF packaging, and CLI onboarding:
@@ -155,10 +168,10 @@ flowchart LR
     opt-in Format v3 retained, Go 1.27.5`"]
     v060 --> v070["`v0.7.0 (Active · Milestone #19)
     fs-verity, cache gc, CleanChildEnv, --microfat:verify,
-    Rust/exec ELFs, SBOM compat, #734 & microfat eval`"]
+    Rust/exec ELFs, SBOM compat, #734, eval, #815–#818`"]
     v070 --> v080["`v0.8.0 (Planned · Milestone #20)
-    GOFIPS140, fuzzing, DISA STIG, OpenSSF/SLSA L3,
-    microfat-action, OCI image, APT/RPM/Nix/AUR`"]
+    Official Zig, C, C++, Fortran,
+    Odin & Nim Support (#850–#854)`"]
     v080 --> v100["`v1.0.0 (GA Stability)
     Wire v2/v3, CLI/API freeze &
     supported release lifecycle`"]
@@ -178,8 +191,8 @@ flowchart LR
 | [v0.5.0](releases/v0.5.0.md) | Shipped | Native Rust stubs (`minimal` default + `full`), opt-in Format v3 coexistence, mandatory formal proofs, and supply-chain compliance | Dedicated-hardware certification and uncommitted research formats |
 | [v0.5.1](releases/v0.5.1.md) | Shipped | Security hardening, post-`v0.5.0` Rust stub/cgroup/cache/CLI fixes, formal-model sync, CI/tap hardening, and two directly overlapping Go perf wins (`#701`, `#702`) | Stub/packer performance rewrites (`v0.6.0`), `fs-verity`, and new format changes |
 | [v0.6.0](releases/v0.6.0.md) | Shipped | Format v3 decode/pack performance wave (`MappedWritableFile`, AVX2 `FastSha256`, ceil workers, streaming `packV3`, `--prune-redundant`, `--v3-chunk-size`), `zrip-decode` `0.8.25` (`Cargo.lock` `0.8.27`), CLI/prewarm/update I/O elimination, CI sharding, correctness fixes, Go `1.27.5`, and `#746` `ADR-0014` re-qualification (`opt-in` Format v3 retained) | Enterprise STIG/FIPS lanes, Rust ELF packaging (`v0.7.0`), macOS portability, and Format v4 research (`v4lab`) |
-| [v0.7.0](https://github.com/nodewright/microfat/milestone/19) | Active | Runtime/Cache hardening (`#810` `fs-verity`, `#729` cache GC, `#728` `CleanChildEnv`, `#733` `--microfat:verify`), first-class Rust/`exec` ELF packaging (`#811` `GNU_PROPERTY`/Cargo/`exec`, `#812` `cargo-auditable`/FDO `.note.package`, `#813` `microfat-runtimeinfo`), standalone SBOM compat (`#730`), and CLI onboarding (`#734` `--variant-dir --verify`, `#814` `microfat eval`) | `v0.8.0` enterprise STIG/FIPS/distro channels, Format v4 (`v4lab`), and dedicated-hardware certification |
-| [v0.8.0](https://github.com/nodewright/microfat/milestone/20) | Planned | Regulated enterprise hardening (`#815` `GOFIPS140`, extended continuous fuzzing, DISA STIG; `#816` OpenSSF Best Practices Passing badge & SLSA Build L3 builder evaluation) and ecosystem distribution (`#817` `nodewright/microfat-action`, signed `ghcr.io/nodewright/microfat` OCI image, distroless/K8s guides & case studies; `#818` deterministic APT/RPM/Nix/AUR packages) | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
+| [v0.7.0](https://github.com/nodewright/microfat/milestone/19) | Active | Runtime/Cache hardening (`#810` `fs-verity`, `#729` cache GC, `#728` `CleanChildEnv`, `#733` `--microfat:verify`), first-class Rust/`exec` ELF packaging (`#811` `GNU_PROPERTY`/Cargo/`exec`, `#812` `cargo-auditable`/FDO `.note.package`, `#813` `microfat-runtimeinfo`), standalone SBOM compat (`#730`), CLI onboarding (`#734` `--variant-dir --verify`, `#814` `microfat eval`), enterprise hardening (`#815` `GOFIPS140`/fuzzing/STIG, `#816` `ADR-0018`), and ecosystem distribution (`#817` actions/OCI/recipes, `#818` APT/RPM/Nix/AUR) | `v0.8.0` Zig/C/C++/Fortran/Odin/Nim toolchains, Format v4 (`v4lab`), and dedicated-hardware certification |
+| [v0.8.0](https://github.com/nodewright/microfat/milestone/20) | Planned | Official Zig, C, C++, Fortran, Odin, and Nim support (`#850` Zig driver, `#851` C/C++/Fortran `cc` driver & ABI auditing, `#854` Odin driver & Nim integration, `#852` `microfat_runtimeinfo.h` & Zig module, `#853` ELF provenance, SBOM enrichment, tutorials & native qualification benchmarks) | Format v4 (`v4lab`), fleet policy/tuner UIs, and dedicated-hardware certification |
 | [v1.0.0](https://github.com/users/nodewright/projects/1) | Horizon | GA stability freeze for Format v2/v3 wire specs, CLI/JSON/exit-code and `runtimeinfo`/`runtimeinit` APIs, plus supported release-branch maintenance (following `v0.7.0` and `v0.8.0`; unblocked by additive Format v4 if still in `v4lab`) | Uncommitted `Future / Demand-Driven` proposals and non-blocking Format v4 research |
 
 Urgent, independently validated corrections can ship earlier in the patch stream. A tooling
@@ -448,21 +461,22 @@ and delivers low-friction CLI onboarding ahead of the `v1.0.0` API freeze:
 | Wave 1 | Core runtime, cache & stub surface | [#810](https://github.com/nodewright/microfat/issues/810) Linux `fs-verity` (`FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`) O(1) warm-cache verification with `tmpfs`/`overlayfs` fallback; [#729](https://github.com/nodewright/microfat/issues/729) bounded `microfat cache status/gc` & shared-cache-safe `--prune` (with `.exec-*.tmp` `mtime` grace protection); [#728](https://github.com/nodewright/microfat/issues/728) `runtimeinfo.CleanChildEnv` & opt-in `MICROFAT_EXPORT_META=0` (in cross-language parity with `is_microfat_internal_env`); [#733](https://github.com/nodewright/microfat/issues/733) read-only `--microfat:verify [--all] [--json]` in `microfat-stub-full`; [#822](https://github.com/nodewright/microfat/issues/822) OpenSSF OSPS Baseline-1 badge (`24/24` controls on [bestpractices.dev/projects/18488](https://www.bestpractices.dev/projects/18488)) |
 | Wave 2 | First-class Rust/`exec` ELF & SBOM | [#811](https://github.com/nodewright/microfat/issues/811) fail-closed x86-64 `NT_GNU_PROPERTY_TYPE_0` tier validation, ARM64 target mapping, `$ORIGIN` RPATH warnings, `toolchain: cargo`, and optional generic `toolchain: exec` manifest hooks; [#812](https://github.com/nodewright/microfat/issues/812) bounded `cargo-auditable` `.dep-v0` & FDO `.note.package` extraction in `inspect`/`microfat sbom`; [#730](https://github.com/nodewright/microfat/issues/730) opt-in CycloneDX `1.6` / SPDX `2.3` export strictly on standalone `microfat sbom` (retaining CDX `1.7` + SPDX `3.0.1` for release SBOMs); [#813](https://github.com/nodewright/microfat/issues/813) non-Go autotune boundary & lightweight Rust `microfat-runtimeinfo` crate |
 | Wave 3 | CLI pack & onboarding | [#734](https://github.com/nodewright/microfat/issues/734) tool-agnostic `microfat pack --variant-dir <dir> --verify` (re-scoped cleanly away from single-pass OSS GoReleaser `artifacts.json` hook coupling); [#814](https://github.com/nodewright/microfat/issues/814) 60-second self-serve `microfat eval` ROI command (pragmatic slice of [#95](https://github.com/nodewright/microfat/issues/95)) |
+| Wave 4 | Enterprise hardening & ecosystem distribution *(promoted from `v0.8.0`)* | [#815](https://github.com/nodewright/microfat/issues/815) scheduled `GOFIPS140` / `GODEBUG=fips140=only` CI compatibility lane with explicit module boundary documentation, scheduled extended continuous fuzzing beyond `2s` PR smoke checks, and DISA STIG host compatibility matrix; [#816](https://github.com/nodewright/microfat/issues/816) isolated reusable builder evaluation for migrating from SLSA v1.0 Build L2 to **SLSA Build L3** (`ADR-0018`, deferred through pre-`v1.0.0`); [#817](https://github.com/nodewright/microfat/issues/817) official pinned `nodewright/microfat-action` (`setup-microfat` + `pack`), Cosign/SLSA-signed multi-arch OCI builder image (`ghcr.io/nodewright/microfat`), turnkey `FROM scratch` / distroless / Kubernetes recipes, and case-study playbooks on the Hugo docs portal; [#818](https://github.com/nodewright/microfat/issues/818) deterministic APT (`.deb`), RPM (`.rpm`/`.spec`), Nix flake, and AUR packages derived strictly from signed immutable release archives and checksums |
 | Wave 5 | Release & acceptance | Release notes, native Go/Rust/`exec` qualification matrices & `fs-verity` benchmarks, signed draft release, immutable publication, and public acceptance (Project #1 draft) |
 
-## v0.8.0: enterprise hardening & ecosystem distribution
+## v0.8.0: official Zig, C, C++, Fortran, Odin & Nim support
 
 [Milestone `v0.8.0`](https://github.com/nodewright/microfat/milestone/20) ·
 `Horizon: v0.8.0` on [GitHub Project #1](https://github.com/users/nodewright/projects/1)
 
-`v0.8.0` expands `v0.5.0`–`v0.7.0`'s compliance baseline
-([Security Standards Compliance Matrix](security-standards-compliance.md)) to regulated enterprise
-environments and external ecosystem distribution channels:
+`v0.8.0` extends `microfat`'s first-class compiler drivers, ABI auditing, lightweight runtime
+libraries, provenance/SBOM extraction, and native qualification benchmarks beyond Go and Rust to
+**Zig**, **C**, **C++**, **Fortran**, **Odin**, and **Nim**:
 
 | Wave | Focus | Issues / Scope |
 | --- | --- | --- |
-| Wave 1 | Enterprise hardening & supply-chain assurance | [#815](https://github.com/nodewright/microfat/issues/815) scheduled `GOFIPS140` / `GODEBUG=fips140=only` CI compatibility lane with explicit module boundary documentation, scheduled extended continuous fuzzing beyond `2s` PR smoke checks, and DISA STIG host qualification (SELinux enforcing, `fapolicyd`, IMA/EVM, kernel FIPS mode); [#816](https://github.com/nodewright/microfat/issues/816) isolated reusable builder evaluation for migrating from SLSA v1.0 Build L2 to **SLSA Build L3** *(OpenSSF Passing badge complete at [bestpractices.dev/projects/18488](https://www.bestpractices.dev/projects/18488))* |
-| Wave 2 | Ecosystem distribution & deployment | [#817](https://github.com/nodewright/microfat/issues/817) official pinned `nodewright/microfat-action` (`setup-microfat` + `pack`), Cosign/SLSA-signed multi-arch OCI builder image (`ghcr.io/nodewright/microfat`), turnkey `FROM scratch` / distroless / Kubernetes (`readOnlyRootFilesystem: true`, `emptyDir` cache) recipes, and real-world case-study benchmarks on the Hugo docs portal; [#818](https://github.com/nodewright/microfat/issues/818) deterministic APT (`.deb`), RPM (`.rpm`), Nix flake, and AUR packages derived strictly from signed immutable release archives and checksums |
+| Wave 1 | Native toolchain drivers & ABI auditing | [#850](https://github.com/nodewright/microfat/issues/850) official Zig toolchain driver (`toolchain: zig`), canonical CPU/feature mapping, and manifest integration; [#851](https://github.com/nodewright/microfat/issues/851) official C, C++, and Fortran toolchain support (`toolchain: cc`, CMake/Meson helpers), canonical GCC/LLVM `-march` mapping, and C++/Fortran ABI auditing; [#854](https://github.com/nodewright/microfat/issues/854) official Odin toolchain driver (`toolchain: odin`), canonical microarch mapping, and Nim C/C++ build integration |
+| Wave 2 | Runtime libraries, provenance, SBOM & qualification | [#852](https://github.com/nodewright/microfat/issues/852) zero-dependency C/C++ header-only `microfat_runtimeinfo.h` and Zig `microfat_runtimeinfo` module; [#853](https://github.com/nodewright/microfat/issues/853) Zig, C, C++, Fortran, Odin, and Nim ELF provenance extraction, SBOM enrichment, tutorials, and native qualification benchmarks |
 
 ## v1.0.0: GA stability & supported lifecycle
 
