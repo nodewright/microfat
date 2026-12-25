@@ -138,6 +138,10 @@ enableRobotsTXT = true
     target = "content/benchmarks/v060-paired-results.md"
 
   [[module.mounts]]
+    source = "../docs/benchmarks/workload-case-studies.md"
+    target = "content/benchmarks/workload-case-studies.md"
+
+  [[module.mounts]]
     source = "../docs/benchmarks/methodology.md"
     target = "content/benchmarks/methodology.md"
 

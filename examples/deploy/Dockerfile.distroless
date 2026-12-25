@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Turnkey distroless deployment recipe with optional node-cache prewarming.
+FROM ghcr.io/nodewright/microfat:latest AS microfat
+
+FROM golang:1.27 AS builder
+WORKDIR /src
+COPY --from=microfat /usr/local/bin/microfat /usr/local/bin/microfat-stub-minimal /usr/local/bin/microfat-stub /usr/local/bin/
+COPY . .
+
+ARG APP_PKG=./cmd/app
+ARG SOURCE_DATE_EPOCH=0
+RUN mkdir -p /out /cache && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -o /out/app-v1 "${APP_PKG}" && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -buildvcs=false -o /out/app-v3 "${APP_PKG}" && \
+    SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" microfat pack \
+      --name app \
+      --format-version 3 \
+      --prune-redundant \
+      --verify \
+      -v v1=/out/app-v1 \
+      -v v3=/out/app-v3 \
+      -o /out/app && \
+    microfat prewarm --all --cache-dir /cache /out/app
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=builder --chmod=0555 /out/app /usr/local/bin/app
+COPY --from=builder --chown=65532:65532 /cache /var/cache/microfat
+USER 65532:65532
+ENV MICROFAT_CACHE_DIR=/var/cache/microfat
+ENTRYPOINT ["/usr/local/bin/app"]
