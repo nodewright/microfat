@@ -59,29 +59,36 @@ type StubBuildInfo struct {
 	RustDeps     []CrateDep        `json:"rust_deps,omitempty"`
 }
 
-// VariantBuildInfo captures Go buildinfo provenance extracted from a verified embedded variant payload.
+// VariantBuildInfo captures Go buildinfo, cargo-auditable Rust crate deps, and FDO packaging metadata
+// extracted from a verified embedded variant payload.
 type VariantBuildInfo struct {
-	Level            string            `json:"level"`
-	SHA256           string            `json:"sha256"`
-	UncompressedSize int64             `json:"uncompressed_size"`
-	HasBuildInfo     bool              `json:"has_buildinfo"`
-	BuildInfoError   string            `json:"buildinfo_error,omitempty"`
-	GoVersion        string            `json:"go_version,omitempty"`
-	MainPath         string            `json:"main_path,omitempty"`
-	MainModule       string            `json:"main_module,omitempty"`
-	MainVersion      string            `json:"main_version,omitempty"`
-	GOOS             string            `json:"goos,omitempty"`
-	GOARCH           string            `json:"goarch,omitempty"`
-	GOAMD64          string            `json:"goamd64,omitempty"`
-	GOARM64          string            `json:"goarm64,omitempty"`
-	Settings         map[string]string `json:"settings,omitempty"`
-	Deps             []ModuleDep       `json:"deps,omitempty"`
+	Level            string              `json:"level"`
+	SHA256           string              `json:"sha256"`
+	UncompressedSize int64               `json:"uncompressed_size"`
+	HasBuildInfo     bool                `json:"has_buildinfo"`
+	BuildInfoError   string              `json:"buildinfo_error,omitempty"`
+	GoVersion        string              `json:"go_version,omitempty"`
+	MainPath         string              `json:"main_path,omitempty"`
+	MainModule       string              `json:"main_module,omitempty"`
+	MainVersion      string              `json:"main_version,omitempty"`
+	GOOS             string              `json:"goos,omitempty"`
+	GOARCH           string              `json:"goarch,omitempty"`
+	GOAMD64          string              `json:"goamd64,omitempty"`
+	GOARM64          string              `json:"goarm64,omitempty"`
+	Settings         map[string]string   `json:"settings,omitempty"`
+	Deps             []ModuleDep         `json:"deps,omitempty"`
+	HasRustDeps      bool                `json:"has_rust_deps,omitempty"`
+	RustDeps         []CrateDep          `json:"rust_deps,omitempty"`
+	RustDepsError    string              `json:"rust_deps_error,omitempty"`
+	FDOPackage       *FDOPackageMetadata `json:"fdo_package,omitempty"`
+	FDOPackageError  string              `json:"fdo_package_error,omitempty"`
 }
 
-// DependencyDrift reports a Go dependency whose resolved coordinate differs across embedded Go variants.
+// DependencyDrift reports a Go module or Cargo crate whose resolved coordinate differs across variants.
 type DependencyDrift struct {
-	Path     string            `json:"path"`
-	Variants map[string]string `json:"variants"`
+	Path      string            `json:"path"`
+	Ecosystem string            `json:"ecosystem,omitempty"`
+	Variants  map[string]string `json:"variants"`
 }
 
 // BinaryBuildInfo summarizes outer launcher provenance and per-variant Go buildinfo for a fat binary.
@@ -284,6 +291,13 @@ func cloneVariantBuildInfo(src VariantBuildInfo, level, sha256Hex string) Varian
 	if src.Deps != nil {
 		dst.Deps = slices.Clone(src.Deps)
 	}
+	if src.RustDeps != nil {
+		dst.RustDeps = slices.Clone(src.RustDeps)
+	}
+	if src.FDOPackage != nil {
+		fdoCopy := *src.FDOPackage
+		dst.FDOPackage = &fdoCopy
+	}
 	return dst
 }
 
@@ -478,21 +492,40 @@ func inspectVariantPayloadBuildInfoReader(entry format.VariantEntry, r io.Reader
 	bi, err := format.ReadBuildInfoBounded(r)
 	if err != nil {
 		v.BuildInfoError = err.Error()
-		return v
+	} else {
+		settings := settingsFromBuildInfo(bi)
+		v.HasBuildInfo = true
+		v.GoVersion = bi.GoVersion
+		v.MainPath = bi.Path
+		v.MainModule = bi.Main.Path
+		v.MainVersion = bi.Main.Version
+		v.GOOS = settings["GOOS"]
+		v.GOARCH = settings["GOARCH"]
+		v.GOAMD64 = settings["GOAMD64"]
+		v.GOARM64 = settings["GOARM64"]
+		v.Settings = settings
+		v.Deps = moduleDepsFromBuildInfo(bi)
 	}
 
-	settings := settingsFromBuildInfo(bi)
-	v.HasBuildInfo = true
-	v.GoVersion = bi.GoVersion
-	v.MainPath = bi.Path
-	v.MainModule = bi.Main.Path
-	v.MainVersion = bi.Main.Version
-	v.GOOS = settings["GOOS"]
-	v.GOARCH = settings["GOARCH"]
-	v.GOAMD64 = settings["GOAMD64"]
-	v.GOARM64 = settings["GOARM64"]
-	v.Settings = settings
-	v.Deps = moduleDepsFromBuildInfo(bi)
+	rustMeta := extractVariantRustAndFDOMetadata(r, entry.UncompressedSize)
+	v.HasRustDeps = rustMeta.hasRustDeps
+	v.RustDeps = rustMeta.rustDeps
+	if rustMeta.rustErr != nil {
+		v.RustDepsError = rustMeta.rustErr.Error()
+	}
+	v.FDOPackage = rustMeta.fdo
+	if rustMeta.fdoErr != nil {
+		v.FDOPackageError = rustMeta.fdoErr.Error()
+	}
+	if !v.HasBuildInfo {
+		if rustMeta.depRootName != "" {
+			v.MainModule = rustMeta.depRootName
+			v.MainVersion = rustMeta.depRootVer
+		} else if rustMeta.fdo != nil && rustMeta.fdo.Name != "" {
+			v.MainModule = rustMeta.fdo.Name
+			v.MainVersion = rustMeta.fdo.Version
+		}
+	}
 	return v
 }
 
@@ -558,27 +591,86 @@ func computeDependencyDrift(variants []VariantBuildInfo) []DependencyDrift {
 	}
 
 	const minGoVariantsForDrift = 2
-	if len(goVariants) < minGoVariantsForDrift {
+	var drift []DependencyDrift
+	if len(goVariants) >= minGoVariantsForDrift {
+		paths := make([]string, 0, len(allPaths))
+		for p := range allPaths {
+			paths = append(paths, p)
+		}
+		slices.Sort(paths)
+
+		for _, p := range paths {
+			perVariant := make(map[string]string, len(goVariants))
+			first := ""
+			differs := false
+			for i, gv := range goVariants {
+				coord, ok := gv.deps[p]
+				if !ok {
+					coord = absentModuleCoordinate
+				}
+				perVariant[gv.level] = coord
+				if i == 0 {
+					first = coord
+				} else if coord != first {
+					differs = true
+				}
+			}
+			if differs {
+				drift = append(drift, DependencyDrift{
+					Path:     p,
+					Variants: perVariant,
+				})
+			}
+		}
+	}
+	return append(drift, computeCargoDependencyDrift(variants)...)
+}
+
+func computeCargoDependencyDrift(variants []VariantBuildInfo) []DependencyDrift {
+	type indexedCrates struct {
+		level  string
+		crates map[string]string
+	}
+	var rustVariants []indexedCrates
+	allNames := make(map[string]struct{})
+	for _, v := range variants {
+		if !v.HasRustDeps {
+			continue
+		}
+		grouped := make(map[string][]string, len(v.RustDeps))
+		for _, c := range v.RustDeps {
+			grouped[c.Name] = append(grouped[c.Name], c.Version)
+			allNames[c.Name] = struct{}{}
+		}
+		resolved := make(map[string]string, len(grouped))
+		for name, vers := range grouped {
+			slices.Sort(vers)
+			resolved[name] = strings.Join(slices.Compact(vers), ",")
+		}
+		rustVariants = append(rustVariants, indexedCrates{level: v.Level, crates: resolved})
+	}
+	const minRustVariantsForDrift = 2
+	if len(rustVariants) < minRustVariantsForDrift {
 		return nil
 	}
 
-	paths := make([]string, 0, len(allPaths))
-	for p := range allPaths {
-		paths = append(paths, p)
+	names := make([]string, 0, len(allNames))
+	for name := range allNames {
+		names = append(names, name)
 	}
-	slices.Sort(paths)
+	slices.Sort(names)
 
 	var drift []DependencyDrift
-	for _, p := range paths {
-		perVariant := make(map[string]string, len(goVariants))
+	for _, name := range names {
+		perVariant := make(map[string]string, len(rustVariants))
 		first := ""
 		differs := false
-		for i, gv := range goVariants {
-			coord, ok := gv.deps[p]
+		for i, rv := range rustVariants {
+			coord, ok := rv.crates[name]
 			if !ok {
 				coord = absentModuleCoordinate
 			}
-			perVariant[gv.level] = coord
+			perVariant[rv.level] = coord
 			if i == 0 {
 				first = coord
 			} else if coord != first {
@@ -587,8 +679,9 @@ func computeDependencyDrift(variants []VariantBuildInfo) []DependencyDrift {
 		}
 		if differs {
 			drift = append(drift, DependencyDrift{
-				Path:     p,
-				Variants: perVariant,
+				Path:      "pkg:cargo/" + name,
+				Ecosystem: "cargo",
+				Variants:  perVariant,
 			})
 		}
 	}

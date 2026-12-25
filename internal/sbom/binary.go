@@ -67,22 +67,27 @@ type StubInventory struct {
 	RustDeps     []CrateDep
 }
 
-// VariantInventory captures embedded payload metadata and Go buildinfo for a variant tier.
+// VariantInventory captures embedded payload metadata, Go buildinfo, Rust crate deps, and FDO packaging notes.
 type VariantInventory struct {
-	Level            string
-	SHA256           string
-	UncompressedSize int64
-	HasBuildInfo     bool
-	GoVersion        string
-	MainPath         string
-	MainModule       string
-	MainVersion      string
-	GOOS             string
-	GOARCH           string
-	GOAMD64          string
-	GOARM64          string
-	Settings         map[string]string
-	Deps             []ModuleDep
+	Level             string
+	SHA256            string
+	UncompressedSize  int64
+	HasBuildInfo      bool
+	GoVersion         string
+	MainPath          string
+	MainModule        string
+	MainVersion       string
+	GOOS              string
+	GOARCH            string
+	GOAMD64           string
+	GOARM64           string
+	Settings          map[string]string
+	Deps              []ModuleDep
+	HasRustDeps       bool
+	RustDeps          []CrateDep
+	FDOPackageType    string
+	FDOPackageName    string
+	FDOPackageVersion string
 }
 
 // BinaryArtifact supplies all verified inputs needed to emit a standalone fat-binary SBOM.
@@ -328,12 +333,19 @@ func isLowerSHA256Hex(s string) bool {
 func inferUniformAppVersion(variants []VariantInventory) string {
 	ver := ""
 	for _, v := range variants {
-		if !v.HasBuildInfo || v.MainVersion == "" || v.MainVersion == "(devel)" {
+		if !v.HasBuildInfo && !v.HasRustDeps && v.FDOPackageVersion == "" {
+			continue
+		}
+		candidate := v.MainVersion
+		if candidate == "" || candidate == "(devel)" {
+			candidate = v.FDOPackageVersion
+		}
+		if candidate == "" || candidate == "(devel)" {
 			continue
 		}
 		if ver == "" {
-			ver = v.MainVersion
-		} else if ver != v.MainVersion {
+			ver = candidate
+		} else if ver != candidate {
 			return ""
 		}
 	}
@@ -556,11 +568,25 @@ func buildVariantComponent(
 		comp.PackageURL = "pkg:generic/" + url.PathEscape(name) + "@" + url.PathEscape(variantVersion)
 	}
 
-	depSet := make(map[string]struct{}, len(v.Deps))
+	if v.HasRustDeps {
+		props = append(props, cdx.Property{Name: "microfat:has_rust_deps", Value: "true"})
+	}
+	props = appendKeyValueProps(props,
+		"microfat:fdo_package_type", v.FDOPackageType,
+		"microfat:fdo_package_name", v.FDOPackageName,
+		"microfat:fdo_package_version", v.FDOPackageVersion,
+	)
+
+	depSet := make(map[string]struct{}, len(v.Deps)+len(v.RustDeps))
 	for _, mod := range v.Deps {
 		m := goModuleComponent(mod)
 		libs[m.BOMRef] = m
 		depSet[m.BOMRef] = struct{}{}
+	}
+	for _, crate := range v.RustDeps {
+		c := cargoCrateComponent(crate)
+		libs[c.BOMRef] = c
+		depSet[c.BOMRef] = struct{}{}
 	}
 	refs := sortedSetKeys(depSet)
 	return comp, cdx.Dependency{Ref: comp.BOMRef, Dependencies: &refs}, nil
