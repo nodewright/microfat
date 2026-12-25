@@ -255,13 +255,21 @@ func generateBinaryCycloneDXCatalogWithVersion(
 	root.Components = &children
 
 	bom := cdx.NewBOM()
-	versionLabel := "1.7"
-	readFn := readGeneratedCycloneDX
-	if specVersion == cdx.SpecVersion1_6 {
+	var versionLabel string
+	var readFn func([]byte) (*Catalog, error)
+	switch specVersion {
+	case cdx.SpecVersion1_7:
+		bom.SpecVersion = cdx.SpecVersion1_7
+		bom.JSONSchema = CycloneDXSchema
+		versionLabel = "1.7"
+		readFn = readGeneratedCycloneDX
+	case cdx.SpecVersion1_6:
 		bom.SpecVersion = cdx.SpecVersion1_6
 		bom.JSONSchema = CycloneDX16Schema
 		versionLabel = "1.6"
 		readFn = readGeneratedCycloneDX16
+	default:
+		return nil, nil, fmt.Errorf("unsupported CycloneDX spec version %q", specVersion)
 	}
 	bom.SerialNumber = binarySerialUUID(artifact.BinarySHA256, meta)
 	bom.Metadata = buildBinaryMetadata(meta, root, firstParty, explicitSupplier)

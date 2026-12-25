@@ -17,9 +17,15 @@ const (
 	spdx23DocID        = "SPDXRef-DOCUMENT"
 	spdx23IDPrefix     = "SPDXRef-"
 	spdx23NoAssertion  = "NOASSERTION"
+	spdx23None         = "NONE"
 	spdx23NamespacePfx = "https://github.com/nodewright/microfat/spdx/"
 	spdx23TimeLayout   = "2006-01-02T15:04:05Z"
 )
+
+// spdx23ElementRef retains SPDXID values for files and snippets during referential validation.
+type spdx23ElementRef struct {
+	SPDXID string `json:"SPDXID"`
+}
 
 // SPDX23Document models the SPDX 2.3 JSON compatibility export emitted by microfat sbom.
 type SPDX23Document struct {
@@ -31,6 +37,8 @@ type SPDX23Document struct {
 	CreationInfo      SPDX23CreationInfo   `json:"creationInfo"`
 	DocumentDescribes []string             `json:"documentDescribes,omitempty"`
 	Packages          []SPDX23Package      `json:"packages,omitempty"`
+	Files             []spdx23ElementRef   `json:"files,omitempty"`
+	Snippets          []spdx23ElementRef   `json:"snippets,omitempty"`
 	Relationships     []SPDX23Relationship `json:"relationships,omitempty"`
 }
 
@@ -169,6 +177,12 @@ func ReadSPDX23(data []byte) (*SPDX23Document, error) {
 		knownIDs[pkg.SPDXID] = struct{}{}
 		packageIDs[pkg.SPDXID] = struct{}{}
 	}
+	if err := registerSPDX23Elements(knownIDs, doc.Files); err != nil {
+		return nil, err
+	}
+	if err := registerSPDX23Elements(knownIDs, doc.Snippets); err != nil {
+		return nil, err
+	}
 	for _, described := range doc.DocumentDescribes {
 		if _, exists := packageIDs[described]; !exists {
 			return nil, fmt.Errorf("SPDX 2.3 documentDescribes references unknown package %q", described)
@@ -179,8 +193,10 @@ func ReadSPDX23(data []byte) (*SPDX23Document, error) {
 		if _, ok := knownIDs[rel.SPDXElementID]; !ok {
 			return nil, fmt.Errorf("SPDX 2.3 relationship source %q is absent", rel.SPDXElementID)
 		}
-		if _, ok := knownIDs[rel.RelatedSPDXElement]; !ok {
-			return nil, fmt.Errorf("SPDX 2.3 relationship target %q is absent", rel.RelatedSPDXElement)
+		if rel.RelatedSPDXElement != spdx23None && rel.RelatedSPDXElement != spdx23NoAssertion {
+			if _, ok := knownIDs[rel.RelatedSPDXElement]; !ok {
+				return nil, fmt.Errorf("SPDX 2.3 relationship target %q is absent", rel.RelatedSPDXElement)
+			}
 		}
 		if rel.SPDXElementID == rel.RelatedSPDXElement {
 			return nil, fmt.Errorf("SPDX 2.3 self relationship %s -> %s", rel.SPDXElementID, rel.RelatedSPDXElement)
@@ -192,6 +208,16 @@ func ReadSPDX23(data []byte) (*SPDX23Document, error) {
 		seenEdges[rel] = struct{}{}
 	}
 	return &doc, nil
+}
+
+func registerSPDX23Elements(knownIDs map[string]struct{}, elems []spdx23ElementRef) error {
+	for _, elem := range elems {
+		if _, exists := knownIDs[elem.SPDXID]; exists {
+			return fmt.Errorf("duplicate SPDX 2.3 identifier %q", elem.SPDXID)
+		}
+		knownIDs[elem.SPDXID] = struct{}{}
+	}
+	return nil
 }
 
 func formatSPDX23Timestamp(raw string) (string, error) {
@@ -353,17 +379,25 @@ func spdx23DeclaredLicense(licenses *cdx.Licenses) string {
 	if licenses == nil || len(*licenses) == 0 {
 		return spdx23NoAssertion
 	}
-	var exprs []string
+	exprs := make([]string, 0, len(*licenses))
 	for _, choice := range *licenses {
 		switch {
 		case strings.TrimSpace(choice.Expression) != "":
 			exprs = append(exprs, strings.TrimSpace(choice.Expression))
 		case choice.License != nil && strings.TrimSpace(choice.License.ID) != "":
 			exprs = append(exprs, strings.TrimSpace(choice.License.ID))
+		default:
+			// Preserve completeness: do not silently drop non-SPDX named licenses.
+			return spdx23NoAssertion
 		}
 	}
-	if len(exprs) == 0 {
-		return spdx23NoAssertion
+	if len(exprs) == 1 {
+		return exprs[0]
+	}
+	for i, expr := range exprs {
+		if strings.ContainsAny(expr, " \t") && !(strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")")) {
+			exprs[i] = "(" + expr + ")"
+		}
 	}
 	return strings.Join(exprs, " AND ")
 }

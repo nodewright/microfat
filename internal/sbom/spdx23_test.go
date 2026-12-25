@@ -112,7 +112,7 @@ func TestEmitSPDX23ArchiveRoundTripAndMetadata(t *testing.T) {
 			sawRoot = true
 			assert.Equal(t, "OTHER", pkg.PrimaryPackagePurpose)
 			assert.Equal(t, "https://example.org", pkg.Homepage)
-			assert.Equal(t, "MIT OR Apache-2.0 AND BSD-3-Clause", pkg.LicenseDeclared)
+			assert.Equal(t, "(MIT OR Apache-2.0) AND BSD-3-Clause", pkg.LicenseDeclared)
 			assert.Equal(t, "a=1; a=2; b=2", pkg.Comment)
 			assert.Len(t, pkg.Checksums, 5)
 			assert.Equal(t, "SHA1", pkg.Checksums[0].Algorithm)
@@ -131,6 +131,15 @@ func TestEmitSPDX23ArchiveRoundTripAndMetadata(t *testing.T) {
 	// No tools and no supplier falls back to Tool: unspecified.
 	assert.Equal(t, []string{"Tool: unspecified"}, buildSPDX23Creators(&cdx.Metadata{}))
 	assert.Equal(t, "SPDXRef-component", assignSPDX23IDs([]string{""})[""])
+
+	// Mixed SPDX ID + non-SPDX custom license returns NOASSERTION rather than dropping the custom license.
+	mixed := &cdx.Licenses{
+		{License: &cdx.License{ID: "BSD-3-Clause"}},
+		{License: &cdx.License{Name: "Proprietary-Notice"}},
+	}
+	assert.Equal(t, spdx23NoAssertion, spdx23DeclaredLicense(mixed))
+	assert.Equal(t, "MIT OR Apache-2.0", spdx23DeclaredLicense(&cdx.Licenses{{Expression: "MIT OR Apache-2.0"}}))
+	assert.Equal(t, spdx23NoAssertion, spdx23DeclaredLicense(&cdx.Licenses{}))
 
 	// Collision-free IDs across reserved names, underscores, and pre-suffixed entries.
 	refs := []string{"", "DOCUMENT", "DOCUMENT-1", "v8_0", "v8+0", "v8/0", "v8-0-1"}
@@ -278,6 +287,58 @@ func TestSPDX23ValidationAndMarshalErrors(t *testing.T) {
 	}
 	_, err = ReadSPDX23(mustJSON(base))
 	require.NoError(t, err)
+
+	// Valid files/snippets elements and NONE/NOASSERTION relationship targets are accepted.
+	withFiles := []byte(`{
+		"spdxVersion": "SPDX-2.3",
+		"dataLicense": "CC0-1.0",
+		"SPDXID": "SPDXRef-DOCUMENT",
+		"name": "sample",
+		"documentNamespace": "https://github.com/nodewright/microfat/spdx/sample",
+		"creationInfo": {"created": "2026-12-25T12:00:00Z", "creators": ["Tool: microfat"]},
+		"documentDescribes": ["SPDXRef-app"],
+		"packages": [{"SPDXID": "SPDXRef-app", "name": "app", "downloadLocation": "NOASSERTION", "filesAnalyzed": false}],
+		"files": [{
+			"SPDXID": "SPDXRef-file-1",
+			"fileName": "./README.md",
+			"checksums": [{"algorithm": "SHA1", "checksumValue": "` + strings.Repeat("a", 40) + `"}],
+			"licenseConcluded": "NOASSERTION",
+			"copyrightText": "NOASSERTION"
+		}],
+		"snippets": [{
+			"SPDXID": "SPDXRef-snippet-1",
+			"snippetFromFile": "SPDXRef-file-1",
+			"ranges": [{"startPointer": {"reference": "SPDXRef-file-1", "lineNumber": 1},
+				"endPointer": {"reference": "SPDXRef-file-1", "lineNumber": 2}}]
+		}],
+		"relationships": [
+			{"spdxElementId": "SPDXRef-DOCUMENT", "relatedSpdxElement": "SPDXRef-app", "relationshipType": "DESCRIBES"},
+			{"spdxElementId": "SPDXRef-app", "relatedSpdxElement": "SPDXRef-file-1", "relationshipType": "CONTAINS"},
+			{"spdxElementId": "SPDXRef-file-1", "relatedSpdxElement": "SPDXRef-snippet-1", "relationshipType": "CONTAINS"},
+			{"spdxElementId": "SPDXRef-app", "relatedSpdxElement": "NONE", "relationshipType": "DEPENDS_ON"},
+			{"spdxElementId": "SPDXRef-app", "relatedSpdxElement": "NOASSERTION", "relationshipType": "OPTIONAL_DEPENDENCY_OF"}
+		]
+	}`)
+	_, err = ReadSPDX23(withFiles)
+	require.NoError(t, err)
+
+	// Duplicate file SPDXID is rejected.
+	dupFile := base
+	dupFile.Files = []spdx23ElementRef{{SPDXID: sampleSPDXRefApp}}
+	err = registerSPDX23Elements(map[string]struct{}{sampleSPDXRefApp: {}}, dupFile.Files)
+	require.ErrorContains(t, err, "duplicate SPDX 2.3 identifier")
+
+	// Unsupported CycloneDX spec version is rejected explicitly.
+	validArt := BinaryArtifact{
+		FileName: "svc", AppName: "svc", TargetOS: testBinaryOS, TargetArch: testBinaryArch,
+		ContainerFormat: "v2", BinarySHA256: digestFor("bad-ver"),
+		Stub:     StubInventory{Engine: "rust-full", Impl: "native-rust", Profile: "full", SHA256: digestFor("bad-ver-stub")},
+		Variants: []VariantInventory{{Level: "v1", SHA256: digestFor("bad-ver-v1")}},
+	}
+	_, _, err = generateBinaryCycloneDXCatalogWithVersion(validArt, GeneratorMetadata{
+		ToolName: "microfat-test", Version: "0.7.0", Created: time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC),
+	}, cdx.SpecVersion1_5)
+	require.ErrorContains(t, err, "unsupported CycloneDX spec version")
 
 	for _, tc := range []struct {
 		name   string
