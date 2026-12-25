@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/inputfile"
 	"github.com/nodewright/microfat/internal/microarch"
 	"github.com/nodewright/microfat/internal/pack"
@@ -30,7 +31,10 @@ const (
 type cargoMessage struct {
 	Reason     string `json:"reason"`
 	Executable string `json:"executable"`
-	Target     struct {
+	Profile    struct {
+		Test bool `json:"test"`
+	} `json:"profile"`
+	Target struct {
 		Name string   `json:"name"`
 		Kind []string `json:"kind"`
 	} `json:"target"`
@@ -331,6 +335,7 @@ func parseCargoArtifactPath(stdout []byte, wantedBin string) (string, error) {
 			}
 			if msg.Reason == "compiler-artifact" &&
 				msg.Executable != "" &&
+				!msg.Profile.Test &&
 				slices.Contains(msg.Target.Kind, "bin") &&
 				(wantedBin == "" || msg.Target.Name == wantedBin) {
 				if !slices.Contains(matches, msg.Executable) {
@@ -360,6 +365,10 @@ func parseCargoArtifactPath(stdout []byte, wantedBin string) (string, error) {
 }
 
 func atomicCopyFile(srcPath, dstPath string, mode os.FileMode) error {
+	return atomicCopyFileWithLimit(srcPath, dstPath, mode, format.MaxPayloadSize)
+}
+
+func atomicCopyFileWithLimit(srcPath, dstPath string, mode os.FileMode, maxBytes int64) error {
 	src, err := inputfile.Open(srcPath)
 	if err != nil {
 		return fmt.Errorf("opening compiled artifact %s: %w", srcPath, err)
@@ -379,8 +388,12 @@ func atomicCopyFile(srcPath, dstPath string, mode os.FileMode) error {
 		}
 	}()
 
-	if _, err := io.Copy(tmpFile, src); err != nil {
+	n, err := io.Copy(tmpFile, io.LimitReader(src, maxBytes+1))
+	if err != nil {
 		return fmt.Errorf("copying compiled artifact %s to %s: %w", srcPath, dstPath, err)
+	}
+	if n > maxBytes {
+		return fmt.Errorf("compiled artifact %s exceeds max payload size %d: %w", srcPath, maxBytes, format.ErrPayloadTooLarge)
 	}
 	if err := tmpFile.Chmod(mode); err != nil {
 		return fmt.Errorf("chmodding staged artifact %s: %w", dstPath, err)

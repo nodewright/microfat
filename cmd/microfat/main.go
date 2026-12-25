@@ -1082,8 +1082,9 @@ func newPgoPackCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pgo-pack --manifest <manifest-file> [-o <output>]",
 		Short: "Compile and package microarchitecture variants with Profile-Guided Optimization (PGO)",
-		Long: `pgo-pack automates concurrent Go compilation across multiple microarchitecture levels
-(e.g., v1, v3, v4 on AMD64 or v8.0, v8.2 on ARM64) with Profile-Guided Optimization (-pgo) profiles,
+		Long: `pgo-pack automates concurrent compilation across multiple microarchitecture levels
+(e.g., v1, v3, v4 on AMD64 or v8.0, v8.2 on ARM64) for Go (default), Rust (toolchain: cargo),
+or generic (toolchain: exec) manifests with optional Profile-Guided Optimization profiles,
 then packages them into a self-dispatching microfat binary.
 Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible creation metadata.`,
 		RunE: func(cmd *cobra.Command, args []string) error {

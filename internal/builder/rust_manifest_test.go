@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/pack"
 	"github.com/stretchr/testify/assert"
@@ -101,24 +102,54 @@ func createX86PropertyELF(t *testing.T, dir, name string, isaMask uint32) string
 	return p
 }
 
-func hasRustTarget(t *testing.T, triple string) bool {
+func resolveRustTargetToolchain(t *testing.T, triple string) (string, bool) {
 	t.Helper()
 	if _, err := exec.LookPath("cargo"); err != nil {
-		return false
+		return "", false
 	}
 	if _, err := exec.LookPath("rustc"); err != nil {
-		return false
+		return "", false
 	}
-	out, err := exec.Command("rustc", "--print", "target-libdir", "--target", triple).Output()
-	if err != nil {
-		return false
+	var candidates []string
+	if envTC := strings.TrimSpace(os.Getenv("RUSTUP_TOOLCHAIN")); envTC != "" {
+		candidates = []string{envTC}
+	} else {
+		if pinned := strings.TrimSpace(microfat.ToolPin("RUST_VERSION")); pinned != "" {
+			candidates = append(candidates, pinned)
+		}
+		candidates = append(candidates, "")
 	}
-	libdir := strings.TrimSpace(string(out))
-	stat, err := os.Stat(libdir)
-	return err == nil && stat.IsDir()
+	for _, tc := range candidates {
+		cmd := exec.Command("rustc", "--print", "target-libdir", "--target", triple)
+		if tc != "" {
+			cmd.Env = setEnvKey(os.Environ(), "RUSTUP_TOOLCHAIN", tc)
+		}
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		libdir := strings.TrimSpace(string(out))
+		stat, statErr := os.Stat(libdir)
+		if statErr == nil && stat.IsDir() {
+			return tc, true
+		}
+	}
+	return "", false
 }
 
-func createOfflineRustCrate(t *testing.T, dir, crateName string) {
+func setEnvKey(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+val)
+}
+
+func createOfflineRustCrate(t *testing.T, dir, crateName, toolchain string) {
 	t.Helper()
 	cargoToml := fmt.Sprintf(`[package]
 name = %q
@@ -136,6 +167,9 @@ edition = "2021"
 
 	cmd := exec.Command("cargo", "generate-lockfile", "--offline")
 	cmd.Dir = dir
+	if toolchain != "" {
+		cmd.Env = setEnvKey(os.Environ(), "RUSTUP_TOOLCHAIN", toolchain)
+	}
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "cargo generate-lockfile failed: %s", string(out))
 }
@@ -538,30 +572,35 @@ func TestResolveNonGoVariantPGOs(t *testing.T) {
 
 func TestBuildAndPack_CargoRealOfflineAndCrossLinker(t *testing.T) {
 	t.Run("real_cargo_locked_build_with_stderr_and_source_date_epoch", func(t *testing.T) {
-		var triple, tierLow, tierHigh string
+		var triple, tierLow, tierHigh, rustToolchain string
+		var targetOK bool
 		switch runtime.GOARCH {
 		case testArchAMD64:
 			triple = "x86_64-unknown-linux-musl"
-			if !hasRustTarget(t, triple) {
+			rustToolchain, targetOK = resolveRustTargetToolchain(t, triple)
+			if !targetOK {
 				triple = "x86_64-unknown-linux-gnu"
+				rustToolchain, targetOK = resolveRustTargetToolchain(t, triple)
 			}
 			tierLow, tierHigh = "v1", "v3"
 		case testArchARM64:
 			triple = "aarch64-unknown-linux-musl"
-			if !hasRustTarget(t, triple) {
+			rustToolchain, targetOK = resolveRustTargetToolchain(t, triple)
+			if !targetOK {
 				triple = "aarch64-unknown-linux-gnu"
+				rustToolchain, targetOK = resolveRustTargetToolchain(t, triple)
 			}
 			tierLow, tierHigh = tierV8_0, variantCompressionARMLevel
 		default:
 			t.Skipf("unsupported host arch %s", runtime.GOARCH)
 		}
-		if !hasRustTarget(t, triple) {
+		if !targetOK {
 			t.Skipf("rust target %s not installed", triple)
 		}
 
 		tmpDir := t.TempDir()
 		crateDir := filepath.Join(tmpDir, testRustCrateDir)
-		createOfflineRustCrate(t, crateDir, "rust_m3_test")
+		createOfflineRustCrate(t, crateDir, "rust_m3_test", rustToolchain)
 		stub := createDummyELF(t, tmpDir, "stub", runtime.GOARCH)
 		outBin := filepath.Join(tmpDir, "out", "rust_fat")
 
@@ -579,6 +618,10 @@ exec %q "$@"
 `, argsLog, argsLog, realCargo)
 		require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o755))
 
+		var env map[string]string
+		if rustToolchain != "" {
+			env = map[string]string{"RUSTUP_TOOLCHAIN": rustToolchain}
+		}
 		m := &Manifest{
 			AppName:    "rust-m3",
 			Toolchain:  ToolchainCargo,
@@ -587,6 +630,7 @@ exec %q "$@"
 			Stub:       stub,
 			TargetOS:   testOSLinux,
 			TargetArch: runtime.GOARCH,
+			Env:        env,
 			Cargo: &CargoConfig{
 				Target: triple,
 			},
@@ -666,11 +710,15 @@ exec %q "$@"
 		assert.NotContains(t, encodedWithEnv, "linker=rust-lld")
 
 		// Real cross-compile check if aarch64-unknown-linux-musl is installed.
-		if runtime.GOARCH == testArchAMD64 && hasRustTarget(t, "aarch64-unknown-linux-musl") {
+		if armTC, ok := resolveRustTargetToolchain(t, testARM64MuslTriple); runtime.GOARCH == testArchAMD64 && ok {
 			crossCrate := filepath.Join(tmpDir, "cross_crate")
-			createOfflineRustCrate(t, crossCrate, "cross_demo")
+			createOfflineRustCrate(t, crossCrate, "cross_demo", armTC)
 			armStub := createDummyELF(t, tmpDir, "arm-stub", testArchARM64)
 			armOut := filepath.Join(tmpDir, "arm_fat")
+			var crossEnv map[string]string
+			if armTC != "" {
+				crossEnv = map[string]string{"RUSTUP_TOOLCHAIN": armTC}
+			}
 			crossM := &Manifest{
 				AppName:    "cross-arm64",
 				Toolchain:  ToolchainCargo,
@@ -679,6 +727,7 @@ exec %q "$@"
 				Stub:       armStub,
 				TargetOS:   testOSLinux,
 				TargetArch: testArchARM64,
+				Env:        crossEnv,
 				BuildFlags: []string{"--offline"},
 				Variants:   []VariantConfig{{Level: tierV8_0}},
 				Dir:        tmpDir,
@@ -704,6 +753,19 @@ exec %q "$@"
 		selected, err := parseCargoArtifactPath([]byte(multi), "b")
 		require.NoError(t, err)
 		assert.Equal(t, "/tmp/b", selected)
+
+		// Unit-test harness binaries (profile.test=true) must be ignored even when kind includes "bin".
+		testHarnessMsg := `{"reason":"compiler-artifact","profile":{"test":true},` +
+			`"target":{"kind":["bin"],"name":"app"},"executable":"/tmp/test-harness"}`
+		appBinMsg := `{"reason":"compiler-artifact","profile":{"test":false},` +
+			`"target":{"kind":["bin"],"name":"app"},"executable":"/tmp/app"}`
+		selectedReal, err := parseCargoArtifactPath([]byte(testHarnessMsg+"\n"+appBinMsg), "")
+		require.NoError(t, err)
+		assert.Equal(t, "/tmp/app", selectedReal)
+
+		_, err = parseCargoArtifactPath([]byte(testHarnessMsg), "app")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no binary artifact")
 
 		// Fake cargo script emitting stderr on failure.
 		tmpDir := t.TempDir()
@@ -846,21 +908,31 @@ fi
 		_, err := BuildAndPack(context.Background(), mMismatch, BuildOptions{})
 		require.ErrorIs(t, err, pack.ErrInvalidELF)
 
-		// Succeeds with AllowTierMismatch and records [OVERRIDDEN] warning.
-		var warnMu sync.Mutex
-		var warnings []string
-		res, err := BuildAndPack(context.Background(), mMismatch, BuildOptions{
-			AllowTierMismatch: true,
-			WarnFunc: func(formatStr string, args ...any) {
-				warnMu.Lock()
-				defer warnMu.Unlock()
-				warnings = append(warnings, fmt.Sprintf(formatStr, args...))
-			},
-		})
-		require.NoError(t, err)
-		require.NotNil(t, res)
-		assert.NotEmpty(t, warnings)
-		assert.Contains(t, strings.Join(warnings, "\n"), "[OVERRIDDEN]")
+		// Succeeds with AllowTierMismatch and emits exactly 1 [OVERRIDDEN] warning per mismatched variant across Format v2 and v3.
+		for _, fmtVer := range []int{format.FormatVersion2, format.FormatVersion3} {
+			var warnMu sync.Mutex
+			var warnings []string
+			mFmt := *mMismatch
+			mFmt.FormatVersion = fmtVer
+			mFmt.Output = filepath.Join(tmpDir, fmt.Sprintf("mismatch_v%d_fat", fmtVer))
+			res, ovrErr := BuildAndPack(context.Background(), &mFmt, BuildOptions{
+				AllowTierMismatch: true,
+				WarnFunc: func(formatStr string, args ...any) {
+					warnMu.Lock()
+					defer warnMu.Unlock()
+					warnings = append(warnings, fmt.Sprintf(formatStr, args...))
+				},
+			})
+			require.NoError(t, ovrErr)
+			require.NotNil(t, res)
+			overriddenCount := 0
+			for _, w := range warnings {
+				if strings.Contains(w, "[OVERRIDDEN]") {
+					overriddenCount++
+				}
+			}
+			assert.Equal(t, 1, overriddenCount, "expected exactly 1 [OVERRIDDEN] warning in format v%d, got %v", fmtVer, warnings)
+		}
 
 		// SkipELFValidation=true skips ELF and tier validation even for non-ELF output.
 		nonELFScript := filepath.Join(tmpDir, "non_elf.sh")
@@ -1241,6 +1313,7 @@ func TestCargoExecManifestAndBuilderErrorBranches(t *testing.T) {
 		existingDir := filepath.Join(tmpDir, "existing-dir")
 		require.NoError(t, os.MkdirAll(existingDir, 0o755))
 		require.Error(t, atomicCopyFile(nonELFSrc, existingDir, cargoBinaryMode))
+		require.ErrorIs(t, atomicCopyFileWithLimit(nonELFSrc, filepath.Join(tmpDir, "too-big"), cargoBinaryMode, 4), format.ErrPayloadTooLarge)
 
 		// rustflagsContainLinker non-codegen / token without '=' and lookupEffectiveEnv precedence.
 		assert.False(t, rustflagsContainLinker([]string{"--cfg", "foo", "-C", "prefer-dynamic"}))
@@ -1336,6 +1409,17 @@ func TestCargoExecManifestAndBuilderErrorBranches(t *testing.T) {
 			)
 			require.Error(t, err)
 		}
+
+		// Directory created at {output} is rejected as non-regular.
+		dirOutScript := filepath.Join(tmpDir, "mkdir-out.sh")
+		require.NoError(t, os.WriteFile(dirOutScript, []byte("#!/usr/bin/env bash\nmkdir -p \"$1\"\n"), 0o755))
+		_, err = compileExecVariant(
+			t.Context(),
+			&Manifest{Dir: tmpDir, Exec: &ExecConfig{Command: []string{"./mkdir-out.sh", execOutputPlaceholder}}},
+			VariantConfig{Level: "v1"}, "", filepath.Join(tmpDir, "dir-output"), nil, BuildOptions{}, budget,
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-empty regular file")
 
 		// resolveNonGoVariantPGO default_pgo="off", captureStagedIdentity missing path, and validateNonGoVariantELF invalid ELF.
 		pgoVal, err := resolveNonGoVariantPGO(VariantConfig{Level: "v1"}, "OFF", tmpDir)

@@ -875,8 +875,8 @@ func assemblePackOptions(
 
 	packOpts.WarnFunc = resolveSafeWarnFunc(opts)
 
-	packOpts.VariantValidator = func(level, snapshottedPath string) error {
-		if m.Toolchain == "" || m.Toolchain == ToolchainGo {
+	if m.Toolchain == "" || m.Toolchain == ToolchainGo {
+		packOpts.VariantValidator = func(level, snapshottedPath string) error {
 			expected := ExpectedTarget{
 				OS:   m.TargetOS,
 				Arch: m.TargetArch,
@@ -887,12 +887,6 @@ func assemblePackOptions(
 			}
 			return nil
 		}
-		if opts.SkipELFValidation {
-			return nil
-		}
-		valOpts := opts
-		valOpts.WarnFunc = packOpts.WarnFunc
-		return validateNonGoVariantELF(level, snapshottedPath, m.TargetOS, m.TargetArch, valOpts)
 	}
 
 	return packOpts
@@ -937,7 +931,7 @@ func validateNonGoVariantELF(level, path, targetOS, targetArch string, opts Buil
 	tierOpts := pack.TierValidationOptions{
 		AllowMismatch:         opts.AllowTierMismatch,
 		EmitAbsentNoteWarning: false,
-		Warn:                  opts.WarnFunc,
+		Warn:                  nil,
 	}
 	if err := pack.ValidateELFVariantTier(level, path, targetArch, tierOpts); err != nil {
 		return fmt.Errorf("validating variant %s tier: %w", level, err)

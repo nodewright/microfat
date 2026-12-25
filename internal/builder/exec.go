@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -119,25 +120,22 @@ func compileExecVariant(
 			v.Level, runErr, strings.TrimSpace(string(out)))
 	}
 
-	lstat, err := os.Lstat(outBinary)
+	f, stat, err := inputfile.OpenRegularNoFollow(outBinary)
 	if err != nil {
-		return nil, fmt.Errorf("exec hook did not produce output %s for variant %s: %w", outBinary, v.Level, err)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, fmt.Errorf("exec hook did not produce output %s for variant %s: %w", outBinary, v.Level, err)
+		case errors.Is(err, inputfile.ErrSymlink):
+			return nil, fmt.Errorf("exec hook output %s for variant %s must not be a symlink: %w", outBinary, v.Level, err)
+		case errors.Is(err, inputfile.ErrNotRegular):
+			return nil, fmt.Errorf("exec hook output %s for variant %s must be a non-empty regular file: %w", outBinary, v.Level, err)
+		default:
+			return nil, fmt.Errorf("opening exec hook output %s for variant %s: %w", outBinary, v.Level, err)
+		}
 	}
-	if lstat.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("exec hook output %s for variant %s must not be a symlink", outBinary, v.Level)
-	}
-	if !lstat.Mode().IsRegular() || lstat.Size() <= 0 {
-		return nil, fmt.Errorf("exec hook output %s for variant %s must be a non-empty regular file", outBinary, v.Level)
-	}
-
-	f, err := inputfile.Open(outBinary)
-	if err != nil {
-		return nil, fmt.Errorf("opening exec hook output %s for variant %s: %w", outBinary, v.Level, err)
-	}
-	stat, statErr := f.Stat()
 	_ = f.Close()
-	if statErr != nil {
-		return nil, fmt.Errorf("stating exec hook output %s for variant %s: %w", outBinary, v.Level, statErr)
+	if stat.Size() <= 0 {
+		return nil, fmt.Errorf("exec hook output %s for variant %s must be a non-empty regular file", outBinary, v.Level)
 	}
 
 	identity := buildStagedIdentity(outBinary, stat)

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/microarch"
@@ -108,7 +109,7 @@ func rustBenchCases() []rustBenchCase {
 	}
 }
 
-func resolveRustBenchToolchain(tb testing.TB) (cargoBin, targetArch, triple string, tiers []string, elfMachine uint16) {
+func resolveRustBenchToolchain(tb testing.TB) (cargoBin, toolchain, targetArch, triple string, tiers []string, elfMachine uint16) {
 	tb.Helper()
 
 	cargoBin = os.Getenv("CARGO")
@@ -145,19 +146,38 @@ func resolveRustBenchToolchain(tb testing.TB) (cargoBin, targetArch, triple stri
 		tb.Skipf("unsupported host architecture %s for Rust ELF benchmark", runtime.GOARCH)
 	}
 
-	for _, cand := range candidates {
-		// #nosec G204 -- controlled rustc target probe in test fixture
-		cmd := exec.CommandContext(context.Background(), rustcBin, "--print", "target-libdir", "--target", cand)
-		out, err := cmd.Output()
-		if err != nil {
-			continue
+	var toolchainCandidates []string
+	if envTC := strings.TrimSpace(os.Getenv("RUSTUP_TOOLCHAIN")); envTC != "" {
+		toolchainCandidates = []string{envTC}
+	} else {
+		if pinned := strings.TrimSpace(microfat.ToolPin("RUST_VERSION")); pinned != "" {
+			toolchainCandidates = append(toolchainCandidates, pinned)
 		}
-		libDir := strings.TrimSpace(string(out))
-		if libDir == "" {
-			continue
+		toolchainCandidates = append(toolchainCandidates, "")
+	}
+
+	for _, tc := range toolchainCandidates {
+		for _, cand := range candidates {
+			// #nosec G204 -- controlled rustc target probe in test fixture
+			cmd := exec.CommandContext(context.Background(), rustcBin, "--print", "target-libdir", "--target", cand)
+			if tc != "" {
+				cmd.Env = append(filteredRustBenchEnv(os.Environ(), tc), "RUSTUP_TOOLCHAIN="+tc)
+			}
+			out, err := cmd.Output()
+			if err != nil {
+				continue
+			}
+			libDir := strings.TrimSpace(string(out))
+			if libDir == "" {
+				continue
+			}
+			if st, statErr := os.Stat(libDir); statErr == nil && st.IsDir() {
+				toolchain = tc
+				triple = cand
+				break
+			}
 		}
-		if st, statErr := os.Stat(libDir); statErr == nil && st.IsDir() {
-			triple = cand
+		if triple != "" {
 			break
 		}
 	}
@@ -165,13 +185,13 @@ func resolveRustBenchToolchain(tb testing.TB) (cargoBin, targetArch, triple stri
 		tb.Skipf("no installed Rust target stdlib found for %s (checked %v)", runtime.GOARCH, candidates)
 	}
 
-	return cargoBin, targetArch, triple, tiers, elfMachine
+	return cargoBin, toolchain, targetArch, triple, tiers, elfMachine
 }
 
 func buildOfflineRustBenchFixture(tb testing.TB) rustBenchFixture {
 	tb.Helper()
 
-	cargoBin, targetArch, triple, tiers, elfMachine := resolveRustBenchToolchain(tb)
+	cargoBin, toolchain, targetArch, triple, tiers, elfMachine := resolveRustBenchToolchain(tb)
 	workDir := tb.TempDir()
 	crateDir := filepath.Join(workDir, "crate")
 	srcDir := filepath.Join(crateDir, "src")
@@ -181,9 +201,15 @@ func buildOfflineRustBenchFixture(tb testing.TB) rustBenchFixture {
 	require.NoError(tb, os.WriteFile(filepath.Join(crateDir, "Cargo.toml"), []byte(cargoToml), rustBenchFileMode))
 	require.NoError(tb, os.WriteFile(filepath.Join(srcDir, "main.rs"), []byte(rustBenchMainRS), rustBenchFileMode))
 
+	baseEnv := filteredRustBenchEnv(os.Environ(), toolchain)
+	if toolchain != "" {
+		baseEnv = append(baseEnv, "RUSTUP_TOOLCHAIN="+toolchain)
+	}
+
 	// #nosec G204 -- controlled offline Cargo lockfile generation in temp dir
 	lockCmd := exec.CommandContext(context.Background(), cargoBin, "generate-lockfile", "--offline")
 	lockCmd.Dir = crateDir
+	lockCmd.Env = append([]string(nil), baseEnv...)
 	lockOut, lockErr := lockCmd.CombinedOutput()
 	require.NoErrorf(tb, lockErr, "cargo generate-lockfile --offline failed: %s", string(lockOut))
 
@@ -195,7 +221,6 @@ func buildOfflineRustBenchFixture(tb testing.TB) rustBenchFixture {
 	rawByLevel := make(map[string][]byte, len(tiers))
 	var rawTotal int64
 
-	baseEnv := filteredRustBenchEnv(os.Environ())
 	for _, tier := range tiers {
 		flags, err := microarch.CanonicalRustflagsForTier(targetArch, tier)
 		require.NoError(tb, err)
@@ -239,14 +264,15 @@ func buildOfflineRustBenchFixture(tb testing.TB) rustBenchFixture {
 	}
 }
 
-func filteredRustBenchEnv(ambient []string) []string {
-	out := make([]string, 0, len(ambient))
+func filteredRustBenchEnv(ambient []string, toolchain string) []string {
+	out := make([]string, 0, len(ambient)+1)
 	for _, kv := range ambient {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
 		if key == "RUSTFLAGS" || key == "CARGO_ENCODED_RUSTFLAGS" || key == "CARGO_BUILD_RUSTFLAGS" ||
+			(toolchain != "" && key == "RUSTUP_TOOLCHAIN") ||
 			(strings.HasPrefix(key, "CARGO_TARGET_") && strings.HasSuffix(key, "_RUSTFLAGS")) {
 			continue
 		}

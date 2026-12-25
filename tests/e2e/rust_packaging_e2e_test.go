@@ -16,7 +16,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nodewright/microfat"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/microarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,38 +67,71 @@ func rustHostConfig(t *testing.T) (arch, lowTier, highTier, muslTriple, gnuTripl
 	}
 }
 
-func hasRustTargetInstalled(triple string) (bool, string) {
+func resolveRustTargetToolchain(triple string) (string, bool, string) {
 	if _, err := exec.LookPath("cargo"); err != nil {
-		return false, "cargo binary not found in PATH"
+		return "", false, "cargo binary not found in PATH"
 	}
 	if _, err := exec.LookPath("rustc"); err != nil {
-		return false, "rustc binary not found in PATH"
+		return "", false, "rustc binary not found in PATH"
 	}
-	out, err := exec.Command("rustc", "--print", "target-libdir", rustFlagTarget, triple).CombinedOutput()
-	if err != nil {
-		return false, fmt.Sprintf("rustc target %s unavailable: %s", triple, strings.TrimSpace(string(out)))
+
+	var candidates []string
+	if envTC := strings.TrimSpace(os.Getenv("RUSTUP_TOOLCHAIN")); envTC != "" {
+		candidates = []string{envTC}
+	} else {
+		if pinned := strings.TrimSpace(microfat.ToolPin("RUST_VERSION")); pinned != "" {
+			candidates = append(candidates, pinned)
+		}
+		candidates = append(candidates, "")
 	}
-	libdir := strings.TrimSpace(string(out))
-	stat, statErr := os.Stat(libdir)
-	if statErr != nil || !stat.IsDir() {
-		return false, fmt.Sprintf("rust target stdlib missing for %s (%s)", triple, libdir)
+
+	lastReason := fmt.Sprintf("rustc target %s unavailable", triple)
+	for _, tc := range candidates {
+		cmd := exec.Command("rustc", "--print", "target-libdir", rustFlagTarget, triple)
+		if tc != "" {
+			cmd.Env = setRustTestEnv(os.Environ(), "RUSTUP_TOOLCHAIN", tc)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			lastReason = fmt.Sprintf("rustc target %s unavailable: %s", triple, strings.TrimSpace(string(out)))
+			continue
+		}
+		libdir := strings.TrimSpace(string(out))
+		stat, statErr := os.Stat(libdir)
+		if statErr == nil && stat.IsDir() {
+			return tc, true, ""
+		}
+		lastReason = fmt.Sprintf("rust target stdlib missing for %s (%s)", triple, libdir)
 	}
-	return true, ""
+	return "", false, lastReason
 }
 
-func requireOrSkipRustTarget(t *testing.T, triple string) {
+func setRustTestEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return append(out, prefix+val)
+}
+
+func requireOrSkipRustTarget(t *testing.T, triple string) string {
 	t.Helper()
-	ok, reason := hasRustTargetInstalled(triple)
+	toolchain, ok, reason := resolveRustTargetToolchain(triple)
 	if ok {
-		return
+		return toolchain
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv(rustTargetsRequiredEnv)), rustTargetsRequiredVal) {
 		t.Fatalf("%s=%s: %s", rustTargetsRequiredEnv, rustTargetsRequiredVal, reason)
 	}
 	t.Skipf("skipping (%s=%s to enforce): %s", rustTargetsRequiredEnv, rustTargetsRequiredVal, reason)
+	return ""
 }
 
-func writeOfflineRustCrate(t *testing.T, dir, crateName string) {
+func writeOfflineRustCrate(t *testing.T, dir, crateName, toolchain string) {
 	t.Helper()
 	srcDir := filepath.Join(dir, "src")
 	require.NoError(t, os.MkdirAll(srcDir, defaultFilePerm))
@@ -129,6 +164,9 @@ fn main() {
 
 	cmd := exec.Command("cargo", "generate-lockfile", rustFlagOff)
 	cmd.Dir = dir
+	if toolchain != "" {
+		cmd.Env = setRustTestEnv(os.Environ(), "RUSTUP_TOOLCHAIN", toolchain)
+	}
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "cargo generate-lockfile %s failed: %s", rustFlagOff, string(out))
 }
@@ -153,27 +191,31 @@ func canonicalTestRustflags(arch, tier string) []string {
 	return nil
 }
 
-func cleanCargoEnv(encodedRustflags string, extra ...string) []string {
-	env := make([]string, 0, len(os.Environ())+len(extra)+rustExpectedVariants)
+func cleanCargoEnv(toolchain, encodedRustflags string, extra ...string) []string {
+	env := make([]string, 0, len(os.Environ())+len(extra)+rustExpectedVariants+1)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if key == "RUSTFLAGS" ||
 			key == "CARGO_ENCODED_RUSTFLAGS" ||
 			key == "CARGO_BUILD_RUSTFLAGS" ||
 			key == "CARGO_INCREMENTAL" ||
+			(toolchain != "" && key == "RUSTUP_TOOLCHAIN") ||
 			(strings.HasPrefix(key, "CARGO_TARGET_") && strings.HasSuffix(key, "_RUSTFLAGS")) {
 			continue
 		}
 		env = append(env, entry)
 	}
 	env = append(env, "CARGO_INCREMENTAL=0")
+	if toolchain != "" {
+		env = append(env, "RUSTUP_TOOLCHAIN="+toolchain)
+	}
 	if encodedRustflags != "" {
 		env = append(env, "CARGO_ENCODED_RUSTFLAGS="+encodedRustflags)
 	}
 	return append(env, extra...)
 }
 
-func buildCargoVariantBinary(t *testing.T, crateDir, triple, targetDir string, rustflags []string) string {
+func buildCargoVariantBinary(t *testing.T, crateDir, triple, targetDir, toolchain string, rustflags []string) string {
 	t.Helper()
 	cmd := exec.Command("cargo", "build", "--release", rustFlagLocked, rustFlagOff,
 		"--manifest-path", filepath.Join(crateDir, "Cargo.toml"),
@@ -181,7 +223,7 @@ func buildCargoVariantBinary(t *testing.T, crateDir, triple, targetDir string, r
 		rustFlagTargetDir, targetDir,
 	)
 	cmd.Dir = crateDir
-	cmd.Env = cleanCargoEnv(strings.Join(rustflags, rustCargoEncodedSep))
+	cmd.Env = cleanCargoEnv(toolchain, strings.Join(rustflags, rustCargoEncodedSep))
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "cargo build (%s) failed: %s", triple, string(out))
 
@@ -325,16 +367,16 @@ func TestRustDispatchMatrix_MuslAndGnu(t *testing.T) {
 	for _, link := range linkages {
 		t.Run(link.name, func(t *testing.T) {
 			t.Parallel()
-			requireOrSkipRustTarget(t, link.triple)
+			toolchain := requireOrSkipRustTarget(t, link.triple)
 
 			tmpDir := t.TempDir()
 			crateDir := filepath.Join(tmpDir, "crate")
-			writeOfflineRustCrate(t, crateDir, rustCrateName)
+			writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 
 			lowBin := buildCargoVariantBinary(t, crateDir, link.triple,
-				filepath.Join(tmpDir, "target-"+lowTier), canonicalTestRustflags(arch, lowTier))
+				filepath.Join(tmpDir, "target-"+lowTier), toolchain, canonicalTestRustflags(arch, lowTier))
 			highBin := buildCargoVariantBinary(t, crateDir, link.triple,
-				filepath.Join(tmpDir, "target-"+highTier), canonicalTestRustflags(arch, highTier))
+				filepath.Join(tmpDir, "target-"+highTier), toolchain, canonicalTestRustflags(arch, highTier))
 
 			verifyELFLinkage(t, lowBin, link.expectDynamic)
 			verifyELFLinkage(t, highBin, link.expectDynamic)
@@ -363,7 +405,7 @@ func TestRustDispatchMatrix_MuslAndGnu(t *testing.T) {
 
 						verifyRustDispatchModes(t, fatPath, lowTier)
 
-						if currentHostLevel == highTier || (arch == archAMD64 && currentHostLevel == "v4") {
+						if microarch.TierSatisfies(arch, highTier, currentHostLevel) {
 							autoEnv := stubInfoProcessEnvironment(filepath.Join(t.TempDir(), "auto-cache"),
 								rustExecModeMemfd, envDebugTrue)
 							autoOut, autoErrOut, autoCode, autoErr := executeFatBinary(t, fatPath, autoEnv)
@@ -384,11 +426,11 @@ func TestRustManifest_CargoAndExec(t *testing.T) {
 
 	t.Run("cargo_manifest_deterministic_epoch", func(t *testing.T) {
 		t.Parallel()
-		requireOrSkipRustTarget(t, muslTriple)
+		toolchain := requireOrSkipRustTarget(t, muslTriple)
 
 		buildAndPack := func(root string) ([]byte, string) {
 			crateDir := filepath.Join(root, "crate")
-			writeOfflineRustCrate(t, crateDir, rustCrateName)
+			writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 			fatPath := filepath.Join(root, "cargo_app.fat")
 			manifestPath := filepath.Join(root, "microfat.yaml")
 
@@ -409,7 +451,7 @@ variants:
 `, fatPath, stubPath, arch, muslTriple, rustFlagOff, lowTier, highTier)
 			require.NoError(t, os.WriteFile(manifestPath, []byte(manifestYAML), privateFilePerm))
 
-			env := cleanCargoEnv("", "SOURCE_DATE_EPOCH="+rustEpochStr)
+			env := cleanCargoEnv(toolchain, "", "SOURCE_DATE_EPOCH="+rustEpochStr)
 			stdout, stderr, err := runCLIWithSeparateStreams(t, root, env, inputPackCommand, rustFlagManifest, manifestPath)
 			require.NoError(t, err, "manifest cargo pack failed\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 
@@ -433,11 +475,11 @@ variants:
 
 	t.Run("exec_manifest_driver", func(t *testing.T) {
 		t.Parallel()
-		requireOrSkipRustTarget(t, muslTriple)
+		toolchain := requireOrSkipRustTarget(t, muslTriple)
 
 		root := t.TempDir()
 		crateDir := filepath.Join(root, "crate")
-		writeOfflineRustCrate(t, crateDir, rustCrateName)
+		writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 
 		hookScript := filepath.Join(root, "build-rust.sh")
 		var flagCase string
@@ -490,7 +532,7 @@ variants:
 `, fatOut, stubPath, arch, lowTier, highTier)
 		require.NoError(t, os.WriteFile(manifestPath, []byte(manifestYAML), privateFilePerm))
 
-		env := cleanCargoEnv("")
+		env := cleanCargoEnv(toolchain, "")
 		stdout, stderr, err := runCLIWithSeparateStreams(t, root, env, inputPackCommand, rustFlagManifest, manifestPath)
 		require.NoError(t, err, "manifest exec pack failed\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 
@@ -553,21 +595,21 @@ func TestRustGNUProperty_TierMismatchAndOverride(t *testing.T) {
 	if runtime.GOARCH != archAMD64 {
 		t.Skipf("NT_GNU_PROPERTY_TYPE_0 x86 ISA tier check is amd64-gated (host=%s)", runtime.GOARCH)
 	}
-	requireOrSkipRustTarget(t, rustTripleAMD64Gnu)
+	toolchain := requireOrSkipRustTarget(t, rustTripleAMD64Gnu)
 	if _, err := exec.LookPath("ld.bfd"); err != nil {
 		t.Skip("skipping NT_GNU_PROPERTY_TYPE_0 ld.bfd mismatch test: ld.bfd not found in PATH")
 	}
 
 	tmpDir := t.TempDir()
 	crateDir := filepath.Join(tmpDir, "crate")
-	writeOfflineRustCrate(t, crateDir, rustCrateName)
+	writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 
 	v3Flags := []string{
 		"-C", "target-cpu=x86-64-v3",
 		"-C", "link-arg=-fuse-ld=bfd",
 		"-C", "link-arg=-Wl,-z,x86-64-v3",
 	}
-	v3Bin := buildCargoVariantBinary(t, crateDir, rustTripleAMD64Gnu, filepath.Join(tmpDir, "target-v3"), v3Flags)
+	v3Bin := buildCargoVariantBinary(t, crateDir, rustTripleAMD64Gnu, filepath.Join(tmpDir, "target-v3"), toolchain, v3Flags)
 	require.True(t, elfHasGNUPropertyNote(t, v3Bin), "expected ld.bfd -Wl,-z,x86-64-v3 binary to contain NT_GNU_PROPERTY_TYPE_0")
 
 	fatFailOut := filepath.Join(tmpDir, "fail_mismatch.fat")
@@ -602,14 +644,14 @@ func TestRustGNUProperty_TierMismatchAndOverride(t *testing.T) {
 func TestRustOriginRPathWarning(t *testing.T) {
 	t.Parallel()
 	arch, lowTier, _, _, gnuTriple := rustHostConfig(t)
-	requireOrSkipRustTarget(t, gnuTriple)
+	toolchain := requireOrSkipRustTarget(t, gnuTriple)
 
 	tmpDir := t.TempDir()
 	crateDir := filepath.Join(tmpDir, "crate")
-	writeOfflineRustCrate(t, crateDir, rustCrateName)
+	writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 
 	flags := append(canonicalTestRustflags(arch, lowTier), "-C", "link-arg=-Wl,-rpath,$ORIGIN/lib")
-	originBin := buildCargoVariantBinary(t, crateDir, gnuTriple, filepath.Join(tmpDir, "target-origin"), flags)
+	originBin := buildCargoVariantBinary(t, crateDir, gnuTriple, filepath.Join(tmpDir, "target-origin"), toolchain, flags)
 
 	ef, err := elf.Open(originBin)
 	require.NoError(t, err)
@@ -639,14 +681,14 @@ func TestRustOriginRPathWarning(t *testing.T) {
 
 func TestRustCrossArchARM64MuslManifest(t *testing.T) {
 	t.Parallel()
-	requireOrSkipRustTarget(t, rustTripleARM64Musl)
+	toolchain := requireOrSkipRustTarget(t, rustTripleARM64Musl)
 
 	tmpDir := t.TempDir()
 	armStub := filepath.Join(tmpDir, "arm64-minimal-stub")
 	require.NoError(t, buildStubForArch(archARM64, launcherMinimalProfile, armStub))
 
 	crateDir := filepath.Join(tmpDir, "crate")
-	writeOfflineRustCrate(t, crateDir, rustCrateName)
+	writeOfflineRustCrate(t, crateDir, rustCrateName, toolchain)
 
 	fatOut := filepath.Join(tmpDir, "arm64_cross.fat")
 	manifestPath := filepath.Join(tmpDir, "arm64_manifest.yaml")
@@ -667,7 +709,7 @@ variants:
 `, fatOut, armStub, rustTripleARM64Musl, rustFlagOff, manifestARM64Base, rustCrossTargetARM64Level)
 	require.NoError(t, os.WriteFile(manifestPath, []byte(manifestYAML), privateFilePerm))
 
-	env := cleanCargoEnv("")
+	env := cleanCargoEnv(toolchain, "")
 	stdout, stderr, err := runCLIWithSeparateStreams(t, tmpDir, env, inputPackCommand, rustFlagManifest, manifestPath)
 	require.NoError(t, err, "cross-arch arm64 cargo manifest pack failed\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 

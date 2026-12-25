@@ -63,24 +63,7 @@ var arm64MicroarchToRustFeature = func() map[string]string {
 
 var arm64ISAFeatureTiers = func() map[string]string {
 	presets := map[string]string{
-		"v8a":   ARM64v8_0,
-		"v8.0a": ARM64v8_0,
-		"v8.1a": ARM64v8_1,
-		"v8.2a": ARM64v8_2,
-		"v8.3a": ARM64v8_3,
-		"v8.4a": ARM64v8_4,
-		"v8.5a": ARM64v8_5,
-		"v8.6a": ARM64v8_6,
-		"v8.7a": ARM64v8_7,
-		"v8.8a": ARM64v8_8,
-		"v8.9a": ARM64v8_9,
-		"v9a":   ARM64v9_0,
-		"v9.0a": ARM64v9_0,
-		"v9.1a": ARM64v9_1,
-		"v9.2a": ARM64v9_2,
-		"v9.3a": ARM64v9_3,
-		"v9.4a": ARM64v9_4,
-		"v9.5a": ARM64v9_5,
+		"v8a": ARM64v8_0,
 	}
 	for _, spec := range arm64RustFeatureSpecs {
 		presets[spec.rustName] = spec.tier
@@ -135,6 +118,24 @@ var arm64RejectedNonDAGFeatures = map[string]struct{}{
 	"ssve-fp8fma":  {},
 	"ssve-fp8dot2": {},
 	"ssve-fp8dot4": {},
+	// LLVM +v8.1a..+v9.5a meta-features implicitly enable non-DAG or out-of-tier extensions
+	// (such as rdm, dpb, paca, pacg, and bti); require explicit DAG-derived feature tokens instead.
+	"v8.1a": {},
+	"v8.2a": {},
+	"v8.3a": {},
+	"v8.4a": {},
+	"v8.5a": {},
+	"v8.6a": {},
+	"v8.7a": {},
+	"v8.8a": {},
+	"v8.9a": {},
+	"v9a":   {},
+	"v9.0a": {},
+	"v9.1a": {},
+	"v9.2a": {},
+	"v9.3a": {},
+	"v9.4a": {},
+	"v9.5a": {},
 }
 
 var amd64ISAFeatureTiers = map[string]string{
@@ -235,6 +236,9 @@ func ValidateRustflagsForTier(arch, tier string, flags []string) error {
 	for _, flag := range flags {
 		if strings.ContainsAny(flag, "\x00\x1f") {
 			return fmt.Errorf("rustflag %q contains forbidden control byte (NUL or 0x1f)", flag)
+		}
+		if strings.HasPrefix(strings.TrimSpace(flag), "@") {
+			return fmt.Errorf("rustflag %q response files (@file) are not allowed for deterministic tier validation", flag)
 		}
 	}
 

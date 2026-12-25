@@ -1077,6 +1077,13 @@ jobs:
           MICROFAT_RUNTIME_FIXTURES=required MICROFAT_MOUNT_BACKEND=sudo \
             go test -race -v ./tests/e2e -run "${pattern}" -count=1 -timeout=15m \
             | tee .work/runtime-qualification/e2e-qualification.log
+      - name: Qualify native Rust ELF packaging and dispatch
+        run: |
+          set -o pipefail
+          mkdir -p .work/runtime-qualification
+          MICROFAT_RUST_TARGETS=required \
+            go test -race -v ./tests/e2e -run '^TestRust(DispatchMatrix_MuslAndGnu|Manifest_CargoAndExec|OriginRPathWarning)$' -count=1 -timeout=10m \
+            | tee .work/runtime-qualification/rust-packaging.log
       - name: Validate native isolated peak-memory measurement and process cleanup
         run: |
           set -o pipefail
@@ -1196,6 +1203,7 @@ jobs:
       - name: Run integration checks
         env:
           MICROFAT_TEST_LEAKS: '1'
+          MICROFAT_RUST_TARGETS: 'required'
         run: |
           tooling_path=$(bash scripts/tooling-path.sh)
           export PATH="$tooling_path"
