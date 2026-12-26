@@ -54,6 +54,9 @@ deduplication, cold memfd / warm cache startup latency, and optional workload th
 			if err != nil {
 				return err
 			}
+			if err := validateEvalVariantFlags(cmd, variantDir, rawVariants); err != nil {
+				return err
+			}
 			actualStub, err := builder.ResolveStubWithOptions(builder.ResolveStubOptions{
 				CLIStub:    stubPath,
 				CLIProfile: stubProfile,
@@ -151,20 +154,27 @@ func validateEvalFlags(
 	return nil
 }
 
+func validateEvalVariantFlags(cmd *cobra.Command, variantDir string, rawVariants []string) error {
+	dirChanged := cmd.Flags().Changed("variant-dir")
+	if dirChanged && strings.TrimSpace(variantDir) == "" {
+		return errors.New("flag --variant-dir cannot be empty")
+	}
+	if dirChanged && len(rawVariants) > 0 {
+		return errors.New("flag --variant-dir cannot be combined with --variant")
+	}
+	if !dirChanged && len(rawVariants) == 0 {
+		return errors.New("either --variant or --variant-dir is required")
+	}
+	return nil
+}
+
 func resolveEvalVariants(
 	cmd *cobra.Command,
 	variantDir string,
 	rawVariants []string,
 	targetArch, stubPath string,
 ) (map[string]string, error) {
-	dirChanged := cmd.Flags().Changed("variant-dir")
-	if dirChanged && strings.TrimSpace(variantDir) == "" {
-		return nil, errors.New("flag --variant-dir cannot be empty")
-	}
-	if dirChanged && len(rawVariants) > 0 {
-		return nil, errors.New("flag --variant-dir cannot be combined with --variant")
-	}
-	if dirChanged {
+	if cmd.Flags().Changed("variant-dir") {
 		res, err := pack.DiscoverVariants(pack.DiscoverOptions{
 			Dir:          variantDir,
 			TargetOS:     "linux",
@@ -175,9 +185,6 @@ func resolveEvalVariants(
 			return nil, fmt.Errorf("auto-discovering variants in %s: %w", variantDir, err)
 		}
 		return res.Variants, nil
-	}
-	if len(rawVariants) == 0 {
-		return nil, errors.New("either --variant or --variant-dir is required")
 	}
 	return parseRawVariants(rawVariants)
 }
