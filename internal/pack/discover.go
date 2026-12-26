@@ -107,16 +107,16 @@ func DiscoverVariants(opts DiscoverOptions) (*DiscoveryResult, error) {
 	}
 
 	cleanDir := filepath.Clean(opts.Dir)
-	dirInfo, err := os.Stat(cleanDir)
+	walkRoot, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve variant dir %s: %w", ErrVariantNotFound, cleanDir, err)
+	}
+	dirInfo, err := os.Stat(walkRoot)
 	if err != nil {
 		return nil, fmt.Errorf("%w: stat variant dir %s: %w", ErrVariantNotFound, cleanDir, err)
 	}
 	if !dirInfo.IsDir() {
 		return nil, fmt.Errorf("%w: variant dir %s is not a directory", ErrVariantNotFound, cleanDir)
-	}
-	walkRoot, err := filepath.EvalSymlinks(cleanDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: resolve variant dir %s: %w", ErrVariantNotFound, cleanDir, err)
 	}
 
 	state := &discoveryState{
@@ -134,10 +134,7 @@ func DiscoverVariants(opts DiscoverOptions) (*DiscoveryResult, error) {
 		if path == walkRoot {
 			return nil
 		}
-		rel, relErr := filepath.Rel(walkRoot, path)
-		if relErr != nil {
-			return relErr
-		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(path, walkRoot), string(filepath.Separator))
 		depth := strings.Count(rel, string(filepath.Separator)) + 1
 		if d.IsDir() {
 			if depth >= maxDepth {
@@ -205,10 +202,6 @@ func (s *discoveryState) inspectCandidate(path string) error {
 	if preStat.Size() > format.MaxPayloadSize {
 		isELF, peekErr := peekHasELFMagic(path)
 		if peekErr != nil {
-			if errors.Is(peekErr, os.ErrNotExist) {
-				s.skipped = append(s.skipped, path)
-				return nil
-			}
 			return fmt.Errorf("opening candidate %s: %w", path, peekErr)
 		}
 		if !isELF {
@@ -227,11 +220,7 @@ func (s *discoveryState) inspectCandidate(path string) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	fi, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat candidate %s: %w", path, err)
-	}
-	if s.isExcluded(fi) || format.IsFatBinary(f, size) {
+	if format.IsFatBinary(f, size) {
 		s.skipped = append(s.skipped, path)
 		return nil
 	}
@@ -270,12 +259,18 @@ func (s *discoveryState) inspectCandidate(path string) error {
 func peekHasELFMagic(path string) (bool, error) {
 	f, err := inputfile.Open(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
 		return false, err
 	}
 	defer func() { _ = f.Close() }()
+	return hasELFMagicReader(f)
+}
 
+func hasELFMagicReader(r io.Reader) (bool, error) {
 	var magic [len(elf.ELFMAG)]byte
-	_, err = io.ReadFull(f, magic[:])
+	_, err := io.ReadFull(r, magic[:])
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return false, nil
 	}
