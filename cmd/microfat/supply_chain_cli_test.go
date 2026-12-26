@@ -246,6 +246,48 @@ func TestInspectBuildInfoCLI(t *testing.T) {
 	assert.Contains(t, rendered, "GOARM64=v8.0")
 	assert.Contains(t, rendered, "! example.com/dep")
 	assert.Contains(t, rendered, "v8.5: v1.2.0")
+
+	var rustBuf bytes.Buffer
+	printInspectBuildInfo(&rustBuf, &pack.BinaryBuildInfo{
+		BinarySHA256: "abc",
+		Stub:         pack.StubBuildInfo{Engine: format.StubEngineRustMinimal, SHA256: "def"},
+		Variants: []pack.VariantBuildInfo{
+			{
+				Level:          "v1",
+				BuildInfoError: "no go buildinfo",
+				HasRustDeps:    true,
+				RustDeps:       []pack.CrateDep{{Name: "serde", Version: "1.0.219"}},
+				FDOPackage:     &pack.FDOPackageMetadata{Type: "deb", Name: "rustsvc", Version: "2.0.0"},
+			},
+			{
+				Level:           "v3",
+				BuildInfoError:  "no go buildinfo",
+				RustDepsError:   "corrupt .dep-v0",
+				FDOPackage:      &pack.FDOPackageMetadata{Type: "deb", Version: "2.0.0"},
+				FDOPackageError: "bad FDO JSON",
+			},
+			{
+				Level:           "v4",
+				BuildInfoError:  "no go buildinfo",
+				FDOPackageError: "bad FDO JSON",
+			},
+		},
+	})
+	rustRendered := rustBuf.String()
+	assert.Contains(t, rustRendered, "FDO package: deb rustsvc 2.0.0\n")
+	assert.Contains(t, rustRendered, "FDO package: deb 2.0.0\n")
+	assert.Contains(t, rustRendered, "serde@1.0.219")
+	assert.Contains(t, rustRendered, "corrupt .dep-v0")
+	assert.Contains(t, rustRendered, "bad FDO JSON")
+	converted := convertVariantBuildInfos([]pack.VariantBuildInfo{{
+		Level:       "v1",
+		HasRustDeps: true,
+		RustDeps:    []pack.CrateDep{{Name: "serde", Version: "1.0.219"}},
+		FDOPackage:  &pack.FDOPackageMetadata{Type: "deb", Name: "rustsvc", Version: "2.0.0"},
+	}})
+	require.Len(t, converted, 1)
+	assert.True(t, converted[0].HasRustDeps)
+	assert.Equal(t, "rustsvc", converted[0].FDOPackageName)
 }
 
 func TestExtractCLIWorkflowsAndErrors(t *testing.T) {
@@ -555,7 +597,8 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 
 	assert.Empty(t, convertCrateDeps(nil))
 	assert.Empty(t, convertModuleDeps(nil))
-	assert.NotEmpty(t, convertCrateDeps([]pack.CrateDep{{Name: "a", Version: supplySampleVer}}))
+	convertedCrates := convertCrateDeps([]pack.CrateDep{{Name: "a", Version: supplySampleVer, Source: "registry", Kind: "runtime"}})
+	assert.Equal(t, []sbom.CrateDep{{Name: "a", Version: supplySampleVer, Source: "registry", Kind: "runtime"}}, convertedCrates)
 	assert.NotEmpty(t, convertModuleDeps([]pack.ModuleDep{{Path: "example.com/a", Version: supplySampleVer}}))
 	_, err = renderBinarySBOM(sbom.FormatCycloneDX, sbom.BinaryArtifact{}, sbom.GeneratorMetadata{})
 	require.ErrorContains(t, err, "generating cyclonedx-json SBOM")

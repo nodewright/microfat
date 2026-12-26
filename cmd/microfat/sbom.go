@@ -269,7 +269,7 @@ func convertCrateDeps(in []pack.CrateDep) []sbom.CrateDep {
 	}
 	out := make([]sbom.CrateDep, len(in))
 	for i, c := range in {
-		out[i] = sbom.CrateDep{Name: c.Name, Version: c.Version}
+		out[i] = sbom.CrateDep{Name: c.Name, Version: c.Version, Source: c.Source, Kind: c.Kind}
 	}
 	return out
 }
@@ -277,7 +277,7 @@ func convertCrateDeps(in []pack.CrateDep) []sbom.CrateDep {
 func convertVariantBuildInfos(in []pack.VariantBuildInfo) []sbom.VariantInventory {
 	out := make([]sbom.VariantInventory, len(in))
 	for i, v := range in {
-		out[i] = sbom.VariantInventory{
+		vi := sbom.VariantInventory{
 			Level:            v.Level,
 			SHA256:           v.SHA256,
 			UncompressedSize: v.UncompressedSize,
@@ -292,7 +292,15 @@ func convertVariantBuildInfos(in []pack.VariantBuildInfo) []sbom.VariantInventor
 			GOARM64:          v.GOARM64,
 			Settings:         v.Settings,
 			Deps:             convertModuleDeps(v.Deps),
+			HasRustDeps:      v.HasRustDeps,
+			RustDeps:         convertCrateDeps(v.RustDeps),
 		}
+		if v.FDOPackage != nil {
+			vi.FDOPackageType = v.FDOPackage.Type
+			vi.FDOPackageName = v.FDOPackage.Name
+			vi.FDOPackageVersion = v.FDOPackage.Version
+		}
+		out[i] = vi
 	}
 	return out
 }
