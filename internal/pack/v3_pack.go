@@ -1875,7 +1875,7 @@ func writeV3FatBinaryFile(
 	if _, err := format.WriteV3IndexAndTrailer(tmpFile, v3Idx, currentOffset); err != nil {
 		return nil, fmt.Errorf("writing format v3 index and trailer: %w", err)
 	}
-	if err := finalizeOutputFile(tmpFile, tmpPath, opts.OutputPath, opts.Permissions); err != nil {
+	if err := finalizeVerifiedOutputFile(tmpFile, tmpPath, opts); err != nil {
 		return nil, err
 	}
 	return v3Idx.ToIndex(), nil

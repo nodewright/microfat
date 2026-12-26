@@ -47,6 +47,8 @@ type BuildOptions struct {
 	AllowMixedABI         bool
 	AllowTierMismatch     bool
 	ABIReportCallback     func(report *pack.ArtifactABIReport)
+	VerifyOutput          bool
+	VerifyReportCallback  func(report *pack.PostPackVerifyReport)
 	Profile               string
 	Compression           string
 	CompressionLevel      string
@@ -72,6 +74,7 @@ type BuildResult struct {
 	Index             *format.Index
 	ABIReport         *pack.ArtifactABIReport
 	V3PruneReport     *pack.V3PruneReport
+	VerifyReport      *pack.PostPackVerifyReport
 	OutputPath        string
 	IntermediatesDir  string
 	CompiledVariants  map[string]string // level -> temporary binary path
@@ -327,6 +330,15 @@ func buildAndPackageWithStaging(
 		}
 	}
 
+	var verifyReport *pack.PostPackVerifyReport
+	userVerifyCB := opts.VerifyReportCallback
+	opts.VerifyReportCallback = func(report *pack.PostPackVerifyReport) {
+		verifyReport = report
+		if userVerifyCB != nil {
+			userVerifyCB(report)
+		}
+	}
+
 	budget := opts.MemoryBudget
 	if budget == nil {
 		budget = pack.NewMemoryBudget()
@@ -385,6 +397,7 @@ func buildAndPackageWithStaging(
 		Index:             idx,
 		ABIReport:         artifactABIReport,
 		V3PruneReport:     pruneReport,
+		VerifyReport:      verifyReport,
 		OutputPath:        finalOutput,
 		IntermediatesDir:  tmpDir,
 		CompiledVariants:  compiledMap,
@@ -823,6 +836,8 @@ func assemblePackOptions(
 	packOpts.AllowMixedABI = opts.AllowMixedABI
 	packOpts.AllowTierMismatch = opts.AllowTierMismatch
 	packOpts.ABIReportCallback = opts.ABIReportCallback
+	packOpts.VerifyOutput = opts.VerifyOutput
+	packOpts.VerifyReportCallback = opts.VerifyReportCallback
 	if m.FormatVersion != 0 {
 		packOpts.FormatVersion = m.FormatVersion
 	}

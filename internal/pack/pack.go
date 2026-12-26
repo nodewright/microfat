@@ -87,6 +87,8 @@ type Options struct {
 	AllowMixedABI          bool                                      // Allow packaging variants with differing declared ABI requirements
 	AllowTierMismatch      bool                                      // Allow declared microarchitecture tier mismatches with warning
 	ABIReportCallback      func(report *ArtifactABIReport)           // Optional callback receiving the aggregate ABI report
+	VerifyOutput           bool                                      // Atomically verify integrity and buildinfo drift before rename
+	VerifyReportCallback   func(report *PostPackVerifyReport)        // Optional callback receiving post-pack verification report
 	WarnFunc               WarnFunc                                  // Optional diagnostic warning callback for non-fatal assembly telemetry
 	VariantValidator       func(level, snapshottedPath string) error // Optional validator on snapshotted variants
 	OwnedVariantDir        string                                    // Optional private 0700 EUID-owned dir for in-place variant handoff
@@ -385,8 +387,8 @@ func Pack(opts Options) (*format.Index, error) {
 		return nil, fmt.Errorf("writing index and trailer: %w", err)
 	}
 
-	// 5. Sync, chmod and atomically move
-	if err := finalizeOutputFile(tmpFile, tmpPath, opts.OutputPath, opts.Permissions); err != nil {
+	// 5. Optionally verify staged artifact, sync, chmod and atomically move
+	if err := finalizeVerifiedOutputFile(tmpFile, tmpPath, &opts); err != nil {
 		return nil, err
 	}
 
