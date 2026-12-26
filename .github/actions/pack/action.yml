@@ -1,0 +1,146 @@
+name: Pack with microfat
+description: Package Linux ELF microarchitecture variants into a verified self-dispatching fat binary (requires microfat >= v0.7.0 for --variant-dir and --verify)
+
+inputs:
+  manifest:
+    description: Path to a declarative YAML/JSON manifest file
+    required: false
+    default: ''
+  variant-dir:
+    description: Directory to auto-discover Linux ELF variants (requires microfat >= v0.7.0)
+    required: false
+    default: ''
+  variants:
+    description: Whitespace- or newline-separated <level>=<path> entries
+    required: false
+    default: ''
+  output:
+    description: Output path for the packaged fat binary (required unless set in manifest)
+    required: false
+    default: ''
+  name:
+    description: Application name embedded in the fat binary manifest
+    required: false
+    default: ''
+  arch:
+    description: Target architecture (amd64 or arm64)
+    required: false
+    default: ''
+  format-version:
+    description: Container format version (2 or 3)
+    required: false
+    default: ''
+  stub-profile:
+    description: Launcher stub profile (minimal or full)
+    required: false
+    default: ''
+  profile:
+    description: Compression profile (latency, balanced, size)
+    required: false
+    default: ''
+  compression:
+    description: Compression codec override (zstd, lz4, none)
+    required: false
+    default: ''
+  prune-redundant:
+    description: Statically alias redundant higher Format v3 tiers (true/false)
+    required: false
+    default: 'false'
+  fs-verity:
+    description: Embed Format v3 fs-verity Merkle root digests (true/false)
+    required: false
+    default: 'false'
+  verify:
+    description: Atomically verify integrity and buildinfo drift before rename (true/false; requires microfat >= v0.7.0)
+    required: false
+    default: 'true'
+  source-date-epoch:
+    description: Optional reproducible SOURCE_DATE_EPOCH Unix seconds
+    required: false
+    default: ''
+
+outputs:
+  output:
+    description: Path to the packaged fat binary when provided
+    value: ${{ steps.pack.outputs.output }}
+  sha256:
+    description: SHA-256 hex digest of the packaged fat binary when output exists
+    value: ${{ steps.pack.outputs.sha256 }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run microfat pack
+      id: pack
+      shell: bash
+      env:
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_VARIANT_DIR: ${{ inputs.variant-dir }}
+        INPUT_VARIANTS: ${{ inputs.variants }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_NAME: ${{ inputs.name }}
+        INPUT_ARCH: ${{ inputs.arch }}
+        INPUT_FORMAT_VERSION: ${{ inputs.format-version }}
+        INPUT_STUB_PROFILE: ${{ inputs.stub-profile }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_COMPRESSION: ${{ inputs.compression }}
+        INPUT_PRUNE_REDUNDANT: ${{ inputs.prune-redundant }}
+        INPUT_FS_VERITY: ${{ inputs.fs-verity }}
+        INPUT_VERIFY: ${{ inputs.verify }}
+        INPUT_SOURCE_DATE_EPOCH: ${{ inputs.source-date-epoch }}
+      run: |
+        set -euo pipefail
+        IFS=$'\n\t'
+
+        validate_bool() {
+          local name="$1" val="$2"
+          if [[ "${val}" != "true" && "${val}" != "false" ]]; then
+            echo "invalid boolean input ${name}='${val}': expected true or false" >&2
+            exit 1
+          fi
+        }
+        validate_bool "prune-redundant" "${INPUT_PRUNE_REDUNDANT}"
+        validate_bool "fs-verity" "${INPUT_FS_VERITY}"
+        validate_bool "verify" "${INPUT_VERIFY}"
+
+        if [[ "${INPUT_OUTPUT}" == *$'\n'* || "${INPUT_OUTPUT}" == *$'\r'* ]]; then
+          echo "output input must not contain newlines" >&2
+          exit 1
+        fi
+        if [[ -z "${INPUT_MANIFEST}" && -z "${INPUT_OUTPUT}" ]]; then
+          echo "output input is required when manifest is not set" >&2
+          exit 1
+        fi
+
+        args=(pack)
+        [[ -n "${INPUT_MANIFEST}" ]] && args+=(--manifest "${INPUT_MANIFEST}")
+        [[ -n "${INPUT_VARIANT_DIR}" ]] && args+=(--variant-dir "${INPUT_VARIANT_DIR}")
+        if [[ -n "${INPUT_VARIANTS}" ]]; then
+          while IFS= read -r token; do
+            [[ -n "${token}" ]] && args+=(-v "${token}")
+          done < <(printf '%s\n' "${INPUT_VARIANTS}" | tr '[:space:]' '\n')
+        fi
+        [[ -n "${INPUT_OUTPUT}" ]] && args+=(--output "${INPUT_OUTPUT}")
+        [[ -n "${INPUT_NAME}" ]] && args+=(--name "${INPUT_NAME}")
+        [[ -n "${INPUT_ARCH}" ]] && args+=(--arch "${INPUT_ARCH}")
+        [[ -n "${INPUT_FORMAT_VERSION}" ]] && args+=(--format-version "${INPUT_FORMAT_VERSION}")
+        [[ -n "${INPUT_STUB_PROFILE}" ]] && args+=(--stub-profile "${INPUT_STUB_PROFILE}")
+        [[ -n "${INPUT_PROFILE}" ]] && args+=(--profile "${INPUT_PROFILE}")
+        [[ -n "${INPUT_COMPRESSION}" ]] && args+=(--compression "${INPUT_COMPRESSION}")
+        [[ "${INPUT_PRUNE_REDUNDANT}" == "true" ]] && args+=(--prune-redundant)
+        [[ "${INPUT_FS_VERITY}" == "true" ]] && args+=(--fs-verity)
+        [[ "${INPUT_VERIFY}" == "true" ]] && args+=(--verify)
+
+        if [[ -n "${INPUT_SOURCE_DATE_EPOCH}" ]]; then
+          export SOURCE_DATE_EPOCH="${INPUT_SOURCE_DATE_EPOCH}"
+        fi
+
+        microfat "${args[@]}"
+
+        digest=""
+        if [[ -n "${INPUT_OUTPUT}" && -f "${INPUT_OUTPUT}" ]]; then
+          raw_sum="$(sha256sum < "${INPUT_OUTPUT}")"
+          digest="${raw_sum%% *}"
+        fi
+        printf 'output=%s\n' "${INPUT_OUTPUT}" >> "${GITHUB_OUTPUT}"
+        printf 'sha256=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
