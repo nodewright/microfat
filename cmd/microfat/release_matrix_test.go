@@ -420,13 +420,14 @@ func verifyReleaseSBOMs(t *testing.T, distDir string, hasSBOMTool, releaseTestsR
 			lockedRaw, lockErr := os.ReadFile("../../rust/Cargo.lock")
 			require.NoError(t, lockErr)
 			var curName, curVer string
+			var curHasSource bool
 			checkLocked := func() {
-				if curName != "" && curVer != "" && !strings.HasPrefix(curName, "microfat-stub-") {
+				if curHasSource && curName != "" && curVer != "" && !strings.HasPrefix(curName, "microfat-stub-") {
 					gotCrate, ok := inv.AllCrateDependencies[curName]
 					assert.True(t, ok, "missing Cargo.lock crate %s in %s", curName, archiveName)
 					assert.Equal(t, curVer, gotCrate.Version, "Cargo.lock version mismatch for %s", curName)
 				}
-				curName, curVer = "", ""
+				curName, curVer, curHasSource = "", "", false
 			}
 			for line := range strings.SplitSeq(string(lockedRaw), "\n") {
 				trimmed := strings.TrimSpace(line)
@@ -438,6 +439,8 @@ func verifyReleaseSBOMs(t *testing.T, distDir string, hasSBOMTool, releaseTestsR
 					curName = strings.TrimSuffix(rest, `"`)
 				} else if rest, ok := strings.CutPrefix(trimmed, `version = "`); ok {
 					curVer = strings.TrimSuffix(rest, `"`)
+				} else if strings.HasPrefix(trimmed, "source = ") {
+					curHasSource = true
 				}
 			}
 			checkLocked()

@@ -390,7 +390,7 @@ tasks:
       cd rust
       cargo test --workspace
   test-rust-miri:
-    desc: Run Miri undefined-behavior checks on pure microfat-stub-core unit and conformance tests
+    desc: Run Miri undefined-behavior checks on microfat-stub-core and microfat-runtimeinfo unit and conformance tests
     preconditions:
     - sh: command -v cargo >/dev/null && command -v rustup >/dev/null
       msg: Install pinned Miri nightly toolchain {{.RUST_MIRI_TOOLCHAIN}}; Miri checks cannot be skipped
@@ -401,6 +401,7 @@ tasks:
       export MIRIFLAGS="-Zmiri-disable-isolation"
       cd rust
       cargo miri test -p microfat-stub-core --lib
+      cargo miri test -p microfat-runtimeinfo --lib
   coverage-rust:
     desc: Measure Rust core line coverage with cargo-llvm-cov and enforce at least 95 percent
     preconditions:
@@ -412,7 +413,7 @@ tasks:
       export RUSTUP_TOOLCHAIN={{.RUST_VERSION | shellQuote}}
       mkdir -p .work/tests
       cd rust
-      cargo llvm-cov --no-cfg-coverage -p microfat-stub-core --lib --lcov --output-path ../.work/tests/rust-core.lcov --fail-under-lines {{.RUST_COVERAGE_THRESHOLD | shellQuote}}
+      cargo llvm-cov --no-cfg-coverage -p microfat-stub-core -p microfat-runtimeinfo --lib --lcov --output-path ../.work/tests/rust-core.lcov --fail-under-lines {{.RUST_COVERAGE_THRESHOLD | shellQuote}}
       cargo llvm-cov report --summary-only
   vuln-rust:
     desc: Run cargo-audit advisories and cargo-deny policy checks on Rust dependencies
