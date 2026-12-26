@@ -1,0 +1,76 @@
+name: Extended Fuzzing
+
+on:
+  schedule:
+    - cron: '41 2 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: Per-target Go fuzz duration (e.g. 60s or 2m)
+        type: string
+        default: '60s'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz-extended:
+    name: Extended Parser and Boundary Fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read shared tool versions
+        id: toolchain
+        uses: ./.github/actions/toolchain-config
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned Task
+        uses: ./.github/actions/setup-task
+        with:
+          version: ${{ steps.toolchain.outputs.task }}
+
+      - name: Run extended fuzz targets
+        env:
+          INPUT_FUZZTIME: ${{ inputs.fuzztime }}
+        run: |
+          FUZZTIME="${INPUT_FUZZTIME:-60s}"
+          if [[ ! "${FUZZTIME}" =~ ^[1-9][0-9]*(s|m)$ ]]; then
+            echo "invalid fuzztime '${FUZZTIME}': expected ^[1-9][0-9]*(s|m)$" >&2
+            exit 1
+          fi
+          unit="${FUZZTIME: -1}"
+          num="${FUZZTIME%?}"
+          secs="${num}"
+          if [[ "${unit}" == "m" ]]; then
+            secs=$((num * 60))
+          fi
+          if ((secs > 180)); then
+            echo "invalid fuzztime '${FUZZTIME}': maximum per-target duration is 180s (3m)" >&2
+            exit 1
+          fi
+          task fuzz FUZZTIME="${FUZZTIME}"
+
+      - name: Upload fuzz crash corpus
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: internal/**/testdata/fuzz/**
