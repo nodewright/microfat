@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
@@ -205,8 +207,12 @@ func TestDiscoverVariants_GoAndNonGoLayouts(t *testing.T) {
 		ok, peekErr := peekHasELFMagic(tinyNonELF)
 		require.NoError(t, peekErr)
 		assert.False(t, ok)
-		_, peekErr = peekHasELFMagic(filepath.Join(realRoot, "absent"))
-		require.ErrorIs(t, peekErr, os.ErrNotExist)
+		ok, peekErr = peekHasELFMagic(filepath.Join(realRoot, "absent"))
+		require.NoError(t, peekErr)
+		assert.False(t, ok)
+		ok, peekErr = hasELFMagicReader(iotest.ErrReader(errors.New("read failed")))
+		require.ErrorContains(t, peekErr, "read failed")
+		assert.False(t, ok)
 	})
 }
 
