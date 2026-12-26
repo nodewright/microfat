@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -22,17 +24,30 @@ const (
 	testPkgVersion = "0.6.0"
 )
 
-func makeArchiveFile(t *testing.T, dir, name string) (path string, sum string) {
+func makeArchiveFile(t *testing.T, dir, name string, machine elf.Machine) (path string, sum string) {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	for _, bin := range []string{"microfat", "microfat-stub", "microfat-stub-minimal"} {
-		data := []byte("\x7fELF-" + bin)
+		data := make([]byte, 64+len(bin))
+		copy(data[:4], elf.ELFMAG)
+		data[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		data[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		data[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		binary.LittleEndian.PutUint16(data[16:], uint16(elf.ET_EXEC))
+		binary.LittleEndian.PutUint16(data[18:], uint16(machine))
+		binary.LittleEndian.PutUint32(data[20:], uint32(elf.EV_CURRENT))
+		binary.LittleEndian.PutUint16(data[52:], 64)
+		copy(data[64:], bin)
 		require.NoError(t, tw.WriteHeader(&tar.Header{Name: bin, Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(data))}))
 		_, err := tw.Write(data)
 		require.NoError(t, err)
 	}
+	lic := []byte("Apache-2.0\n")
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "LICENSE", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(lic))}))
+	_, err := tw.Write(lic)
+	require.NoError(t, err)
 	require.NoError(t, tw.Close())
 	require.NoError(t, gz.Close())
 	raw := buf.Bytes()
@@ -45,8 +60,8 @@ func makeArchiveFile(t *testing.T, dir, name string) (path string, sum string) {
 func TestRun(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	amdPath, amdSum := makeArchiveFile(t, dir, distpkg.ArchiveName(testPkgVersion, "amd64"))
-	armPath, armSum := makeArchiveFile(t, dir, distpkg.ArchiveName(testPkgVersion, "arm64"))
+	amdPath, amdSum := makeArchiveFile(t, dir, distpkg.ArchiveName(testPkgVersion, "amd64"), elf.EM_X86_64)
+	armPath, armSum := makeArchiveFile(t, dir, distpkg.ArchiveName(testPkgVersion, "arm64"), elf.EM_AARCH64)
 	sumsPath := filepath.Join(dir, "checksums.txt")
 	sumsRaw := amdSum + "  " + distpkg.ArchiveName(testPkgVersion, "amd64") + "\n" +
 		armSum + "  " + distpkg.ArchiveName(testPkgVersion, "arm64") + "\n"
@@ -67,7 +82,6 @@ func TestRun(t *testing.T) {
 	assert.Contains(t, stdout.String(), "rpm/microfat-"+testPkgVersion+"-1.aarch64.rpm")
 	assert.Contains(t, stdout.String(), "nix/flake.nix")
 
-	// Metadata-only mode succeeds without archives.
 	stdout.Reset()
 	stderr.Reset()
 	metaOut := filepath.Join(dir, "meta")
@@ -76,7 +90,6 @@ func TestRun(t *testing.T) {
 	assert.Contains(t, stdout.String(), "aur/PKGBUILD")
 	assert.NotContains(t, stdout.String(), ".deb")
 
-	// Error cases.
 	for _, args := range [][]string{
 		{"--unknown"},
 		{flagVersion, testPkgVersion},

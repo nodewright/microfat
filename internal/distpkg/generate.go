@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	outDirMode  = 0o750
-	outFileMode = 0o600
+	// #nosec G301 -- public distribution package output directory
+	outDirMode = 0o755
+	// #nosec G306 -- public distribution package artifact (readable by _apt and rpm)
+	outFileMode = 0o644
 )
 
 // GenerateOptions configures deterministic generation of distribution package artifacts.
