@@ -834,6 +834,12 @@ tasks:
     - |-
       {{.TASK_ENV}}
       MICROFAT_TEST_LEAKS=1 bash scripts/test-profiles.sh test
+  test-fips:
+    desc: Run core Go packages under GOFIPS140=v1.0.0 and GODEBUG=fips140=only
+    cmds:
+    - |-
+      {{.TASK_ENV}}
+      GOFIPS140=v1.0.0 GODEBUG=fips140=only "$GO" test ./internal/format ./internal/microarch ./internal/cgroup ./internal/codec ./internal/tlsclient ./internal/vex ./internal/sbom ./internal/pack ./internal/lifecycle ./internal/cache ./internal/install ./internal/installrelease ./internal/homebrew ./internal/eval ./runtimeinfo ./runtimeinit
   test-dx:
     desc: Verify formatting, terminal behavior, port ownership and cleanup
     cmds:

@@ -1,0 +1,46 @@
+name: FIPS 140-3 Compatibility
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fips:
+    name: Go FIPS 140-3 Compatibility Lane
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOTOOLCHAIN: local
+      GOFIPS140: v1.0.0
+      GODEBUG: fips140=only
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read shared tool versions
+        id: toolchain
+        uses: ./.github/actions/toolchain-config
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install pinned Task
+        uses: ./.github/actions/setup-task
+        with:
+          version: ${{ steps.toolchain.outputs.task }}
+
+      - name: Run core Go tests under GOFIPS140=v1.0.0
+        run: task test-fips
