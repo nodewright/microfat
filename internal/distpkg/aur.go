@@ -16,22 +16,23 @@ func renderAURPKGBUILDValidated(spec ReleaseSpec) []byte {
 pkgname=microfat-bin
 pkgver=%s
 pkgrel=1
-pkgdesc=%q
+pkgdesc='%s'
 arch=('x86_64' 'aarch64')
-url=%q
-license=(%q)
+url='%s'
+license=('%s')
 provides=('microfat')
 conflicts=('microfat')
 options=('!strip' '!debug')
-source_x86_64=(%q)
-source_aarch64=(%q)
-sha256sums_x86_64=(%q)
-sha256sums_aarch64=(%q)
+source_x86_64=('%s')
+source_aarch64=('%s')
+sha256sums_x86_64=('%s')
+sha256sums_aarch64=('%s')
 
 package() {
   install -Dm755 "${srcdir}/microfat" "${pkgdir}/usr/bin/microfat"
   install -Dm755 "${srcdir}/microfat-stub-minimal" "${pkgdir}/usr/bin/microfat-stub-minimal"
   install -Dm755 "${srcdir}/microfat-stub" "${pkgdir}/usr/bin/microfat-stub"
+  install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
 `,
 		spec.Maintainer,

@@ -4,8 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/md5" // #nosec G501 -- Debian .deb control md5sums metadata required by dpkg/APT
+	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -17,6 +21,7 @@ const (
 	arEvenDivisor    = 2
 	bytesPerKiB      = 1024
 	debBinaryContent = "2.0\n"
+	debCopyrightRel  = "usr/share/doc/microfat/copyright"
 )
 
 // BuildDeb builds a deterministic Debian APT .deb package from a checksum-verified release archive
@@ -34,15 +39,22 @@ func buildDebValidated(spec ReleaseSpec, arch string, archiveTarGz []byte) ([]by
 	if err != nil {
 		return nil, err
 	}
-	files, err := ExtractVerifiedBinaries(archiveTarGz, expectedSum)
+	rel, err := ExtractVerifiedRelease(archiveTarGz, expectedSum, arch)
 	if err != nil {
 		return nil, err
 	}
 
 	var totalBytes int64
-	for _, f := range files {
+	md5Lines := make([]string, 0, len(rel.Binaries)+1)
+	for _, f := range rel.Binaries {
 		totalBytes += int64(len(f.Data))
+		md5Lines = append(md5Lines, fmt.Sprintf("%s  usr/bin/%s", md5Hex(f.Data), f.Name))
 	}
+	totalBytes += int64(len(rel.License.Data))
+	md5Lines = append(md5Lines, fmt.Sprintf("%s  %s", md5Hex(rel.License.Data), debCopyrightRel))
+	slices.Sort(md5Lines)
+	md5sumsData := []byte(strings.Join(md5Lines, "\n") + "\n")
+
 	installedKiB := (totalBytes + bytesPerKiB - 1) / bytesPerKiB
 	modTime := time.Unix(spec.CreatedUnix, 0).UTC()
 
@@ -58,34 +70,37 @@ Description: %s
 `, spec.Version, arch, spec.Maintainer, installedKiB, spec.Homepage, spec.Description)
 
 	controlTarGz, err := buildDeterministicTarGz(modTime, func(tw *tar.Writer) error {
-		return writeTarReg(tw, "./control", []byte(controlText), 0o644, modTime)
+		if err := writeTarDir(tw, "./", modTime); err != nil {
+			return err
+		}
+		if err := writeTarReg(tw, "./control", []byte(controlText), regularFileMode, modTime); err != nil {
+			return err
+		}
+		return writeTarReg(tw, "./md5sums", md5sumsData, regularFileMode, modTime)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("building control.tar.gz: %w", err)
 	}
 
 	dataTarGz, err := buildDeterministicTarGz(modTime, func(tw *tar.Writer) error {
-		for _, dir := range []string{"./usr/", "./usr/bin/"} {
-			if err := tw.WriteHeader(&tar.Header{
-				Name:     dir,
-				Typeflag: tar.TypeDir,
-				Mode:     dirMode,
-				Uid:      0,
-				Gid:      0,
-				Uname:    packageOwnerRoot,
-				Gname:    packageOwnerRoot,
-				ModTime:  modTime,
-				Format:   tar.FormatUSTAR,
-			}); err != nil {
+		for _, dir := range []string{
+			"./",
+			"./usr/",
+			"./usr/bin/",
+			"./usr/share/",
+			"./usr/share/doc/",
+			"./usr/share/doc/microfat/",
+		} {
+			if err := writeTarDir(tw, dir, modTime); err != nil {
 				return err
 			}
 		}
-		for _, f := range files {
+		for _, f := range rel.Binaries {
 			if err := writeTarReg(tw, "./usr/bin/"+f.Name, f.Data, executableMode, modTime); err != nil {
 				return err
 			}
 		}
-		return nil
+		return writeTarReg(tw, "./"+debCopyrightRel, rel.License.Data, regularFileMode, modTime)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("building data.tar.gz: %w", err)
@@ -97,6 +112,25 @@ Description: %s
 	writeARMember(&out, "control.tar.gz", controlTarGz, spec.CreatedUnix)
 	writeARMember(&out, "data.tar.gz", dataTarGz, spec.CreatedUnix)
 	return out.Bytes(), nil
+}
+
+func md5Hex(data []byte) string {
+	sum := md5.Sum(data) // #nosec G401 -- Debian .deb control md5sums metadata required by dpkg/APT
+	return hex.EncodeToString(sum[:])
+}
+
+func writeTarDir(tw *tar.Writer, name string, modTime time.Time) error {
+	return tw.WriteHeader(&tar.Header{
+		Name:     name,
+		Typeflag: tar.TypeDir,
+		Mode:     dirMode,
+		Uid:      0,
+		Gid:      0,
+		Uname:    packageOwnerRoot,
+		Gname:    packageOwnerRoot,
+		ModTime:  modTime,
+		Format:   tar.FormatUSTAR,
+	})
 }
 
 func buildDeterministicTarGz(modTime time.Time, populate func(tw *tar.Writer) error) ([]byte, error) {
@@ -147,11 +181,11 @@ func writeTarReg(tw *tar.Writer, name string, data []byte, mode int64, modTime t
 	return err
 }
 
-func writeARMember(out *bytes.Buffer, name string, data []byte, mtime int64) {
-	_, _ = fmt.Fprintf(out, "%-16s%-12d%-6s%-6s%-8s%-10d`\n",
-		name, mtime, arZeroID, arZeroID, arMemberMode, len(data))
-	out.Write(data)
+func writeARMember(dst *bytes.Buffer, name string, data []byte, unixTime int64) {
+	_, _ = fmt.Fprintf(dst, "%-16s%-12d%-6s%-6s%-8s%-10d`\n",
+		name, unixTime, arZeroID, arZeroID, arMemberMode, len(data))
+	dst.Write(data)
 	if len(data)%arEvenDivisor == 1 {
-		out.WriteByte(arPadByte)
+		dst.WriteByte(arPadByte)
 	}
 }

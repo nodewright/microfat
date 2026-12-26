@@ -4,11 +4,13 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,20 +25,56 @@ const (
 	testVersion   = "0.6.0"
 	testEpoch     = int64(1787884200)
 	testFatMarker = "MICROFAT-TRAILER-BYTES"
+	testLicense   = "Apache License Version 2.0\n"
 )
 
-func buildTestReleaseArchive(t *testing.T, includeAll bool, extraEntry string) (archive []byte, sumHex string, cliBytes []byte) {
+func buildSyntheticELF64(machine elf.Machine, tail []byte) []byte {
+	out := make([]byte, elfHeaderBytes+len(tail))
+	copy(out[:4], elf.ELFMAG)
+	out[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+	out[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+	out[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(out[elfTypeOffset:], uint16(elf.ET_EXEC))
+	binary.LittleEndian.PutUint16(out[elfMachineOffset:], uint16(machine))
+	binary.LittleEndian.PutUint32(out[elfVersionOffset:], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint16(out[elfEhsizeOffset:], elfHeaderBytes)
+	copy(out[elfHeaderBytes:], tail)
+	return out
+}
+
+type testArchiveOpts struct {
+	arch           string
+	omitMinimal    bool
+	omitLicense    bool
+	nonExecCLI     bool
+	zeroSizeCLI    bool
+	symlinkLicense bool
+	extraEntry     string
+	trailingBytes  []byte
+}
+
+func buildTestReleaseArchiveOpts(t *testing.T, opts testArchiveOpts) (archive []byte, sumHex string, cliBytes []byte) {
 	t.Helper()
-	cliBytes = append([]byte("\x7fELF-cli-payload-"), []byte(testFatMarker)...)
+	machine := elf.EM_X86_64
+	if opts.arch == archARM64 {
+		machine = elf.EM_AARCH64
+	}
+	cliBytes = buildSyntheticELF64(machine, []byte("-cli-payload-"+testFatMarker))
+	if opts.zeroSizeCLI {
+		cliBytes = nil
+	}
+	stubFull := buildSyntheticELF64(machine, []byte("-stub-full"))
+	stubMin := buildSyntheticELF64(machine, []byte("-stub-min"))
+
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 
-	addFile := func(name string, data []byte, typ byte) {
+	addFile := func(name string, data []byte, typ byte, mode int64) {
 		hdr := &tar.Header{
 			Name:     name,
 			Typeflag: typ,
-			Mode:     executableMode,
+			Mode:     mode,
 			Size:     int64(len(data)),
 		}
 		if typ == tar.TypeSymlink {
@@ -50,23 +88,38 @@ func buildTestReleaseArchive(t *testing.T, includeAll bool, extraEntry string) (
 		}
 	}
 
-	addFile("README.md", []byte("doc"), tar.TypeReg)
-	addFile("microfat", cliBytes, tar.TypeReg)
-	addFile("microfat-stub", []byte("\x7fELF-stub-full"), tar.TypeReg)
-	if includeAll {
-		addFile("microfat-stub-minimal", []byte("\x7fELF-stub-min"), tar.TypeReg)
+	addFile("README.md", []byte("doc"), tar.TypeReg, regularFileMode)
+	cliMode := int64(executableMode)
+	if opts.nonExecCLI {
+		cliMode = regularFileMode
 	}
-	if extraEntry != "" {
-		switch extraEntry {
+	addFile("microfat", cliBytes, tar.TypeReg, cliMode)
+	addFile("microfat-stub", stubFull, tar.TypeReg, executableMode)
+	if !opts.omitMinimal {
+		addFile("microfat-stub-minimal", stubMin, tar.TypeReg, executableMode)
+	}
+	if !opts.omitLicense {
+		if opts.symlinkLicense {
+			addFile(licenseFileName, nil, tar.TypeSymlink, regularFileMode)
+		} else {
+			addFile(licenseFileName, []byte(testLicense), tar.TypeReg, regularFileMode)
+		}
+	}
+	if opts.extraEntry != "" {
+		switch opts.extraEntry {
 		case "dup":
-			addFile("./microfat", cliBytes, tar.TypeReg)
+			addFile("./microfat", cliBytes, tar.TypeReg, executableMode)
 		case "symlink":
-			addFile("microfat-stub-minimal", nil, tar.TypeSymlink)
+			addFile("microfat-stub-minimal", nil, tar.TypeSymlink, executableMode)
 		default:
-			addFile(extraEntry, []byte("bad"), tar.TypeReg)
+			addFile(opts.extraEntry, []byte("bad"), tar.TypeReg, executableMode)
 		}
 	}
 	require.NoError(t, tw.Close())
+	if len(opts.trailingBytes) > 0 {
+		_, err := gz.Write(opts.trailingBytes)
+		require.NoError(t, err)
+	}
 	require.NoError(t, gz.Close())
 	archive = buf.Bytes()
 	return archive, sha256Hex(archive), cliBytes
@@ -74,7 +127,7 @@ func buildTestReleaseArchive(t *testing.T, includeAll bool, extraEntry string) (
 
 func TestLoadSpecFromChecksumsAndValidate(t *testing.T) {
 	t.Parallel()
-	_, amdSum, _ := buildTestReleaseArchive(t, true, "")
+	_, amdSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
 	armSum := strings.Repeat("a", 64)
 	sums := amdSum + "  " + ArchiveName(testVersion, archAMD64) + "\n" +
 		armSum + " *" + ArchiveName(testVersion, archARM64) + "\n\n" +
@@ -101,7 +154,6 @@ func TestLoadSpecFromChecksumsAndValidate(t *testing.T) {
 		require.Error(t, err, tc.name)
 	}
 
-	// Validate error branches.
 	badSpecs := []ReleaseSpec{
 		{Version: "bad", AMD64SHA256: amdSum, ARM64SHA256: armSum},
 		{Version: "0.2.3", AMD64SHA256: amdSum, ARM64SHA256: armSum},
@@ -109,94 +161,139 @@ func TestLoadSpecFromChecksumsAndValidate(t *testing.T) {
 		{Version: testVersion, AMD64SHA256: "short", ARM64SHA256: armSum},
 		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: "short"},
 		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: -1},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Maintainer: "bad\nline"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Maintainer: "bad%macro"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Description: "bad $(id)"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Description: "bad'quote"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Description: "bad`tick`"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Homepage: "http://insecure.example"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, Homepage: "https://has space.example"},
+		{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, License: "Apache 2.0"},
 	}
 	for _, s := range badSpecs {
 		_, err := Validate(s)
-		require.Error(t, err)
+		require.Error(t, err, "%+v", s)
 	}
 	_, err = digestForArch(spec, "mips64")
-	require.Error(t, err)
-	_, err = hexToSRI("bad")
 	require.Error(t, err)
 }
 
 func TestExtractVerifiedBinaries_ErrorsAndIntegrity(t *testing.T) {
 	t.Parallel()
-	good, goodSum, cliBytes := buildTestReleaseArchive(t, true, "")
-	files, err := ExtractVerifiedBinaries(good, goodSum)
+	good, goodSum, cliBytes := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
+	files, err := ExtractVerifiedBinaries(good, goodSum, archAMD64)
 	require.NoError(t, err)
 	require.Len(t, files, 3)
 	assert.Equal(t, "microfat", files[0].Name)
 	assert.Equal(t, cliBytes, files[0].Data)
 
-	_, err = ExtractVerifiedBinaries(good, "nothex")
+	_, err = ExtractVerifiedBinaries(good, "nothex", archAMD64)
 	require.Error(t, err)
-	_, err = ExtractVerifiedBinaries(good, strings.Repeat("0", 64))
+	_, err = ExtractVerifiedBinaries(good, goodSum, "mips64")
+	require.ErrorContains(t, err, "unsupported architecture")
+	_, err = ExtractVerifiedBinaries(good, goodSum, archARM64)
+	require.ErrorContains(t, err, "architecture does not match arm64")
+	_, err = ExtractVerifiedBinaries(good, strings.Repeat("0", 64), archAMD64)
 	require.ErrorContains(t, err, "mismatch")
 	notGz := []byte("not-gzip")
-	_, err = ExtractVerifiedBinaries(notGz, sha256Hex(notGz))
+	_, err = ExtractVerifiedBinaries(notGz, sha256Hex(notGz), archAMD64)
 	require.ErrorContains(t, err, "gzip")
 
-	missing, missSum, _ := buildTestReleaseArchive(t, false, "")
-	_, err = ExtractVerifiedBinaries(missing, missSum)
+	missing, missSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, omitMinimal: true})
+	_, err = ExtractVerifiedBinaries(missing, missSum, archAMD64)
 	require.ErrorContains(t, err, "missing required binary")
 
-	dup, dupSum, _ := buildTestReleaseArchive(t, true, "dup")
-	_, err = ExtractVerifiedBinaries(dup, dupSum)
-	require.ErrorContains(t, err, "duplicate")
+	missingLic, missLicSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, omitLicense: true})
+	_, err = ExtractVerifiedBinaries(missingLic, missLicSum, archAMD64)
+	require.ErrorContains(t, err, "missing required LICENSE")
 
-	sym, symSum, _ := buildTestReleaseArchive(t, false, "symlink")
-	_, err = ExtractVerifiedBinaries(sym, symSum)
+	symLic, symLicSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, symlinkLicense: true})
+	_, err = ExtractVerifiedBinaries(symLic, symLicSum, archAMD64)
 	require.ErrorContains(t, err, "regular file")
 
-	trav, travSum, _ := buildTestReleaseArchive(t, true, "../escape")
-	_, err = ExtractVerifiedBinaries(trav, travSum)
-	require.ErrorContains(t, err, "unsafe archive entry")
+	nonExec, nonExecSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, nonExecCLI: true})
+	_, err = ExtractVerifiedBinaries(nonExec, nonExecSum, archAMD64)
+	require.ErrorContains(t, err, "executable")
 
-	// Truncated tar entry inside valid gzip stream (header EOF and body EOF).
+	zeroCLI, zeroSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, zeroSizeCLI: true})
+	_, err = ExtractVerifiedBinaries(zeroCLI, zeroSum, archAMD64)
+	require.ErrorContains(t, err, "nonempty")
+
+	dup, dupSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, extraEntry: "dup"})
+	_, err = ExtractVerifiedBinaries(dup, dupSum, archAMD64)
+	require.ErrorContains(t, err, "duplicate")
+
+	sym, symSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, omitMinimal: true, extraEntry: "symlink"})
+	_, err = ExtractVerifiedBinaries(sym, symSum, archAMD64)
+	require.ErrorContains(t, err, "regular file")
+
+	trav, travSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, extraEntry: "../escape"})
+	_, err = ExtractVerifiedBinaries(trav, travSum, archAMD64)
+	require.ErrorContains(t, err, "unsafe")
+
+	// Nested sub/microfat is NOT matched as root microfat.
+	nested, nestedSum, _ := buildTestReleaseArchiveOpts(
+		t, testArchiveOpts{arch: archAMD64, omitMinimal: true, extraEntry: "sub/microfat-stub-minimal"},
+	)
+	_, err = ExtractVerifiedBinaries(nested, nestedSum, archAMD64)
+	require.ErrorContains(t, err, "missing required binary")
+
+	// Trailing non-zero garbage after tar archive fails closed.
+	trail, trailSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64, trailingBytes: []byte("extra-garbage")})
+	_, err = ExtractVerifiedBinaries(trail, trailSum, archAMD64)
+	require.ErrorContains(t, err, "unexpected data after tar archive")
+
+	// Truncated tar header and body inside valid gzip stream.
 	var truncBuf bytes.Buffer
 	gzTrunc := gzip.NewWriter(&truncBuf)
 	_, err = gzTrunc.Write([]byte("not-a-valid-tar-header"))
 	require.NoError(t, err)
 	require.NoError(t, gzTrunc.Close())
-	_, err = ExtractVerifiedBinaries(truncBuf.Bytes(), sha256Hex(truncBuf.Bytes()))
+	_, err = ExtractVerifiedBinaries(truncBuf.Bytes(), sha256Hex(truncBuf.Bytes()), archAMD64)
 	require.ErrorContains(t, err, "reading tar entry")
 
 	var shortBodyBuf bytes.Buffer
 	gzShort := gzip.NewWriter(&shortBodyBuf)
 	twShort := tar.NewWriter(gzShort)
 	require.NoError(t, twShort.WriteHeader(&tar.Header{
-		Name:     "microfat",
-		Typeflag: tar.TypeReg,
-		Mode:     executableMode,
-		Size:     100,
+		Name: "microfat", Typeflag: tar.TypeReg, Mode: executableMode, Size: 100,
 	}))
 	_, err = twShort.Write([]byte("tiny"))
 	require.NoError(t, err)
 	require.NoError(t, gzShort.Close())
-	_, err = ExtractVerifiedBinaries(shortBodyBuf.Bytes(), sha256Hex(shortBodyBuf.Bytes()))
+	_, err = ExtractVerifiedBinaries(shortBodyBuf.Bytes(), sha256Hex(shortBodyBuf.Bytes()), archAMD64)
 	require.ErrorContains(t, err, "reading archive binary")
 
-	for _, badName := range []string{"", "/abs/microfat", `sub\microfat`, ".."} {
-		_, ok := cleanArchiveEntryName(badName)
+	require.ErrorContains(t, validateELF64ForArch([]byte("short"), archAMD64), "truncated")
+	require.Error(t, validateELF64ForArch([]byte("short"), "mips64"))
+
+	// Decompressed size limit guard inside drainTarPadding.
+	over := &io.LimitedReader{R: bytes.NewReader(nil), N: 0}
+	require.ErrorContains(t, drainTarPadding(over), "decompressed size limit")
+
+	for _, badName := range []string{"", ".", "/abs/microfat", `sub\microfat`, "a/../b", "bad\x00name"} {
+		_, ok := cleanArchiveEntryPath(badName)
 		assert.False(t, ok, badName)
 	}
 }
 
 func TestRenderNixAURAndRPMSpec(t *testing.T) {
 	t.Parallel()
-	_, amdSum, _ := buildTestReleaseArchive(t, true, "")
+	_, amdSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
 	spec := ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: amdSum, CreatedUnix: testEpoch}
 
 	flake, err := RenderNixFlake(spec)
 	require.NoError(t, err)
 	assert.Contains(t, string(flake), "dontStrip = true;")
 	assert.Contains(t, string(flake), "dontPatchELF = true;")
+	assert.Contains(t, string(flake), "install -Dm644 LICENSE $out/share/licenses/microfat/LICENSE")
 	assert.Contains(t, string(flake), "sha256-")
 
 	pkgbuild, err := RenderAURPKGBUILD(spec)
 	require.NoError(t, err)
+	assert.Contains(t, string(pkgbuild), "pkgdesc='")
 	assert.Contains(t, string(pkgbuild), "options=('!strip' '!debug')")
+	assert.Contains(t, string(pkgbuild), "install -Dm644 \"${srcdir}/LICENSE\"")
 	assert.Contains(t, string(pkgbuild), amdSum)
 
 	srcinfo, err := RenderAURSRCINFO(spec)
@@ -205,8 +302,20 @@ func TestRenderNixAURAndRPMSpec(t *testing.T) {
 
 	rpmSpec, err := RenderRPMSpec(spec)
 	require.NoError(t, err)
-	assert.Contains(t, string(rpmSpec), "%global __strip /bin/true")
-	assert.Contains(t, string(rpmSpec), amdSum)
+	for _, want := range []string{
+		"%global __strip /bin/true",
+		"%global __objcopy /bin/true",
+		"%global __brp_strip %{nil}",
+		"%global __brp_strip_comment_note %{nil}",
+		"%global __brp_strip_static_archive %{nil}",
+		"%global __brp_check_rpaths %{nil}",
+		"%global debug_package %{nil}",
+		"%setup -q -c -T",
+		"%license LICENSE",
+		amdSum,
+	} {
+		assert.Contains(t, string(rpmSpec), want)
+	}
 
 	badSpec := ReleaseSpec{Version: "bad"}
 	_, err = RenderNixFlake(badSpec)
@@ -221,13 +330,14 @@ func TestRenderNixAURAndRPMSpec(t *testing.T) {
 
 func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	t.Parallel()
-	archBytes, sumHex, cliBytes := buildTestReleaseArchive(t, true, "")
-	spec := ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch}
+	amdArch, amdSum, cliAMD := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
+	armArch, armSum, cliARM := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archARM64})
+	spec := ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch}
 
-	// Deterministic .deb build + full ar/tar.gz round-trip check preserving trailer bytes.
-	deb1, err := BuildDeb(spec, archAMD64, archBytes)
+	// Deterministic .deb build + ./ entries + ./md5sums + copyright + unmodified CLI bytes.
+	deb1, err := BuildDeb(spec, archAMD64, amdArch)
 	require.NoError(t, err)
-	deb2, err := BuildDeb(spec, archAMD64, archBytes)
+	deb2, err := BuildDeb(spec, archAMD64, amdArch)
 	require.NoError(t, err)
 	assert.Equal(t, deb1, deb2)
 	assert.True(t, bytes.HasPrefix(deb1, []byte(arMagic)))
@@ -247,84 +357,81 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []byte(debBinaryContent), members["debian-binary"])
-	gz, err := gzip.NewReader(bytes.NewReader(members["data.tar.gz"]))
-	require.NoError(t, err)
-	tr := tar.NewReader(gz)
-	var extractedCLI []byte
-	for {
-		hdr, nextErr := tr.Next()
-		if nextErr == io.EOF {
-			break
-		}
-		require.NoError(t, nextErr)
-		if hdr.Name == "./usr/bin/microfat" {
-			extractedCLI, err = io.ReadAll(tr)
-			require.NoError(t, err)
-		}
-	}
-	require.NoError(t, gz.Close())
-	assert.Equal(t, cliBytes, extractedCLI)
 
-	// Deterministic .rpm build + lead, header SHA-256, and gzipped CPIO round-trip.
-	rpm1, err := BuildRPM(spec, archARM64, archBytes)
+	ctrlEntries := readTarGZEntries(t, members["control.tar.gz"])
+	assert.Contains(t, ctrlEntries, "./")
+	assert.Contains(t, ctrlEntries, "./control")
+	assert.Contains(t, string(ctrlEntries["./md5sums"]), "usr/bin/microfat")
+	assert.Contains(t, string(ctrlEntries["./md5sums"]), debCopyrightRel)
+
+	dataEntries := readTarGZEntries(t, members["data.tar.gz"])
+	assert.Contains(t, dataEntries, "./")
+	assert.Equal(t, cliAMD, dataEntries["./usr/bin/microfat"])
+	assert.Equal(t, []byte(testLicense), dataEntries["./"+debCopyrightRel])
+
+	// Deterministic RPM v4 build + live rpm 6.0.2 & rpm2cpio qualification when installed.
+	rpm1, err := BuildRPM(spec, archARM64, armArch)
 	require.NoError(t, err)
-	rpm2, err := BuildRPM(spec, archARM64, archBytes)
+	rpm2, err := BuildRPM(spec, archARM64, armArch)
 	require.NoError(t, err)
 	assert.Equal(t, rpm1, rpm2)
 	assert.Equal(t, rpmLeadMagic, rpm1[0:4])
 	assert.Equal(t, uint16(rpmArchNumAArch64), binary.BigEndian.Uint16(rpm1[8:10]))
 
-	sigBase := rpmLeadSize
-	assert.Equal(t, rpmHeaderMagic, rpm1[sigBase:sigBase+8])
-	sigIdxCount := int(binary.BigEndian.Uint32(rpm1[sigBase+8 : sigBase+12]))
-	sigDataLen := int(binary.BigEndian.Uint32(rpm1[sigBase+12 : sigBase+16]))
-	sigEnd := sigBase + 16 + sigIdxCount*16 + sigDataLen
-	if rem := sigEnd % rpmHeaderAlign; rem != 0 {
-		sigEnd += rpmHeaderAlign - rem
+	if rpmBin, lookErr := exec.LookPath("rpm"); lookErr == nil {
+		rpmPath := filepath.Join(t.TempDir(), "microfat.aarch64.rpm")
+		require.NoError(t, os.WriteFile(rpmPath, rpm1, outFileMode))
+
+		verifyOut, vErr := exec.CommandContext(t.Context(), rpmBin, "-Kv", "--nosignature", rpmPath).CombinedOutput()
+		require.NoError(t, vErr, "rpm -Kv failed:\n%s", verifyOut)
+		assert.Contains(t, string(verifyOut), "Header SHA256 digest: OK")
+		assert.Contains(t, string(verifyOut), "Payload SHA256 digest: OK")
+
+		qf := "%{NAME}|%{VERSION}|%{RELEASE}|%{ARCH}|%{FILEDIGESTALGO}|" +
+			"%{PAYLOADSHA256}|%{PAYLOADSHA256ALT}|%{SOURCERPM}|%{PROVIDES}|[%{FILENAMES},]"
+		queryOut, qErr := exec.CommandContext(t.Context(), rpmBin, "-q", "--qf", qf, "-p", rpmPath).CombinedOutput()
+		require.NoError(t, qErr, "rpm -q failed:\n%s", queryOut)
+		assert.Contains(t, string(queryOut), "microfat|"+testVersion+"|1|aarch64|8|")
+		assert.Contains(t, string(queryOut), "microfat-"+testVersion+"-1.src.rpm|microfat|")
+		assert.Contains(t, string(queryOut), "/usr/bin/microfat,")
+		assert.Contains(t, string(queryOut), rpmLicenseDir+licenseFileName+",")
+
+		tmpDB := filepath.Join(t.TempDir(), "rpmdb")
+		require.NoError(t, os.MkdirAll(tmpDB, 0o750))
+		installOut, iErr := exec.CommandContext(
+			t.Context(), rpmBin, "-i", "--test", "--nodeps", "--nosignature", "--ignorearch", "--dbpath", tmpDB, rpmPath,
+		).CombinedOutput()
+		require.NoError(t, iErr, "rpm -i --test failed:\n%s", installOut)
+
+		if rpm2cpioBin, cErr := exec.LookPath("rpm2cpio"); cErr == nil {
+			cpioOut, err := exec.CommandContext(t.Context(), rpm2cpioBin, rpmPath).Output()
+			require.NoError(t, err)
+			assert.Contains(t, string(cpioOut), string(cliARM))
+			assert.Contains(t, string(cpioOut), testLicense)
+		}
+	} else {
+		t.Log("rpm binary not installed; skipping live rpm verification")
 	}
-	assert.Equal(t, rpmHeaderMagic, rpm1[sigEnd:sigEnd+8])
-	mainIdxCount := int(binary.BigEndian.Uint32(rpm1[sigEnd+8 : sigEnd+12]))
-	mainDataLen := int(binary.BigEndian.Uint32(rpm1[sigEnd+12 : sigEnd+16]))
-	mainEnd := sigEnd + 16 + mainIdxCount*16 + mainDataLen
-	mainHeader := rpm1[sigEnd:mainEnd]
-
-	// First sorted signature tag is RPMSIGTAG_SHA256 (273).
-	sigTagOff := sigBase + 16
-	assert.Equal(t, rpmSigTagSHA256, binary.BigEndian.Uint32(rpm1[sigTagOff:sigTagOff+4]))
-	storeStart := sigBase + 16 + sigIdxCount*16
-	shaOff := storeStart + int(binary.BigEndian.Uint32(rpm1[sigTagOff+8:sigTagOff+12]))
-	gotMainSHA := string(rpm1[shaOff : shaOff+64])
-	assert.Equal(t, sha256Hex(mainHeader), gotMainSHA)
-
-	// Gzipped CPIO payload preserves unmodified binary bytes.
-	cpioGZ, err := gzip.NewReader(bytes.NewReader(rpm1[mainEnd:]))
-	require.NoError(t, err)
-	cpioBytes, err := io.ReadAll(cpioGZ)
-	require.NoError(t, err)
-	require.NoError(t, cpioGZ.Close())
-	assert.Contains(t, string(cpioBytes), "./usr/bin/microfat")
-	assert.Contains(t, string(cpioBytes), testFatMarker)
-	assert.Contains(t, string(cpioBytes), "TRAILER!!!")
 
 	// Error checks for BuildDeb / BuildRPM.
 	badSpec := ReleaseSpec{Version: "bad"}
-	_, err = BuildDeb(badSpec, archAMD64, archBytes)
+	_, err = BuildDeb(badSpec, archAMD64, amdArch)
 	require.Error(t, err)
-	_, err = BuildDeb(spec, "mips64", archBytes)
+	_, err = BuildDeb(spec, "mips64", amdArch)
 	require.Error(t, err)
 	_, err = BuildDeb(spec, archAMD64, []byte("corrupt"))
 	require.Error(t, err)
-	_, err = BuildRPM(badSpec, archAMD64, archBytes)
+	_, err = BuildRPM(badSpec, archAMD64, amdArch)
 	require.Error(t, err)
-	_, err = BuildRPM(spec, "mips64", archBytes)
+	_, err = BuildRPM(spec, "mips64", amdArch)
 	require.Error(t, err)
 	_, err = BuildRPM(spec, archAMD64, []byte("corrupt"))
 	require.Error(t, err)
 	badTimeSpec := spec
 	badTimeSpec.CreatedUnix = 1 << 40
-	_, err = BuildDeb(badTimeSpec, archAMD64, archBytes)
+	_, err = BuildDeb(badTimeSpec, archAMD64, amdArch)
 	require.ErrorContains(t, err, "control.tar.gz")
-	_, err = BuildRPM(badTimeSpec, archAMD64, archBytes)
+	_, err = BuildRPM(badTimeSpec, archAMD64, amdArch)
 	require.ErrorContains(t, err, "uint32")
 
 	// Lead truncation for long NEVRA and unsorted tag sorting in RPM header.
@@ -334,7 +441,7 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 		uint32Tag(rpmTagSize, 10),
 		stringTag(rpmTagName, rpmTypeString, "microfat"),
 		uint32Tag(rpmTagSize, 10),
-	}, false)
+	}, rpmTagHeaderImmutable, false)
 	assert.True(t, bytes.HasPrefix(hdr, rpmHeaderMagic))
 
 	// Writer and populate error propagation for tar/gzip helpers.
@@ -362,12 +469,7 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	}), errBoom)
 	require.Error(t, buildDeterministicTarGzTo(io.Discard, modTime, func(tw *tar.Writer) error {
 		if err := tw.WriteHeader(&tar.Header{
-			Name:     "short",
-			Typeflag: tar.TypeReg,
-			Mode:     executableMode,
-			Size:     10,
-			ModTime:  modTime,
-			Format:   tar.FormatUSTAR,
+			Name: "short", Typeflag: tar.TypeReg, Mode: executableMode, Size: 10, ModTime: modTime, Format: tar.FormatUSTAR,
 		}); err != nil {
 			return err
 		}
@@ -376,6 +478,30 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	}))
 	require.ErrorIs(t, gzipDeterministicTo(&failingWriter{failAt: 1, err: errBoom}, incompressible, modTime), errBoom)
 	require.ErrorIs(t, gzipDeterministicTo(&failingWriter{failAt: 2, err: errBoom}, bytes.Repeat([]byte("x"), 1024), modTime), errBoom)
+}
+
+func readTarGZEntries(t *testing.T, data []byte) map[string][]byte {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	require.NoError(t, err)
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+	entries := make(map[string][]byte)
+	for {
+		hdr, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		require.NoError(t, nextErr)
+		if hdr.Typeflag == tar.TypeDir {
+			entries[hdr.Name] = nil
+			continue
+		}
+		body, readErr := io.ReadAll(tr)
+		require.NoError(t, readErr)
+		entries[hdr.Name] = body
+	}
+	return entries
 }
 
 type failingWriter struct {
@@ -394,16 +520,24 @@ func (f *failingWriter) Write(p []byte) (int, error) {
 
 func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 	t.Parallel()
-	archBytes, sumHex, _ := buildTestReleaseArchive(t, true, "")
+	amdArch, amdSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
+	armArch, armSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archARM64})
 	outDir := filepath.Join(t.TempDir(), "distpkg")
 	res, err := GenerateAll(GenerateOptions{
-		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir:       outDir,
-		AMD64Archive: archBytes,
-		ARM64Archive: archBytes,
+		AMD64Archive: amdArch,
+		ARM64Archive: armArch,
 	})
 	require.NoError(t, err)
 	require.Len(t, res.Artifacts, 8)
+	debStat, err := os.Stat(filepath.Join(outDir, "deb", "microfat_"+testVersion+"_amd64.deb"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(outFileMode), debStat.Mode().Perm())
+	dirStat, err := os.Stat(filepath.Join(outDir, "deb"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(outDirMode), dirStat.Mode().Perm())
+
 	sumsRaw, err := os.ReadFile(filepath.Join(outDir, "SHA256SUMS"))
 	require.NoError(t, err)
 	assert.Contains(t, string(sumsRaw), "deb/microfat_"+testVersion+"_amd64.deb")
@@ -412,39 +546,36 @@ func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 	assert.Contains(t, string(sumsRaw), "aur/PKGBUILD")
 	assert.Contains(t, string(sumsRaw), "aur/.SRCINFO")
 
-	_, err = GenerateAll(GenerateOptions{Spec: ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex}})
+	_, err = GenerateAll(GenerateOptions{Spec: ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum}})
 	require.ErrorContains(t, err, "output directory")
 	_, err = GenerateAll(GenerateOptions{Spec: ReleaseSpec{Version: "bad"}, OutDir: outDir})
 	require.Error(t, err)
 
-	// No optional binary archives: writes only metadata files.
 	metaDir := filepath.Join(t.TempDir(), "meta-only")
 	metaRes, err := GenerateAll(GenerateOptions{
-		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir: metaDir,
 	})
 	require.NoError(t, err)
 	require.Len(t, metaRes.Artifacts, 4)
 
-	// Invalid archive bytes and uint32-overflow RPM timestamp.
 	_, err = GenerateAll(GenerateOptions{
-		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir:       filepath.Join(t.TempDir(), "bad-deb"),
 		AMD64Archive: []byte("corrupt"),
 	})
 	require.ErrorContains(t, err, ".deb")
 	_, err = GenerateAll(GenerateOptions{
-		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: math.MaxUint32 + 1},
+		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: math.MaxUint32 + 1},
 		OutDir:       filepath.Join(t.TempDir(), "bad-rpm"),
-		AMD64Archive: archBytes,
+		AMD64Archive: amdArch,
 	})
 	require.ErrorContains(t, err, ".rpm")
 
-	// Filesystem write error paths (OutDir is a file; target file and SHA256SUMS are directories).
 	blockerFile := filepath.Join(t.TempDir(), "file")
 	require.NoError(t, os.WriteFile(blockerFile, []byte("x"), 0o600))
 	_, err = GenerateAll(GenerateOptions{
-		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir: blockerFile,
 	})
 	require.ErrorContains(t, err, "creating directory")
@@ -452,7 +583,7 @@ func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 	dirFileBlock := filepath.Join(t.TempDir(), "dir-file-block")
 	require.NoError(t, os.MkdirAll(filepath.Join(dirFileBlock, "nix", "flake.nix"), 0o750))
 	_, err = GenerateAll(GenerateOptions{
-		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir: dirFileBlock,
 	})
 	require.ErrorContains(t, err, "writing nix/flake.nix")
@@ -460,7 +591,7 @@ func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 	dirSumsBlock := filepath.Join(t.TempDir(), "dir-sums-block")
 	require.NoError(t, os.MkdirAll(filepath.Join(dirSumsBlock, "SHA256SUMS"), 0o750))
 	_, err = GenerateAll(GenerateOptions{
-		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: sumHex, ARM64SHA256: sumHex, CreatedUnix: testEpoch},
+		Spec:   ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir: dirSumsBlock,
 	})
 	require.ErrorContains(t, err, "writing SHA256SUMS")

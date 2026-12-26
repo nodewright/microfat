@@ -6,14 +6,6 @@ import (
 	"fmt"
 )
 
-func hexToSRI(sha256Digest string) (string, error) {
-	raw, err := hex.DecodeString(sha256Digest)
-	if err != nil || len(raw) != sha256ByteLen {
-		return "", fmt.Errorf("invalid sha256 hex digest %q", sha256Digest)
-	}
-	return "sha256-" + base64.StdEncoding.EncodeToString(raw), nil
-}
-
 func sriFromValidatedHex(sha256Digest string) string {
 	raw, _ := hex.DecodeString(sha256Digest)
 	return "sha256-" + base64.StdEncoding.EncodeToString(raw)
@@ -73,6 +65,7 @@ func renderNixFlakeValidated(spec ReleaseSpec) []byte {
             install -m 0755 microfat $out/bin/microfat
             install -m 0755 microfat-stub-minimal $out/bin/microfat-stub-minimal
             install -m 0755 microfat-stub $out/bin/microfat-stub
+            install -Dm644 LICENSE $out/share/licenses/microfat/LICENSE
           '';
           meta = with pkgs.lib; {
             description = %q;
