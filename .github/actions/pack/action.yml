@@ -1,5 +1,5 @@
 name: Pack with microfat
-description: Package Linux ELF microarchitecture variants into a verified self-dispatching fat binary
+description: Package Linux ELF microarchitecture variants into a verified self-dispatching fat binary (requires microfat >= v0.7.0 for --variant-dir and --verify)
 
 inputs:
   manifest:
@@ -7,7 +7,7 @@ inputs:
     required: false
     default: ''
   variant-dir:
-    description: Directory to auto-discover Linux ELF variants
+    description: Directory to auto-discover Linux ELF variants (requires microfat >= v0.7.0)
     required: false
     default: ''
   variants:
@@ -51,7 +51,7 @@ inputs:
     required: false
     default: 'false'
   verify:
-    description: Atomically verify integrity and buildinfo drift before rename (true/false)
+    description: Atomically verify integrity and buildinfo drift before rename (true/false; requires microfat >= v0.7.0)
     required: false
     default: 'true'
   source-date-epoch:
@@ -92,6 +92,21 @@ runs:
         set -euo pipefail
         IFS=$'\n\t'
 
+        validate_bool() {
+          local name="$1" val="$2"
+          if [[ "${val}" != "true" && "${val}" != "false" ]]; then
+            echo "invalid boolean input ${name}='${val}': expected true or false" >&2
+            exit 1
+          fi
+        }
+        validate_bool "prune-redundant" "${INPUT_PRUNE_REDUNDANT}"
+        validate_bool "fs-verity" "${INPUT_FS_VERITY}"
+        validate_bool "verify" "${INPUT_VERIFY}"
+
+        if [[ "${INPUT_OUTPUT}" == *$'\n'* || "${INPUT_OUTPUT}" == *$'\r'* ]]; then
+          echo "output input must not contain newlines" >&2
+          exit 1
+        fi
         if [[ -z "${INPUT_MANIFEST}" && -z "${INPUT_OUTPUT}" ]]; then
           echo "output input is required when manifest is not set" >&2
           exit 1
@@ -103,7 +118,7 @@ runs:
         if [[ -n "${INPUT_VARIANTS}" ]]; then
           while IFS= read -r token; do
             [[ -n "${token}" ]] && args+=(-v "${token}")
-          done < <(printf '%s\n' "${INPUT_VARIANTS}" | tr ' ' '\n')
+          done < <(printf '%s\n' "${INPUT_VARIANTS}" | tr '[:space:]' '\n')
         fi
         [[ -n "${INPUT_OUTPUT}" ]] && args+=(--output "${INPUT_OUTPUT}")
         [[ -n "${INPUT_NAME}" ]] && args+=(--name "${INPUT_NAME}")
