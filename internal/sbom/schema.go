@@ -14,10 +14,12 @@ import (
 
 const (
 	// MaxDocumentBytes bounds a release SBOM before schema traversal.
-	MaxDocumentBytes = 32 << 20
-	CycloneDXSchema  = "https://cyclonedx.org/schema/bom-1.7.schema.json"
-	SPDXSchema       = "https://spdx.org/schema/3.0.1/spdx-json-schema.json"
-	SPDXContext      = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld"
+	MaxDocumentBytes  = 32 << 20
+	CycloneDXSchema   = "https://cyclonedx.org/schema/bom-1.7.schema.json"
+	CycloneDX16Schema = "http://cyclonedx.org/schema/bom-1.6.schema.json"
+	SPDXSchema        = "https://spdx.org/schema/3.0.1/spdx-json-schema.json"
+	SPDX23Schema      = "http://spdx.org/rdf/terms/2.3"
+	SPDXContext       = "https://spdx.org/rdf/3.0.1/spdx-context.jsonld"
 
 	minPrintableASCII = 0x20
 	maxPrintableASCII = 0x7e
@@ -29,7 +31,7 @@ var schemaFiles embed.FS
 var schemas = sync.OnceValues(compileSchemas)
 
 type schemaSet struct {
-	cdx, spdx *jsonschema.Schema
+	cdx, cdx16, spdx, spdx23 *jsonschema.Schema
 }
 
 type offlineLoader struct{}
@@ -145,14 +147,17 @@ func compileSchemas() (schemaSet, error) {
 	compiler.AssertFormat()
 	resources := map[string]string{
 		CycloneDXSchema: "bom-1.7.schema.json",
-		"http://cyclonedx.org/schema/bom-1.7.schema.json":            "bom-1.7.schema.json",
+		"http://cyclonedx.org/schema/bom-1.7.schema.json": "bom-1.7.schema.json",
+		CycloneDX16Schema: "bom-1.6.schema.json",
+		"https://cyclonedx.org/schema/bom-1.6.schema.json":           "bom-1.6.schema.json",
 		"http://cyclonedx.org/schema/spdx.schema.json":               "spdx.schema.json",
 		"http://cyclonedx.org/schema/jsf-0.82.schema.json":           "jsf-0.82.schema.json",
 		"https://cyclonedx.org/schema/spdx.schema.json":              "spdx.schema.json",
 		"https://cyclonedx.org/schema/jsf-0.82.schema.json":          "jsf-0.82.schema.json",
 		"http://cyclonedx.org/schema/cryptography-defs.schema.json":  "cryptography-defs.schema.json",
 		"https://cyclonedx.org/schema/cryptography-defs.schema.json": "cryptography-defs.schema.json",
-		SPDXSchema: "spdx-3.0.1.schema.json",
+		SPDXSchema:   "spdx-3.0.1.schema.json",
+		SPDX23Schema: "spdx-2.3.schema.json",
 	}
 	for url, name := range resources {
 		data, err := schemaFiles.ReadFile("schema/" + name)
@@ -171,13 +176,32 @@ func compileSchemas() (schemaSet, error) {
 	if err != nil {
 		return schemaSet{}, err
 	}
+	cdx16, err := compiler.Compile(CycloneDX16Schema)
+	if err != nil {
+		return schemaSet{}, err
+	}
 	spdx, err := compiler.Compile(SPDXSchema)
-	return schemaSet{cdx: cdx, spdx: spdx}, err
+	if err != nil {
+		return schemaSet{}, err
+	}
+	spdx23, err := compiler.Compile(SPDX23Schema)
+	return schemaSet{cdx: cdx, cdx16: cdx16, spdx: spdx, spdx23: spdx23}, err
 }
 
-// ValidateSchema validates an entire document against the embedded official schema.
+// ValidateSchema validates an entire document against the embedded official CycloneDX 1.7 or SPDX 3.0.1 schema.
 // Unknown references cannot trigger filesystem or network access.
 func ValidateSchema(data []byte, spdx bool) error {
+	formatName := FormatCycloneDX
+	if spdx {
+		formatName = FormatSPDX
+	}
+	return ValidateSchemaForFormat(data, formatName)
+}
+
+// ValidateSchemaForFormat validates an entire document against the embedded official schema
+// for FormatCycloneDX (1.7), FormatCycloneDX16 (1.6), FormatSPDX (3.0.1), or FormatSPDX23 (2.3).
+// Unknown references cannot trigger filesystem or network access.
+func ValidateSchemaForFormat(data []byte, formatName string) error {
 	if len(data) > MaxDocumentBytes {
 		return fmt.Errorf("SBOM exceeds %d bytes", MaxDocumentBytes)
 	}
@@ -192,9 +216,18 @@ func ValidateSchema(data []byte, spdx bool) error {
 	if err != nil {
 		return fmt.Errorf("compiling pinned SBOM schemas: %w", err)
 	}
-	schema := compiled.cdx
-	if spdx {
+	var schema *jsonschema.Schema
+	switch formatName {
+	case FormatCycloneDX:
+		schema = compiled.cdx
+	case FormatCycloneDX16:
+		schema = compiled.cdx16
+	case FormatSPDX:
 		schema = compiled.spdx
+	case FormatSPDX23:
+		schema = compiled.spdx23
+	default:
+		return fmt.Errorf("unsupported SBOM schema format %q", formatName)
 	}
 	if err := schema.Validate(doc); err != nil {
 		return fmt.Errorf("SBOM schema: %w", err)

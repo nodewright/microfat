@@ -20,15 +20,34 @@ type Catalog struct {
 
 // ReadCycloneDX validates and indexes a canonical CycloneDX 1.7 release SBOM.
 func ReadCycloneDX(data []byte) (*Catalog, error) {
-	if err := ValidateSchema(data, false); err != nil {
+	return readCycloneDXWithVersion(data, cdx.SpecVersion1_7, FormatCycloneDX, "release SBOM requires CycloneDX 1.7 and an archive root")
+}
+
+// ReadCycloneDX16 validates and indexes a CycloneDX 1.6 compatibility SBOM.
+func ReadCycloneDX16(data []byte) (*Catalog, error) {
+	return readCycloneDXWithVersion(
+		data,
+		cdx.SpecVersion1_6,
+		FormatCycloneDX16,
+		"compatibility SBOM requires CycloneDX 1.6 and an archive root",
+	)
+}
+
+func readCycloneDXWithVersion(
+	data []byte,
+	wantVersion cdx.SpecVersion,
+	schemaFormat string,
+	mismatchMsg string,
+) (*Catalog, error) {
+	if err := ValidateSchemaForFormat(data, schemaFormat); err != nil {
 		return nil, err
 	}
 	var bom cdx.BOM
 	if err := json.Unmarshal(data, &bom); err != nil {
 		return nil, err
 	}
-	if bom.SpecVersion != cdx.SpecVersion1_7 || bom.Metadata == nil || bom.Metadata.Component == nil {
-		return nil, fmt.Errorf("release SBOM requires CycloneDX 1.7 and an archive root")
+	if bom.SpecVersion != wantVersion || bom.Metadata == nil || bom.Metadata.Component == nil {
+		return nil, fmt.Errorf("%s", mismatchMsg)
 	}
 	c := &Catalog{BOM: &bom, Root: bom.Metadata.Component.BOMRef, Components: map[string]cdx.Component{},
 		Contains: map[string][]string{}, Depends: map[string][]string{}}

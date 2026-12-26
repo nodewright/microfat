@@ -50,6 +50,9 @@ func TestPinnedSchemas(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) { t.Parallel(); require.NoError(t, ValidateSchema(fixture(t, test.name), test.spdx)) })
 	}
+	require.ErrorContains(t, ValidateSchemaForFormat([]byte(`{}`), "unknown-format"), "unsupported SBOM schema format")
+	require.Error(t, ValidateSchemaForFormat([]byte(`{"bomFormat":"wrong","specVersion":"1.6"}`), FormatCycloneDX16))
+	require.Error(t, ValidateSchemaForFormat([]byte(`{"spdxVersion":"SPDX-2.3"}`), FormatSPDX23))
 }
 
 func TestRejectAmbiguousAndUnboundedJSON(t *testing.T) {
@@ -190,6 +193,19 @@ func TestValidateSchemaConcurrentWithoutClockGoroutine(t *testing.T) {
 	t.Parallel()
 	cdxDoc := fixture(t, "archive.cdx.json")
 	spdxDoc := fixture(t, "archive.spdx.json")
+	artifact := BinaryArtifact{
+		FileName:     "concurrent-app",
+		AppName:      "concurrent-app",
+		TargetOS:     "linux",
+		TargetArch:   "amd64",
+		BinarySHA256: digestFor("concurrent-fat"),
+		Variants:     []VariantInventory{{Level: "v1", SHA256: digestFor("concurrent-v1")}},
+	}
+	meta := GeneratorMetadata{ToolName: "microfat-test", Version: "0.7.0"}
+	cdx16Doc, err := GenerateBinaryCycloneDX16(artifact, meta)
+	require.NoError(t, err)
+	spdx23Doc, err := GenerateBinarySPDX23(artifact, meta)
+	require.NoError(t, err)
 
 	var wg sync.WaitGroup
 	wg.Add(concurrentSchemaWorkers)
@@ -199,6 +215,8 @@ func TestValidateSchemaConcurrentWithoutClockGoroutine(t *testing.T) {
 			for range concurrentSchemaRounds {
 				assert.NoError(t, ValidateSchema(cdxDoc, false))
 				assert.NoError(t, ValidateSchema(spdxDoc, true))
+				assert.NoError(t, ValidateSchemaForFormat(cdx16Doc, FormatCycloneDX16))
+				assert.NoError(t, ValidateSchemaForFormat(spdx23Doc, FormatSPDX23))
 			}
 		}()
 	}
