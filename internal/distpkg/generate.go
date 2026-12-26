@@ -9,9 +9,7 @@ import (
 )
 
 const (
-	// #nosec G301 -- public distribution package output directory
-	outDirMode = 0o755
-	// #nosec G306 -- public distribution package artifact (readable by _apt and rpm)
+	outDirMode  = 0o755
 	outFileMode = 0o644
 )
 
@@ -85,9 +83,11 @@ func GenerateAll(opts GenerateOptions) (*GenerateResult, error) {
 	artifacts := make([]GeneratedArtifact, 0, len(keys))
 	for _, rel := range keys {
 		full := filepath.Join(opts.OutDir, filepath.FromSlash(rel))
+		// #nosec G301 -- public distribution package output directory.
 		if err := os.MkdirAll(filepath.Dir(full), outDirMode); err != nil {
 			return nil, fmt.Errorf("creating directory for %s: %w", rel, err)
 		}
+		// #nosec G306 -- public distribution package artifact (readable by _apt and rpm).
 		if err := os.WriteFile(full, files[rel], outFileMode); err != nil {
 			return nil, fmt.Errorf("writing %s: %w", rel, err)
 		}
@@ -97,6 +97,7 @@ func GenerateAll(opts GenerateOptions) (*GenerateResult, error) {
 	}
 
 	sumsPath := filepath.Join(opts.OutDir, "SHA256SUMS")
+	// #nosec G306 -- public distribution checksums manifest (readable by package managers).
 	if err := os.WriteFile(sumsPath, []byte(sums.String()), outFileMode); err != nil {
 		return nil, fmt.Errorf("writing SHA256SUMS: %w", err)
 	}
