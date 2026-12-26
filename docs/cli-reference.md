@@ -331,20 +331,24 @@ When `-o -` is specified, extraction buffers and SHA-256-verifies the entire pay
 
 ### `microfat sbom <binary>`
 
-Generate a self-validated CycloneDX `1.7` (`cyclonedx-json`) or SPDX `3.0.1` JSON-LD (`spdx-json`) SBOM directly from a verified fat binary (Format v2 or Format v3) without requiring external Node or `cdxgen` binaries. Combines outer Rust (`PT_NOTE` `.note.microfat.stub` / `.note.microfat.deps` Cargo crates) or Go launcher stub metadata with per-variant embedded Go `debug/buildinfo` module coordinates.
+Generate a self-validated CycloneDX `1.7` (`cyclonedx-json`, default) or SPDX `3.0.1` JSON-LD (`spdx-json`) SBOM, or an opt-in CycloneDX `1.6` (`cyclonedx-1.6-json`) or SPDX `2.3` JSON (`spdx-2.3-json`) compatibility export, directly from a verified fat binary (Format v2 or Format v3) without requiring external Node or `cdxgen` binaries. `microfat`'s own release SBOMs remain exclusively CycloneDX `1.7` and SPDX `3.0.1`. Combines outer Rust (`PT_NOTE` `.note.microfat.stub` / `.note.microfat.deps` Cargo crates) or Go launcher stub metadata with per-variant embedded Go `debug/buildinfo` module coordinates.
 
 ```bash
-# Emit CycloneDX 1.7 JSON to stdout
+# Emit CycloneDX 1.7 JSON to stdout (default)
 microfat sbom bin/myapp --format cyclonedx-json
 
 # Emit reproducible SPDX 3.0.1 JSON-LD to a file under SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=1787884200 microfat sbom bin/myapp --format spdx-json -o bin/myapp.spdx.json
+
+# Emit compatibility exports for scanners that require CycloneDX 1.6 or SPDX 2.3
+microfat sbom bin/myapp --format cyclonedx-1.6-json -o bin/myapp.cdx16.json
+microfat sbom bin/myapp --format spdx-2.3-json -o bin/myapp.spdx23.json
 ```
 
 #### Flags
 | Flag | Shorthand | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--format` | `-f` | `string` | `"cyclonedx-json"` | Output format: `cyclonedx-json` (`cyclonedx`) or `spdx-json` (`spdx`). |
+| `--format` | `-f` | `string` | `"cyclonedx-json"` | Output format: `cyclonedx-json` (`cyclonedx`, `1.7`), `cyclonedx-1.6-json` (`cyclonedx-1.6`), `spdx-json` (`spdx`, `3.0.1`), or `spdx-2.3-json` (`spdx-2.3`). |
 | `--output` | `-o` | `string` | `"-"` | Destination file path (`0644`, atomic replace) or `'-'` for stdout. |
 | `--supplier` | | `string` | `""` | Explicit supplier organization name for the packaged application (first-party `nodewright` is stamped automatically only for `microfat` modules and the embedded launcher stub). |
 | `--supplier-url` | | `string` | `""` | Explicit supplier website URL (`http` or `https`) for the packaged application. |

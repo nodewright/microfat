@@ -19,8 +19,12 @@ import (
 const (
 	// FormatCycloneDX selects CycloneDX 1.7 JSON output.
 	FormatCycloneDX = "cyclonedx-json"
+	// FormatCycloneDX16 selects CycloneDX 1.6 JSON compatibility output.
+	FormatCycloneDX16 = "cyclonedx-1.6-json"
 	// FormatSPDX selects SPDX 3.0.1 JSON-LD output.
 	FormatSPDX = "spdx-json"
+	// FormatSPDX23 selects SPDX 2.3 JSON compatibility output.
+	FormatSPDX23 = "spdx-2.3-json"
 
 	binaryProjectVCSURL = "https://github.com/nodewright/microfat"
 	sha256HexLen        = 64
@@ -126,23 +130,47 @@ func ValidateAppVersion(raw string) (string, error) {
 // GenerateBinaryCycloneDX generates and self-validates a CycloneDX 1.7 SBOM combining
 // outer Rust/Go launcher stub provenance and embedded per-variant Go BuildInfo.
 func GenerateBinaryCycloneDX(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
-	data, _, err := generateBinaryCycloneDXCatalog(artifact, meta)
+	data, _, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
+	return data, err
+}
+
+// GenerateBinaryCycloneDX16 generates and self-validates a CycloneDX 1.6 compatibility SBOM
+// combining outer Rust/Go launcher stub provenance and embedded per-variant Go BuildInfo.
+func GenerateBinaryCycloneDX16(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
+	data, _, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_6)
 	return data, err
 }
 
 // GenerateBinarySPDX generates and self-validates a pure-Go SPDX 3.0.1 JSON-LD SBOM
 // from a verified fat binary without requiring external Node/cdxgen binaries.
 func GenerateBinarySPDX(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
-	_, catalog, err := generateBinaryCycloneDXCatalog(artifact, meta)
+	_, catalog, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
 	if err != nil {
 		return nil, err
 	}
 	return EmitSPDX(catalog)
 }
 
-var readGeneratedCycloneDX = ReadCycloneDX
+// GenerateBinarySPDX23 generates and self-validates a pure-Go SPDX 2.3 JSON compatibility SBOM
+// from a verified fat binary without requiring external Node/cdxgen binaries.
+func GenerateBinarySPDX23(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
+	_, catalog, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
+	if err != nil {
+		return nil, err
+	}
+	return EmitSPDX23(catalog)
+}
 
-func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, *Catalog, error) {
+var (
+	readGeneratedCycloneDX   = ReadCycloneDX
+	readGeneratedCycloneDX16 = ReadCycloneDX16
+)
+
+func generateBinaryCycloneDXCatalogWithVersion(
+	artifact BinaryArtifact,
+	meta GeneratorMetadata,
+	specVersion cdx.SpecVersion,
+) ([]byte, *Catalog, error) {
 	if err := validateBinaryArtifact(artifact); err != nil {
 		return nil, nil, err
 	}
@@ -227,6 +255,22 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 	root.Components = &children
 
 	bom := cdx.NewBOM()
+	var versionLabel string
+	var readFn func([]byte) (*Catalog, error)
+	switch specVersion {
+	case cdx.SpecVersion1_7:
+		bom.SpecVersion = cdx.SpecVersion1_7
+		bom.JSONSchema = CycloneDXSchema
+		versionLabel = "1.7"
+		readFn = readGeneratedCycloneDX
+	case cdx.SpecVersion1_6:
+		bom.SpecVersion = cdx.SpecVersion1_6
+		bom.JSONSchema = CycloneDX16Schema
+		versionLabel = "1.6"
+		readFn = readGeneratedCycloneDX16
+	default:
+		return nil, nil, fmt.Errorf("unsupported CycloneDX spec version %q", specVersion)
+	}
 	bom.SerialNumber = binarySerialUUID(artifact.BinarySHA256, meta)
 	bom.Metadata = buildBinaryMetadata(meta, root, firstParty, explicitSupplier)
 	topComponents := sortedBinaryComponents(modules)
@@ -235,11 +279,11 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 
 	data, err := marshalIndentJSONFunc(bom, "", "  ")
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshaling CycloneDX 1.7 SBOM: %w", err)
+		return nil, nil, fmt.Errorf("marshaling CycloneDX %s SBOM: %w", versionLabel, err)
 	}
-	catalog, err := readGeneratedCycloneDX(data)
+	catalog, err := readFn(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("self-validating generated CycloneDX 1.7 SBOM: %w", err)
+		return nil, nil, fmt.Errorf("self-validating generated CycloneDX %s SBOM: %w", versionLabel, err)
 	}
 	if trErr := ValidateTR03183(catalog, false); trErr != nil {
 		return nil, nil, fmt.Errorf("self-validating BSI TR-03183-2 SBOM fields: %w", trErr)

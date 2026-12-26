@@ -444,12 +444,16 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 		name      string
 		bin       string
 		formatArg string
-		wantSPDX  bool
+		wantMode  string
 	}{
-		{name: "v2_cdx", bin: fatV2, formatArg: "cyclonedx-json"},
-		{name: "v2_spdx", bin: fatV2, formatArg: "spdx-json", wantSPDX: true},
-		{name: "v3_cdx_short", bin: fatV3, formatArg: "cyclonedx"},
-		{name: "v3_spdx_short", bin: fatV3, formatArg: "spdx", wantSPDX: true},
+		{name: "v2_cdx", bin: fatV2, formatArg: "cyclonedx-json", wantMode: sbom.FormatCycloneDX},
+		{name: "v2_cdx16", bin: fatV2, formatArg: "cyclonedx-1.6-json", wantMode: sbom.FormatCycloneDX16},
+		{name: "v2_spdx", bin: fatV2, formatArg: "spdx-json", wantMode: sbom.FormatSPDX},
+		{name: "v2_spdx23", bin: fatV2, formatArg: "spdx-2.3-json", wantMode: sbom.FormatSPDX23},
+		{name: "v3_cdx_short", bin: fatV3, formatArg: "cyclonedx", wantMode: sbom.FormatCycloneDX},
+		{name: "v3_cdx16_short", bin: fatV3, formatArg: "cyclonedx-1.6", wantMode: sbom.FormatCycloneDX16},
+		{name: "v3_spdx_short", bin: fatV3, formatArg: "spdx", wantMode: sbom.FormatSPDX},
+		{name: "v3_spdx23_short", bin: fatV3, formatArg: "spdx-2.3", wantMode: sbom.FormatSPDX23},
 	} {
 		var stdout bytes.Buffer
 		cmd := newRootCmd()
@@ -457,7 +461,8 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 		cmd.SetArgs([]string{"sbom", tc.bin, supplyFlagFormat, tc.formatArg})
 		require.NoError(t, cmd.Execute(), tc.name)
 
-		if tc.wantSPDX {
+		switch tc.wantMode {
+		case sbom.FormatSPDX:
 			graph, err := sbom.ReadSPDX(stdout.Bytes())
 			require.NoError(t, err, tc.name)
 			cat, err := graph.Catalog()
@@ -465,7 +470,20 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/zrip-core@0.14.0")
 			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
 			assert.NotEmpty(t, cat.Contains[cat.Root])
-		} else {
+		case sbom.FormatSPDX23:
+			doc, err := sbom.ReadSPDX23(stdout.Bytes())
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), doc.CreationInfo.Created)
+			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/zrip-core@0.14.0")
+			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
+			assert.NotEmpty(t, doc.DocumentDescribes)
+		case sbom.FormatCycloneDX16:
+			cat, err := sbom.ReadCycloneDX16(stdout.Bytes())
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), cat.BOM.Metadata.Timestamp)
+			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/libc@0.2.183")
+			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
+		default:
 			cat, err := sbom.ReadCycloneDX(stdout.Bytes())
 			require.NoError(t, err, tc.name)
 			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), cat.BOM.Metadata.Timestamp)
@@ -541,4 +559,6 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 	assert.NotEmpty(t, convertModuleDeps([]pack.ModuleDep{{Path: "example.com/a", Version: supplySampleVer}}))
 	_, err = renderBinarySBOM(sbom.FormatCycloneDX, sbom.BinaryArtifact{}, sbom.GeneratorMetadata{})
 	require.ErrorContains(t, err, "generating cyclonedx-json SBOM")
+	_, err = renderBinarySBOM("invalid-format", sbom.BinaryArtifact{}, sbom.GeneratorMetadata{})
+	require.ErrorContains(t, err, "unsupported SBOM format")
 }

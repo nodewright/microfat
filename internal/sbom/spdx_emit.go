@@ -242,13 +242,17 @@ func emitComponentRelationships(emitter *spdxEmitter, edges map[string][]string,
 	}
 }
 
-func spdxBaseURI(bom *cdx.BOM) string {
+func spdxBaseID(bom *cdx.BOM) string {
 	id := strings.TrimPrefix(strings.TrimSpace(bom.SerialNumber), "urn:uuid:")
 	if id == "" {
 		sum := sha256.Sum256([]byte(bom.Metadata.Timestamp + ":" + bom.Metadata.Component.Name))
 		id = hex.EncodeToString(sum[:16])
 	}
-	return "urn:microfat:spdx:" + id
+	return id
+}
+
+func spdxBaseURI(bom *cdx.BOM) string {
+	return "urn:microfat:spdx:" + spdxBaseID(bom)
 }
 
 func assignSPDXIDs(baseURI string, refs []string) map[string]string {

@@ -172,6 +172,21 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, cdxBytes1, cdxBytes2)
 
+	// CycloneDX 1.6 compatibility export validates offline, stays deterministic, and is rejected by 1.7 reader.
+	cdx16Bytes1, err := GenerateBinaryCycloneDX16(artifact, meta)
+	require.NoError(t, err)
+	cdx16Bytes2, err := GenerateBinaryCycloneDX16(artifact, meta)
+	require.NoError(t, err)
+	assert.Equal(t, cdx16Bytes1, cdx16Bytes2)
+	cat16, err := ReadCycloneDX16(cdx16Bytes1)
+	require.NoError(t, err)
+	assert.Equal(t, cdx.SpecVersion1_6, cat16.BOM.SpecVersion)
+	assert.Equal(t, CycloneDX16Schema, cat16.BOM.JSONSchema)
+	_, err = ReadCycloneDX(cdx16Bytes1)
+	require.Error(t, err)
+	_, err = ReadCycloneDX16(cdxBytes1)
+	require.Error(t, err)
+
 	cat, err := ReadCycloneDX(cdxBytes1)
 	require.NoError(t, err)
 	assert.Equal(t, "v1.2.3", cat.Components[cat.Root].Version)
