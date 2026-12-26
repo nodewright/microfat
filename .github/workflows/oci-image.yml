@@ -126,9 +126,11 @@ jobs:
 
           "packaging/oci/staged/amd64/microfat" --version
 
-          printf 'version=%s\n' "${ver}" >> "${GITHUB_OUTPUT}"
-          printf 'tag=%s\n' "${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
-          printf 'revision=%s\n' "${revision}" >> "${GITHUB_OUTPUT}"
+          {
+            printf 'version=%s\n' "${ver}"
+            printf 'tag=%s\n' "${RELEASE_TAG}"
+            printf 'revision=%s\n' "${revision}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Build multi-arch OCI image
         id: build
@@ -170,8 +172,10 @@ jobs:
               echo "invalid containerimage.digest '${digest}'" >&2
               exit 1
             fi
-            printf 'digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
-            printf 'pushed=true\n' >> "${GITHUB_OUTPUT}"
+            {
+              printf 'digest=%s\n' "${digest}"
+              printf 'pushed=true\n'
+            } >> "${GITHUB_OUTPUT}"
           else
             docker buildx build \
               --platform linux/amd64,linux/arm64 \
