@@ -4,7 +4,7 @@ This page provides reproducible packaging and evaluation playbooks for represent
 
 ## Verified Repository Evidence Baseline
 
-- **Paired Go server harness (`v0.6.0`)**: See [v0.6.0 Paired Results](v060-paired-results.md) and [Benchmark Methodology](methodology.md) for committed Fortio server latency, throughput, and container size evidence.
+- **Paired native `amd64`/`arm64` matrix (`v0.6.0`)**: See [v0.6.0 Paired Results](v060-paired-results.md) for the paired native Format v2 vs v3 pack/decode/startup matrix, and [Benchmark Methodology](methodology.md) for the Fortio server harness protocol and statistical assumptions.
 - **Format v2 vs Format v3 Rust ELF benchmarks**: See `internal/pack/rust_benchmark_test.go` (`TestRustFormatV2V3CompressionAndDedupRatios`, `BenchmarkRustFormatV2V3Compression`) for reproducible Format v2/v3 compression and FastCDC block-deduplication tests on real-style Rust ELF layouts.
 
 ---

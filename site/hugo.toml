@@ -424,6 +424,12 @@ enableRobotsTXT = true
     path = "/benchmarks/v060-paired-results"
 
 [[cascade]]
+  weight = 28
+  linkTitle = "Workload Case Studies"
+  [cascade.target]
+    path = "/benchmarks/workload-case-studies"
+
+[[cascade]]
   weight = 30
   linkTitle = "Methodology & Metrics"
   [cascade.target]

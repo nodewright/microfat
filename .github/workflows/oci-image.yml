@@ -1,21 +1,46 @@
 name: Publish Multi-Arch OCI Image
 
+# NOTE: GitHub does not fire `release: [published]` events for releases published with
+# the default GITHUB_TOKEN. Call this workflow via `workflow_call` from release.yml
+# (or trigger `workflow_dispatch` on main) after publishing an immutable release.
 on:
   release:
     types: [published]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       version:
-        description: Exact immutable release tag to package (e.g. v0.6.0)
+        description: Exact immutable release tag to package (e.g. v0.7.0)
         type: string
         required: true
       push:
         description: Push, Cosign-sign, and SLSA-attest the multi-arch GHCR manifest
         type: boolean
         default: false
+      tag_latest:
+        description: Also publish the :latest tag for this release
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact immutable release tag to package (e.g. v0.7.0)
+        type: string
+        required: true
+      push:
+        description: Push, Cosign-sign, and SLSA-attest the multi-arch GHCR manifest
+        type: boolean
+        default: false
+      tag_latest:
+        description: Also publish the :latest tag for this release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   oci-image:
@@ -40,12 +65,6 @@ jobs:
         id: toolchain
         uses: ./.github/actions/toolchain-config
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
       - name: Install pinned Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
@@ -55,12 +74,19 @@ jobs:
         id: stage
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          REQUESTED_PUSH: ${{ github.event_name == 'release' || inputs.push }}
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           IFS=$'\n\t'
 
+          if [[ "${REQUESTED_PUSH}" == "true" && "${EVENT_NAME}" != "release" && "${EVENT_NAME}" != "workflow_call" && "${REF_NAME}" != "refs/heads/main" ]]; then
+            echo "pushing OCI images is only allowed from release, workflow_call, or refs/heads/main (got ${EVENT_NAME} on ${REF_NAME})" >&2
+            exit 1
+          fi
           if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "invalid release tag '${RELEASE_TAG}': expected vX.Y.Z" >&2
             exit 1
@@ -68,6 +94,9 @@ jobs:
           ver="${RELEASE_TAG#v}"
           dl_dir="$(mktemp -d)"
           trap 'rm -rf "${dl_dir}"' EXIT
+
+          git fetch --no-tags --depth=1 origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          revision="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
 
           gh release download "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --dir "${dl_dir}" \
             --pattern 'checksums.txt' \
@@ -83,7 +112,9 @@ jobs:
 
           (
             cd "${dl_dir}"
-            grep -E "  microfat_${ver}_linux_(amd64|arm64)\.tar\.gz$" checksums.txt | sha256sum --check -
+            matched="$(awk -v a="microfat_${ver}_linux_amd64.tar.gz" -v b="microfat_${ver}_linux_arm64.tar.gz" \
+              '$2 == a || $2 == b || $2 == "*"a || $2 == "*"b { print; n++ } END { if (n != 2) exit 1 }' checksums.txt)"
+            printf '%s\n' "${matched}" | sha256sum --check -
           )
 
           for arch in amd64 arm64; do
@@ -93,36 +124,52 @@ jobs:
               microfat microfat-stub-minimal microfat-stub
           done
 
+          "packaging/oci/staged/amd64/microfat" --version
+
           printf 'version=%s\n' "${ver}" >> "${GITHUB_OUTPUT}"
           printf 'tag=%s\n' "${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+          printf 'revision=%s\n' "${revision}" >> "${GITHUB_OUTPUT}"
 
       - name: Build multi-arch OCI image
         id: build
         env:
           GH_TOKEN: ${{ github.token }}
           SHOULD_PUSH: ${{ github.event_name == 'release' || inputs.push }}
+          TAG_LATEST: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || inputs.tag_latest }}
           VERSION: ${{ steps.stage.outputs.version }}
           TAG: ${{ steps.stage.outputs.tag }}
-          REVISION: ${{ github.sha }}
+          REVISION: ${{ steps.stage.outputs.revision }}
         run: |
           set -euo pipefail
           IFS=$'\n\t'
 
-          docker buildx create --use --name microfat-oci || true
+          if docker buildx inspect microfat-oci >/dev/null 2>&1; then
+            docker buildx use microfat-oci
+          else
+            docker buildx create --use --name microfat-oci
+          fi
+
           if [[ "${SHOULD_PUSH}" == "true" ]]; then
             printf '%s' "${GH_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
             meta_file="$(mktemp)"
             trap 'rm -f "${meta_file}"' EXIT
+            tag_args=(--tag "${IMAGE_NAME}:${TAG}")
+            if [[ "${TAG_LATEST}" == "true" ]]; then
+              tag_args+=(--tag "${IMAGE_NAME}:latest")
+            fi
             docker buildx build \
               --platform linux/amd64,linux/arm64 \
               --build-arg "VERSION=${VERSION}" \
               --build-arg "REVISION=${REVISION}" \
-              --tag "${IMAGE_NAME}:${TAG}" \
-              --tag "${IMAGE_NAME}:latest" \
+              "${tag_args[@]}" \
               --metadata-file "${meta_file}" \
               --push \
               packaging/oci
-            digest="$(grep -oE 'sha256:[0-9a-f]{64}' "${meta_file}" | head -n 1)"
+            digest="$(jq -er '.["containerimage.digest"]' "${meta_file}")"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid containerimage.digest '${digest}'" >&2
+              exit 1
+            fi
             printf 'digest=%s\n' "${digest}" >> "${GITHUB_OUTPUT}"
             printf 'pushed=true\n' >> "${GITHUB_OUTPUT}"
           else
@@ -150,3 +197,4 @@ jobs:
         with:
           subject-name: ${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

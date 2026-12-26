@@ -1,9 +1,9 @@
 name: Setup microfat
-description: Install an authenticated microfat CLI and launcher stubs using the pinned verified bootstrap script
+description: Install an authenticated microfat CLI and launcher stubs (v0.7.0+ required for --variant-dir, --verify, and eval)
 
 inputs:
   version:
-    description: Stable microfat version to install (e.g. v0.6.0 or latest)
+    description: Stable microfat version to install (e.g. v0.7.0 or latest)
     required: false
     default: latest
   install-root:
@@ -34,15 +34,23 @@ runs:
         IFS=$'\n\t'
 
         install_root="${INPUT_INSTALL_ROOT:-${RUNNER_TEMP}/microfat-install}"
-        mkdir -p "${install_root}"
-        args=(--root "${install_root}")
+        if [[ "${install_root}" == *$'\n'* || "${install_root}" == *$'\r'* ]]; then
+          echo "install-root must not contain newlines" >&2
+          exit 1
+        fi
+        mkdir -p "${install_root}/bin" "${install_root}/store"
+        args=(--bin-dir "${install_root}/bin" --store-dir "${install_root}/store")
         if [[ -n "${INPUT_VERSION}" && "${INPUT_VERSION}" != "latest" ]]; then
           args+=(--version "${INPUT_VERSION}")
         fi
 
-        bash "${ACTION_ROOT}/../../scripts/install.sh" "${args[@]}"
+        bash "${ACTION_ROOT}/../../../scripts/install.sh" "${args[@]}"
         bin_dir="${install_root}/bin"
         printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
         reported_version="$("${bin_dir}/microfat" --version)"
+        if [[ "${reported_version}" == *$'\n'* || "${reported_version}" == *$'\r'* ]]; then
+          echo "reported microfat version contains unexpected newlines" >&2
+          exit 1
+        fi
         printf 'bin_dir=%s\n' "${bin_dir}" >> "${GITHUB_OUTPUT}"
         printf 'version=%s\n' "${reported_version}" >> "${GITHUB_OUTPUT}"

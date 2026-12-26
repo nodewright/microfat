@@ -26,15 +26,20 @@ spec:
           emptyDir:
             sizeLimit: 64Mi
       initContainers:
+        # Requires /usr/local/bin/app to be packaged with --stub-profile=full (or replace
+        # image/command with ghcr.io/nodewright/microfat running `microfat prewarm`).
+        # Uses a UID-65532-owned 0700 subdirectory (/var/cache/microfat/cache) rather than
+        # the emptyDir mount root because fsGroup applies setgid/group-write bits rejected
+        # by microfat's fail-closed cache security check.
         - name: prewarm-cache
           image: ghcr.io/example/microfat-app:latest
+          command: ["/usr/local/bin/app"]
           args:
-            - prewarm
-            - --plan
+            - --microfat:prewarm
             - --max-payload-bytes=33554432
-            - --cache-dir
-            - /var/cache/microfat
-            - /usr/local/bin/app
+          env:
+            - name: MICROFAT_CACHE_DIR
+              value: /var/cache/microfat/cache
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -48,7 +53,7 @@ spec:
           image: ghcr.io/example/microfat-app:latest
           env:
             - name: MICROFAT_CACHE_DIR
-              value: /var/cache/microfat
+              value: /var/cache/microfat/cache
             - name: MICROFAT_GC_PROFILE
               value: latency_critical
           securityContext:

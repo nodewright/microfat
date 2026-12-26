@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 # Turnkey FROM scratch deployment recipe using Format v3 pruning and atomic verification.
+# Requires microfat >= v0.7.0 for --verify.
 FROM ghcr.io/nodewright/microfat:latest AS microfat
 
 FROM golang:1.27 AS builder
@@ -7,18 +8,28 @@ WORKDIR /src
 COPY --from=microfat /usr/local/bin/microfat /usr/local/bin/microfat-stub-minimal /usr/local/bin/microfat-stub /usr/local/bin/
 COPY . .
 
+ARG TARGETARCH=amd64
 ARG APP_PKG=./cmd/app
 ARG SOURCE_DATE_EPOCH=0
-RUN mkdir -p /out && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -o /out/app-v1 "${APP_PKG}" && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -buildvcs=false -o /out/app-v3 "${APP_PKG}" && \
+RUN set -eu; mkdir -p /out; \
+    if [ "${TARGETARCH}" = "amd64" ]; then \
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -o /out/app-v1 "${APP_PKG}"; \
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -buildvcs=false -o /out/app-v3 "${APP_PKG}"; \
+      set -- -v v1=/out/app-v1 -v v3=/out/app-v3; \
+    elif [ "${TARGETARCH}" = "arm64" ]; then \
+      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build -trimpath -buildvcs=false -o /out/app-v8.0 "${APP_PKG}"; \
+      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.2 go build -trimpath -buildvcs=false -o /out/app-v8.2 "${APP_PKG}"; \
+      set -- -v v8.0=/out/app-v8.0 -v v8.2=/out/app-v8.2; \
+    else \
+      echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1; \
+    fi; \
     SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" microfat pack \
       --name app \
+      --arch "${TARGETARCH}" \
       --format-version 3 \
       --prune-redundant \
       --verify \
-      -v v1=/out/app-v1 \
-      -v v3=/out/app-v3 \
+      "$@" \
       -o /out/app
 
 FROM scratch
