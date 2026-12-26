@@ -46,6 +46,8 @@ type ModuleDep struct {
 type CrateDep struct {
 	Name    string
 	Version string
+	Source  string
+	Kind    string
 }
 
 // StubInventory captures outer launcher provenance for a packed fat binary.
@@ -67,22 +69,27 @@ type StubInventory struct {
 	RustDeps     []CrateDep
 }
 
-// VariantInventory captures embedded payload metadata and Go buildinfo for a variant tier.
+// VariantInventory captures embedded payload metadata, Go buildinfo, Rust crate deps, and FDO packaging notes.
 type VariantInventory struct {
-	Level            string
-	SHA256           string
-	UncompressedSize int64
-	HasBuildInfo     bool
-	GoVersion        string
-	MainPath         string
-	MainModule       string
-	MainVersion      string
-	GOOS             string
-	GOARCH           string
-	GOAMD64          string
-	GOARM64          string
-	Settings         map[string]string
-	Deps             []ModuleDep
+	Level             string
+	SHA256            string
+	UncompressedSize  int64
+	HasBuildInfo      bool
+	GoVersion         string
+	MainPath          string
+	MainModule        string
+	MainVersion       string
+	GOOS              string
+	GOARCH            string
+	GOAMD64           string
+	GOARM64           string
+	Settings          map[string]string
+	Deps              []ModuleDep
+	HasRustDeps       bool
+	RustDeps          []CrateDep
+	FDOPackageType    string
+	FDOPackageName    string
+	FDOPackageVersion string
 }
 
 // BinaryArtifact supplies all verified inputs needed to emit a standalone fat-binary SBOM.
@@ -328,12 +335,19 @@ func isLowerSHA256Hex(s string) bool {
 func inferUniformAppVersion(variants []VariantInventory) string {
 	ver := ""
 	for _, v := range variants {
-		if !v.HasBuildInfo || v.MainVersion == "" || v.MainVersion == "(devel)" {
+		if !v.HasBuildInfo && !v.HasRustDeps && v.FDOPackageVersion == "" {
+			continue
+		}
+		candidate := v.MainVersion
+		if candidate == "" || candidate == "(devel)" {
+			candidate = v.FDOPackageVersion
+		}
+		if candidate == "" || candidate == "(devel)" {
 			continue
 		}
 		if ver == "" {
-			ver = v.MainVersion
-		} else if ver != v.MainVersion {
+			ver = candidate
+		} else if ver != candidate {
 			return ""
 		}
 	}
@@ -539,9 +553,21 @@ func buildVariantComponent(
 	}
 
 	variantVersion := v.MainVersion
+	if (variantVersion == "" || variantVersion == "(devel)") && v.FDOPackageVersion != "" {
+		variantVersion = v.FDOPackageVersion
+	}
 	if appVersionOverride != "" {
 		variantVersion = appVersionOverride
 	}
+
+	if v.HasRustDeps {
+		props = append(props, cdx.Property{Name: "microfat:has_rust_deps", Value: "true"})
+	}
+	props = appendKeyValueProps(props,
+		"microfat:fdo_package_type", v.FDOPackageType,
+		"microfat:fdo_package_name", v.FDOPackageName,
+		"microfat:fdo_package_version", v.FDOPackageVersion,
+	)
 
 	comp := cdx.Component{
 		BOMRef:     "variant-" + sanitizeSPDXFragment(v.Level),
@@ -556,35 +582,46 @@ func buildVariantComponent(
 		comp.PackageURL = "pkg:generic/" + url.PathEscape(name) + "@" + url.PathEscape(variantVersion)
 	}
 
-	depSet := make(map[string]struct{}, len(v.Deps))
+	depSet := make(map[string]struct{}, len(v.Deps)+len(v.RustDeps))
 	for _, mod := range v.Deps {
 		m := goModuleComponent(mod)
 		libs[m.BOMRef] = m
 		depSet[m.BOMRef] = struct{}{}
+	}
+	for _, crate := range v.RustDeps {
+		c := cargoCrateComponent(crate)
+		libs[c.BOMRef] = c
+		depSet[c.BOMRef] = struct{}{}
 	}
 	refs := sortedSetKeys(depSet)
 	return comp, cdx.Dependency{Ref: comp.BOMRef, Dependencies: &refs}, nil
 }
 
 func cargoCrateComponent(crate CrateDep) cdx.Component {
-	coord := crate.Name + "\x00" + crate.Version
+	coord := strings.Join([]string{crate.Name, crate.Version, crate.Source, crate.Kind}, "\x00")
 	digest := sha256.Sum256([]byte(coord))
 	props := appendKeyValueProps(nil,
 		"microfat:component_type", "library",
 		"microfat:ecosystem", "cargo",
 		"microfat:crate:name", crate.Name,
 		"microfat:crate:version", crate.Version,
-		"microfat:license_status", "not available in Rust stub provenance",
+		"microfat:crate_source", crate.Source,
+		"microfat:crate_kind", crate.Kind,
+		"microfat:license_status", "not available in Rust binary provenance",
 	)
+	supplier := CargoCrateSupplier(crate.Name)
+	if crate.Source == "local" {
+		supplier = &cdx.OrganizationalEntity{Name: "local-workspace"}
+	}
 	comp := cdx.Component{
 		BOMRef:     "crate-" + hex.EncodeToString(digest[:]),
 		Type:       cdx.ComponentTypeLibrary,
 		Name:       crate.Name,
 		Version:    crate.Version,
-		Supplier:   CargoCrateSupplier(crate.Name),
+		Supplier:   supplier,
 		Properties: &props,
 	}
-	if crate.Version != "" {
+	if crate.Version != "" && crate.Source != "local" {
 		comp.PackageURL = "pkg:cargo/" + url.PathEscape(crate.Name) + "@" + url.PathEscape(crate.Version)
 	}
 	return comp
