@@ -104,6 +104,8 @@ func TestCLIEval_AutoDiscoveredStubError(t *testing.T) {
 func TestCLIEval_ValidationErrors(t *testing.T) {
 	t.Parallel()
 	const sampleVariantArg = "v1=a"
+	stubPath := filepath.Join(t.TempDir(), "stub")
+	require.NoError(t, os.WriteFile(stubPath, buildCLIExecutableRustStub(t, "minimal"), 0o755))
 	cases := []struct {
 		name string
 		args []string
@@ -113,7 +115,7 @@ func TestCLIEval_ValidationErrors(t *testing.T) {
 		{"empty_variant_dir", []string{flagVariantDir, "  "}, "cannot be empty"},
 		{"dir_and_variant", []string{flagVariantDir, "dist", "-v", sampleVariantArg}, "cannot be combined"},
 		{"missing_variants", []string{}, "required"},
-		{"missing_dir", []string{flagVariantDir, filepath.Join(t.TempDir(), "nope")}, "auto-discovering"},
+		{"missing_dir", []string{flagVariantDir, filepath.Join(t.TempDir(), "nope"), flagStub, stubPath}, "auto-discovering"},
 		{"missing_stub", []string{"-v", sampleVariantArg, flagStub, filepath.Join(t.TempDir(), "nostub")}, "launcher stub resolution failed"},
 		{"positional_arg", []string{"extra"}, "unknown command"},
 		{"zero_startup_runs", []string{"-v", sampleVariantArg, "--startup-runs=0"}, "startup-runs"},
