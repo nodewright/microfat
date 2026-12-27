@@ -232,7 +232,7 @@ Smoke and integration artifacts expire after seven days; sustained, calibration 
 fourteen days. Archives omit temporary build files and guest images. Published claims must reference the durable
 release archive, checksum, source/baseline, runner details and limitations. This documentation makes no speedup claim.
 
-See [methodology](methodology.md) for scope, statistical assumptions, and interpretation limits.
+See [methodology](methodology.md) for scope, statistical assumptions, and interpretation limits, and [workload case studies](workload-case-studies.md) for reproducible Go and Rust evaluation playbooks.
 
 ### Recover final publication
 
