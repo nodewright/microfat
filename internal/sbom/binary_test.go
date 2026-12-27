@@ -172,6 +172,21 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, cdxBytes1, cdxBytes2)
 
+	// CycloneDX 1.6 compatibility export validates offline, stays deterministic, and is rejected by 1.7 reader.
+	cdx16Bytes1, err := GenerateBinaryCycloneDX16(artifact, meta)
+	require.NoError(t, err)
+	cdx16Bytes2, err := GenerateBinaryCycloneDX16(artifact, meta)
+	require.NoError(t, err)
+	assert.Equal(t, cdx16Bytes1, cdx16Bytes2)
+	cat16, err := ReadCycloneDX16(cdx16Bytes1)
+	require.NoError(t, err)
+	assert.Equal(t, cdx.SpecVersion1_6, cat16.BOM.SpecVersion)
+	assert.Equal(t, CycloneDX16Schema, cat16.BOM.JSONSchema)
+	_, err = ReadCycloneDX(cdx16Bytes1)
+	require.Error(t, err)
+	_, err = ReadCycloneDX16(cdxBytes1)
+	require.Error(t, err)
+
 	cat, err := ReadCycloneDX(cdxBytes1)
 	require.NoError(t, err)
 	assert.Equal(t, "v1.2.3", cat.Components[cat.Root].Version)
@@ -204,6 +219,70 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 		}
 	}
 	assert.True(t, sawCargo && sawLocal && sawReplaced)
+
+	// Embedded Rust variant crates and FDO metadata flow through all four SBOM formats.
+	rustArtifact := BinaryArtifact{
+		FileName:        "rustsvc",
+		AppName:         "rustsvc",
+		TargetOS:        testBinaryOS,
+		TargetArch:      testBinaryArch,
+		ContainerFormat: "v3",
+		BinarySHA256:    digestFor("rustsvc-fat"),
+		Stub:            artifact.Stub,
+		Variants: []VariantInventory{{
+			Level:       "v1",
+			SHA256:      digestFor("rustsvc-v1"),
+			HasRustDeps: true,
+			MainVersion: "(devel)",
+			RustDeps: []CrateDep{
+				{Name: "serde", Version: "1.0.219", Source: "registry", Kind: "runtime"},
+				{Name: "local-lib", Version: "0.1.0", Source: "local", Kind: "runtime"},
+				artifact.Stub.RustDeps[0],
+			},
+			FDOPackageType:    "deb",
+			FDOPackageName:    "rustsvc",
+			FDOPackageVersion: "2.1.0",
+		}},
+	}
+	for _, tc := range []struct {
+		name string
+		gen  func(BinaryArtifact, GeneratorMetadata) ([]byte, error)
+	}{
+		{"cdx17", GenerateBinaryCycloneDX},
+		{"cdx16", GenerateBinaryCycloneDX16},
+		{"spdx301", GenerateBinarySPDX},
+		{"spdx23", GenerateBinarySPDX23},
+	} {
+		out, genErr := tc.gen(rustArtifact, meta)
+		require.NoError(t, genErr, tc.name)
+		outStr := string(out)
+		assert.Contains(t, outStr, "pkg:cargo/serde@1.0.219", tc.name)
+		assert.NotContains(t, outStr, "pkg:cargo/local-lib@", tc.name)
+		assert.Contains(t, outStr, "local-workspace", tc.name)
+		assert.Contains(t, outStr, "not available in Rust binary provenance", tc.name)
+		assert.Contains(t, outStr, "microfat:fdo_package_name", tc.name)
+		assert.Contains(t, outStr, "2.1.0", tc.name)
+		if tc.name == "cdx17" {
+			rustCat, readErr := ReadCycloneDX(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, "2.1.0", rustCat.Components["variant-v1"].Version)
+			assert.Equal(t, "pkg:generic/rustsvc-variant-v1@2.1.0", rustCat.Components["variant-v1"].PackageURL)
+			var sawLocalCrate bool
+			for _, comp := range rustCat.Components {
+				if comp.Name == "local-lib" {
+					sawLocalCrate = true
+					assert.Empty(t, comp.PackageURL)
+					require.NotNil(t, comp.Supplier)
+					assert.Equal(t, "local-workspace", comp.Supplier.Name)
+					props, pErr := Properties(comp)
+					require.NoError(t, pErr)
+					assert.Equal(t, "local", props["microfat:crate_source"])
+					assert.Equal(t, "runtime", props["microfat:crate_kind"])
+				}
+			}
+			assert.True(t, sawLocalCrate)
+		}
+	}
 
 	spdxBytes1, err := GenerateBinarySPDX(artifact, meta)
 	require.NoError(t, err)

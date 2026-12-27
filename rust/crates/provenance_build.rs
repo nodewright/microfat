@@ -37,11 +37,15 @@ fn parse_third_party_deps(lock_text: &str) -> String {
     let mut deps: BTreeSet<(String, String)> = BTreeSet::new();
     let mut cur_name: Option<String> = None;
     let mut cur_ver: Option<String> = None;
+    let mut cur_has_source = false;
     let flush = |name: &mut Option<String>,
                  ver: &mut Option<String>,
+                 has_source: &mut bool,
                  out: &mut BTreeSet<(String, String)>| {
+        let external = *has_source;
+        *has_source = false;
         if let (Some(n), Some(v)) = (name.take(), ver.take()) {
-            if !n.starts_with("microfat-stub-") {
+            if external && !n.starts_with("microfat-stub-") {
                 out.insert((n, v));
             }
         }
@@ -50,7 +54,7 @@ fn parse_third_party_deps(lock_text: &str) -> String {
     for raw in lock_text.lines() {
         let line = raw.trim();
         if line == "[[package]]" {
-            flush(&mut cur_name, &mut cur_ver, &mut deps);
+            flush(&mut cur_name, &mut cur_ver, &mut cur_has_source, &mut deps);
             continue;
         }
         if let Some(rest) = line.strip_prefix("name = \"") {
@@ -61,9 +65,11 @@ fn parse_third_party_deps(lock_text: &str) -> String {
             if let Some(val) = rest.strip_suffix('"') {
                 cur_ver = Some(sanitize_value(val, "unknown"));
             }
+        } else if line.starts_with("source = ") {
+            cur_has_source = true;
         }
     }
-    flush(&mut cur_name, &mut cur_ver, &mut deps);
+    flush(&mut cur_name, &mut cur_ver, &mut cur_has_source, &mut deps);
 
     let mut out = String::new();
     for (n, v) in deps {

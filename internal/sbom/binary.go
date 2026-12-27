@@ -19,8 +19,12 @@ import (
 const (
 	// FormatCycloneDX selects CycloneDX 1.7 JSON output.
 	FormatCycloneDX = "cyclonedx-json"
+	// FormatCycloneDX16 selects CycloneDX 1.6 JSON compatibility output.
+	FormatCycloneDX16 = "cyclonedx-1.6-json"
 	// FormatSPDX selects SPDX 3.0.1 JSON-LD output.
 	FormatSPDX = "spdx-json"
+	// FormatSPDX23 selects SPDX 2.3 JSON compatibility output.
+	FormatSPDX23 = "spdx-2.3-json"
 
 	binaryProjectVCSURL = "https://github.com/nodewright/microfat"
 	sha256HexLen        = 64
@@ -42,6 +46,8 @@ type ModuleDep struct {
 type CrateDep struct {
 	Name    string
 	Version string
+	Source  string
+	Kind    string
 }
 
 // StubInventory captures outer launcher provenance for a packed fat binary.
@@ -63,22 +69,27 @@ type StubInventory struct {
 	RustDeps     []CrateDep
 }
 
-// VariantInventory captures embedded payload metadata and Go buildinfo for a variant tier.
+// VariantInventory captures embedded payload metadata, Go buildinfo, Rust crate deps, and FDO packaging notes.
 type VariantInventory struct {
-	Level            string
-	SHA256           string
-	UncompressedSize int64
-	HasBuildInfo     bool
-	GoVersion        string
-	MainPath         string
-	MainModule       string
-	MainVersion      string
-	GOOS             string
-	GOARCH           string
-	GOAMD64          string
-	GOARM64          string
-	Settings         map[string]string
-	Deps             []ModuleDep
+	Level             string
+	SHA256            string
+	UncompressedSize  int64
+	HasBuildInfo      bool
+	GoVersion         string
+	MainPath          string
+	MainModule        string
+	MainVersion       string
+	GOOS              string
+	GOARCH            string
+	GOAMD64           string
+	GOARM64           string
+	Settings          map[string]string
+	Deps              []ModuleDep
+	HasRustDeps       bool
+	RustDeps          []CrateDep
+	FDOPackageType    string
+	FDOPackageName    string
+	FDOPackageVersion string
 }
 
 // BinaryArtifact supplies all verified inputs needed to emit a standalone fat-binary SBOM.
@@ -126,23 +137,47 @@ func ValidateAppVersion(raw string) (string, error) {
 // GenerateBinaryCycloneDX generates and self-validates a CycloneDX 1.7 SBOM combining
 // outer Rust/Go launcher stub provenance and embedded per-variant Go BuildInfo.
 func GenerateBinaryCycloneDX(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
-	data, _, err := generateBinaryCycloneDXCatalog(artifact, meta)
+	data, _, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
+	return data, err
+}
+
+// GenerateBinaryCycloneDX16 generates and self-validates a CycloneDX 1.6 compatibility SBOM
+// combining outer Rust/Go launcher stub provenance and embedded per-variant Go BuildInfo.
+func GenerateBinaryCycloneDX16(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
+	data, _, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_6)
 	return data, err
 }
 
 // GenerateBinarySPDX generates and self-validates a pure-Go SPDX 3.0.1 JSON-LD SBOM
 // from a verified fat binary without requiring external Node/cdxgen binaries.
 func GenerateBinarySPDX(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
-	_, catalog, err := generateBinaryCycloneDXCatalog(artifact, meta)
+	_, catalog, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
 	if err != nil {
 		return nil, err
 	}
 	return EmitSPDX(catalog)
 }
 
-var readGeneratedCycloneDX = ReadCycloneDX
+// GenerateBinarySPDX23 generates and self-validates a pure-Go SPDX 2.3 JSON compatibility SBOM
+// from a verified fat binary without requiring external Node/cdxgen binaries.
+func GenerateBinarySPDX23(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, error) {
+	_, catalog, err := generateBinaryCycloneDXCatalogWithVersion(artifact, meta, cdx.SpecVersion1_7)
+	if err != nil {
+		return nil, err
+	}
+	return EmitSPDX23(catalog)
+}
 
-func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetadata) ([]byte, *Catalog, error) {
+var (
+	readGeneratedCycloneDX   = ReadCycloneDX
+	readGeneratedCycloneDX16 = ReadCycloneDX16
+)
+
+func generateBinaryCycloneDXCatalogWithVersion(
+	artifact BinaryArtifact,
+	meta GeneratorMetadata,
+	specVersion cdx.SpecVersion,
+) ([]byte, *Catalog, error) {
 	if err := validateBinaryArtifact(artifact); err != nil {
 		return nil, nil, err
 	}
@@ -227,6 +262,22 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 	root.Components = &children
 
 	bom := cdx.NewBOM()
+	var versionLabel string
+	var readFn func([]byte) (*Catalog, error)
+	switch specVersion {
+	case cdx.SpecVersion1_7:
+		bom.SpecVersion = cdx.SpecVersion1_7
+		bom.JSONSchema = CycloneDXSchema
+		versionLabel = "1.7"
+		readFn = readGeneratedCycloneDX
+	case cdx.SpecVersion1_6:
+		bom.SpecVersion = cdx.SpecVersion1_6
+		bom.JSONSchema = CycloneDX16Schema
+		versionLabel = "1.6"
+		readFn = readGeneratedCycloneDX16
+	default:
+		return nil, nil, fmt.Errorf("unsupported CycloneDX spec version %q", specVersion)
+	}
 	bom.SerialNumber = binarySerialUUID(artifact.BinarySHA256, meta)
 	bom.Metadata = buildBinaryMetadata(meta, root, firstParty, explicitSupplier)
 	topComponents := sortedBinaryComponents(modules)
@@ -235,11 +286,11 @@ func generateBinaryCycloneDXCatalog(artifact BinaryArtifact, meta GeneratorMetad
 
 	data, err := marshalIndentJSONFunc(bom, "", "  ")
 	if err != nil {
-		return nil, nil, fmt.Errorf("marshaling CycloneDX 1.7 SBOM: %w", err)
+		return nil, nil, fmt.Errorf("marshaling CycloneDX %s SBOM: %w", versionLabel, err)
 	}
-	catalog, err := readGeneratedCycloneDX(data)
+	catalog, err := readFn(data)
 	if err != nil {
-		return nil, nil, fmt.Errorf("self-validating generated CycloneDX 1.7 SBOM: %w", err)
+		return nil, nil, fmt.Errorf("self-validating generated CycloneDX %s SBOM: %w", versionLabel, err)
 	}
 	if trErr := ValidateTR03183(catalog, false); trErr != nil {
 		return nil, nil, fmt.Errorf("self-validating BSI TR-03183-2 SBOM fields: %w", trErr)
@@ -284,12 +335,19 @@ func isLowerSHA256Hex(s string) bool {
 func inferUniformAppVersion(variants []VariantInventory) string {
 	ver := ""
 	for _, v := range variants {
-		if !v.HasBuildInfo || v.MainVersion == "" || v.MainVersion == "(devel)" {
+		if !v.HasBuildInfo && !v.HasRustDeps && v.FDOPackageVersion == "" {
+			continue
+		}
+		candidate := v.MainVersion
+		if candidate == "" || candidate == "(devel)" {
+			candidate = v.FDOPackageVersion
+		}
+		if candidate == "" || candidate == "(devel)" {
 			continue
 		}
 		if ver == "" {
-			ver = v.MainVersion
-		} else if ver != v.MainVersion {
+			ver = candidate
+		} else if ver != candidate {
 			return ""
 		}
 	}
@@ -495,9 +553,21 @@ func buildVariantComponent(
 	}
 
 	variantVersion := v.MainVersion
+	if (variantVersion == "" || variantVersion == "(devel)") && v.FDOPackageVersion != "" {
+		variantVersion = v.FDOPackageVersion
+	}
 	if appVersionOverride != "" {
 		variantVersion = appVersionOverride
 	}
+
+	if v.HasRustDeps {
+		props = append(props, cdx.Property{Name: "microfat:has_rust_deps", Value: "true"})
+	}
+	props = appendKeyValueProps(props,
+		"microfat:fdo_package_type", v.FDOPackageType,
+		"microfat:fdo_package_name", v.FDOPackageName,
+		"microfat:fdo_package_version", v.FDOPackageVersion,
+	)
 
 	comp := cdx.Component{
 		BOMRef:     "variant-" + sanitizeSPDXFragment(v.Level),
@@ -512,35 +582,46 @@ func buildVariantComponent(
 		comp.PackageURL = "pkg:generic/" + url.PathEscape(name) + "@" + url.PathEscape(variantVersion)
 	}
 
-	depSet := make(map[string]struct{}, len(v.Deps))
+	depSet := make(map[string]struct{}, len(v.Deps)+len(v.RustDeps))
 	for _, mod := range v.Deps {
 		m := goModuleComponent(mod)
 		libs[m.BOMRef] = m
 		depSet[m.BOMRef] = struct{}{}
+	}
+	for _, crate := range v.RustDeps {
+		c := cargoCrateComponent(crate)
+		libs[c.BOMRef] = c
+		depSet[c.BOMRef] = struct{}{}
 	}
 	refs := sortedSetKeys(depSet)
 	return comp, cdx.Dependency{Ref: comp.BOMRef, Dependencies: &refs}, nil
 }
 
 func cargoCrateComponent(crate CrateDep) cdx.Component {
-	coord := crate.Name + "\x00" + crate.Version
+	coord := strings.Join([]string{crate.Name, crate.Version, crate.Source, crate.Kind}, "\x00")
 	digest := sha256.Sum256([]byte(coord))
 	props := appendKeyValueProps(nil,
 		"microfat:component_type", "library",
 		"microfat:ecosystem", "cargo",
 		"microfat:crate:name", crate.Name,
 		"microfat:crate:version", crate.Version,
-		"microfat:license_status", "not available in Rust stub provenance",
+		"microfat:crate_source", crate.Source,
+		"microfat:crate_kind", crate.Kind,
+		"microfat:license_status", "not available in Rust binary provenance",
 	)
+	supplier := CargoCrateSupplier(crate.Name)
+	if crate.Source == "local" {
+		supplier = &cdx.OrganizationalEntity{Name: "local-workspace"}
+	}
 	comp := cdx.Component{
 		BOMRef:     "crate-" + hex.EncodeToString(digest[:]),
 		Type:       cdx.ComponentTypeLibrary,
 		Name:       crate.Name,
 		Version:    crate.Version,
-		Supplier:   CargoCrateSupplier(crate.Name),
+		Supplier:   supplier,
 		Properties: &props,
 	}
-	if crate.Version != "" {
+	if crate.Version != "" && crate.Source != "local" {
 		comp.PackageURL = "pkg:cargo/" + url.PathEscape(crate.Name) + "@" + url.PathEscape(crate.Version)
 	}
 	return comp

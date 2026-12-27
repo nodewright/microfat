@@ -237,7 +237,7 @@ microfat inspect bin/myapp --buildinfo
 microfat inspect bin/myapp --buildinfo --json
 ```
 
-JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version`, and per-variant `variant_contributions` with `level`, `extent_count`, `total_blocks`, `unique_blocks`, `shared_blocks`, and `marginal_compressed_bytes`). When packaged with Format v3 `--fs-verity`, each variant object also includes `fsverity_sha256` (omitted when absent so non-verity JSON output remains unchanged). Human text output for Format v3 also includes each variant's `blocks: <total> total, <unique> unique (+<marginal> B marginal)` accounting. Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant `go_version` / `main_module` / target settings / `deps`, and `dependency_drift` / `has_drift` across embedded Go variants); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The coexistence and provenance fields (`container_format`, `stub_engine`, and Format v3 container-level block/filter counters) also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
+JSON output preserves all `Index` fields and adds coexistence and stub provenance fields (`container_format`, `stub_engine` with values `rust-minimal` | `rust-full` | `go-minimal` | `go-full` | `unknown`, and for Format v3 `total_block_count`, `unique_block_count`, `deduplicated_block_count`, `elffilter_version`, and per-variant `variant_contributions` with `level`, `extent_count`, `total_blocks`, `unique_blocks`, `shared_blocks`, and `marginal_compressed_bytes`). When packaged with Format v3 `--fs-verity`, each variant object also includes `fsverity_sha256` (omitted when absent so non-verity JSON output remains unchanged). Human text output for Format v3 also includes each variant's `blocks: <total> total, <unique> unique (+<marginal> B marginal)` accounting. Passing `--buildinfo` verifies and decompresses every embedded variant (Format v2 or v3) to populate `buildinfo` (`binary_sha256`, `stub` provenance including Rust Cargo crates or Go modules, per-variant Go `go_version` / `main_module` / target settings / `deps`, bounded Rust `cargo-auditable` `.dep-v0` `rust_deps` and FDO `.note.package` `fdo_package` metadata, and `dependency_drift` / `has_drift` across Go modules or `pkg:cargo/<name>` Cargo crates); omitting `--buildinfo` leaves `buildinfo` omitted in JSON for backwards compatibility. The coexistence and provenance fields (`container_format`, `stub_engine`, and Format v3 container-level block/filter counters) also appear on `verify --json`, `doctor --json` (reporting the active CLI default stub profile and discovered companion engine), and `--microfat:info --json`.
 
 > [!NOTE]
 > **Format v1 Removed**: Legacy Format v1 JSON manifests were permanently removed in `v0.4.0`. Inspecting, verifying, or launching a Format v1 binary fails closed with an unsupported-version error; re-package using `microfat pack` (Format v2 or Format v3).
@@ -331,20 +331,24 @@ When `-o -` is specified, extraction buffers and SHA-256-verifies the entire pay
 
 ### `microfat sbom <binary>`
 
-Generate a self-validated CycloneDX `1.7` (`cyclonedx-json`) or SPDX `3.0.1` JSON-LD (`spdx-json`) SBOM directly from a verified fat binary (Format v2 or Format v3) without requiring external Node or `cdxgen` binaries. Combines outer Rust (`PT_NOTE` `.note.microfat.stub` / `.note.microfat.deps` Cargo crates) or Go launcher stub metadata with per-variant embedded Go `debug/buildinfo` module coordinates.
+Generate a self-validated CycloneDX `1.7` (`cyclonedx-json`, default) or SPDX `3.0.1` JSON-LD (`spdx-json`) SBOM, or an opt-in CycloneDX `1.6` (`cyclonedx-1.6-json`) or SPDX `2.3` JSON (`spdx-2.3-json`) compatibility export, directly from a verified fat binary (Format v2 or Format v3) without requiring external Node or `cdxgen` binaries. `microfat`'s own release SBOMs remain exclusively CycloneDX `1.7` and SPDX `3.0.1`. Combines outer Rust (`PT_NOTE` `.note.microfat.stub` / `.note.microfat.deps` Cargo crates) or Go launcher stub metadata with per-variant embedded Go `debug/buildinfo` module coordinates, bounded Rust `cargo-auditable` `.dep-v0` Cargo crates (`pkg:cargo/...`), and FDO `.note.package` metadata.
 
 ```bash
-# Emit CycloneDX 1.7 JSON to stdout
+# Emit CycloneDX 1.7 JSON to stdout (default)
 microfat sbom bin/myapp --format cyclonedx-json
 
 # Emit reproducible SPDX 3.0.1 JSON-LD to a file under SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=1787884200 microfat sbom bin/myapp --format spdx-json -o bin/myapp.spdx.json
+
+# Emit compatibility exports for scanners that require CycloneDX 1.6 or SPDX 2.3
+microfat sbom bin/myapp --format cyclonedx-1.6-json -o bin/myapp.cdx16.json
+microfat sbom bin/myapp --format spdx-2.3-json -o bin/myapp.spdx23.json
 ```
 
 #### Flags
 | Flag | Shorthand | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--format` | `-f` | `string` | `"cyclonedx-json"` | Output format: `cyclonedx-json` (`cyclonedx`) or `spdx-json` (`spdx`). |
+| `--format` | `-f` | `string` | `"cyclonedx-json"` | Output format: `cyclonedx-json` (`cyclonedx`, `1.7`), `cyclonedx-1.6-json` (`cyclonedx-1.6`), `spdx-json` (`spdx`, `3.0.1`), or `spdx-2.3-json` (`spdx-2.3`). |
 | `--output` | `-o` | `string` | `"-"` | Destination file path (`0644`, atomic replace) or `'-'` for stdout. |
 | `--supplier` | | `string` | `""` | Explicit supplier organization name for the packaged application (first-party `nodewright` is stamped automatically only for `microfat` modules and the embedded launcher stub). |
 | `--supplier-url` | | `string` | `""` | Explicit supplier website URL (`http` or `https`) for the packaged application. |
@@ -401,6 +405,13 @@ microfat pack \
   -v v9.0=dist/app_arm64_v90 \
   -o bin/myapp-arm64
 
+# Auto-discover Linux ELF variants in a directory and atomically verify before publishing
+microfat pack \
+  --variant-dir dist \
+  --verify \
+  --name myapp \
+  -o bin/myapp
+
 # Declarative build using manifest file
 microfat pack --manifest pgo.yaml -o bin/myapp
 ```
@@ -415,6 +426,8 @@ microfat pack --manifest pgo.yaml -o bin/myapp
 | `--os` | *(none)* | `string` | `"linux"` | Target operating system. |
 | `--arch` | *(none)* | `string` | `"amd64"` | Target architecture (`amd64` or `arm64`). |
 | `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (e.g. `-v v1=bin/v1 -v v3=bin/v3`). |
+| `--variant-dir` | *(none)* | `string` | `""` | Tool-agnostic directory to auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0` notes (mutually exclusive with `--variant`, `--manifest`, and `--skip-elf-validation`). |
+| `--verify` | *(none)* | `bool` | `false` | Atomically run SHA-256 payload verification and cross-variant Go/Cargo `buildinfo` drift checks on the staged container before renaming to `--output` (available on `pack`, `pack --manifest`, and `pgo-pack`). |
 | `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
 | `--compression` | *(none)* | `string` | `""` | Compression algorithm: `zstd`, `lz4`, `none` (e.g. `zstd:11`). |
 | `--compression-level` | *(none)* | `string` | `""` | Compression level override: `fastest`, `default`, `better`, `best`, or number. |
@@ -652,7 +665,7 @@ Accepts the manifest and compiler flags matching `microfat pack`: `--manifest`,
 `-o`, `--stub`, `--stub-profile`, `--concurrency`, `--profile`, `--compression`,
 `--compression-level`, repeated `--variant-compression`, `--dict`/`--zstd-dict`,
 `--dict-profitable`, `--dict-size`, `--format-version`, `--v3-chunk-size`, `--prune-redundant`, `--prune-min-unique-blocks`, `--fs-verity`, `--keep-intermediates`,
-`--go-binary`, `--cargo-binary`, `--allow-mixed-abi`, `--allow-tier-mismatch`, and `--skip-elf-validation`. Declarative manifests also accept `toolchain`, `cargo`, `exec`, `variants[].rustflags`, `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
+`--go-binary`, `--cargo-binary`, `--allow-mixed-abi`, `--allow-tier-mismatch`, `--skip-elf-validation`, and `--verify`. Declarative manifests also accept `toolchain`, `cargo`, `exec`, `variants[].rustflags`, `format_version`, `v3_chunk_size`, `prune_redundant`, `prune_min_unique_blocks`, and `fs_verity`. Per-variant CLI compression overrides
 follow the same precedence contract above for `pgo-pack` and `pack --manifest`.
 
 > [!NOTE]
@@ -1232,6 +1245,42 @@ Whenever the launcher stub executes a payload variant, it exports runtime metada
 | `MICROFAT_CGROUP_GOGC` | `string` | `75` | Auto-computed `GOGC` pacing target. |
 | `MICROFAT_CGROUP_GOGC_SKIPPED_REASON` | `string` | `live_heap_missing` | Reason automatic `GOGC` tuning was skipped when `GOGC` is unset in the parent environment. |
 | `MICROFAT_CGROUP_GC_PROFILE` | `string` | `latency_critical` | Active GC workload profile name. |
+
+### `microfat eval`
+
+Run a single-command ROI evaluation comparing supplied or auto-discovered Linux ELF microarchitecture variants across Format v2, Format v3, and Format v3 `--prune-redundant` containers inside a private temporary directory. Reports bundle size, block deduplication, pruned tier aliases, cold `memfd` / warm `cache` startup latency, and optional `--bench-cmd` workload throughput without executing variants above the host CPU tier.
+
+```bash
+# Auto-discover variants and report size + startup latency
+microfat eval --variant-dir dist --startup-args --version
+
+# Measure size and Format v3 pruning only (safe for cross-arch CI runners)
+microfat eval --arch arm64 -v v8.0=dist/app_v80 -v v8.2=dist/app_v82 --skip-exec --json
+
+# Include a custom workload throughput command ({bin} substituted without a shell)
+microfat eval -v v1=dist/app_v1 -v v3=dist/app_v3 -v v4=dist/app_v4 \
+  --bench-cmd "{bin} bench --iters 1000" --bench-runs 3
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (mutually exclusive with `--variant-dir`). |
+| `--variant-dir` | *(none)* | `string` | `""` | Auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0`. |
+| `--arch` | *(none)* | `string` | *(host arch)* | Target architecture (`amd64` or `arm64`). |
+| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations (explicit empty value rejected). |
+| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted and excluded from `--variant-dir`). |
+| `--stub-profile` | *(none)* | `string` | `""` | Launcher stub profile: `minimal` (default) or `full`. |
+| `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
+| `--compression` | *(none)* | `string` | `""` | Compression algorithm: `lz4`, `zstd`, `none`. |
+| `--compression-level` | *(none)* | `string` | `""` | Compression level override. |
+| `--startup-args` | *(none)* | `stringArray` | `[]` | Repeatable argument passed to each binary during startup latency probes (one argument per flag). |
+| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`; explicit out-of-range values rejected). |
+| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell; explicit empty value rejected). |
+| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`; explicit out-of-range values rejected). |
+| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs (must be positive when explicitly set). |
+| `--skip-exec` | *(none)* | `bool` | `false` | Measure container sizes and deduplication only without executing binaries. |
+| `--json` | *(none)* | `bool` | `false` | Emit pure JSON report to stdout (progress logs route to stderr). |
 
 ### `microfat benchmark`
 

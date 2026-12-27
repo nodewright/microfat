@@ -246,6 +246,48 @@ func TestInspectBuildInfoCLI(t *testing.T) {
 	assert.Contains(t, rendered, "GOARM64=v8.0")
 	assert.Contains(t, rendered, "! example.com/dep")
 	assert.Contains(t, rendered, "v8.5: v1.2.0")
+
+	var rustBuf bytes.Buffer
+	printInspectBuildInfo(&rustBuf, &pack.BinaryBuildInfo{
+		BinarySHA256: "abc",
+		Stub:         pack.StubBuildInfo{Engine: format.StubEngineRustMinimal, SHA256: "def"},
+		Variants: []pack.VariantBuildInfo{
+			{
+				Level:          "v1",
+				BuildInfoError: "no go buildinfo",
+				HasRustDeps:    true,
+				RustDeps:       []pack.CrateDep{{Name: "serde", Version: "1.0.219"}},
+				FDOPackage:     &pack.FDOPackageMetadata{Type: "deb", Name: "rustsvc", Version: "2.0.0"},
+			},
+			{
+				Level:           "v3",
+				BuildInfoError:  "no go buildinfo",
+				RustDepsError:   "corrupt .dep-v0",
+				FDOPackage:      &pack.FDOPackageMetadata{Type: "deb", Version: "2.0.0"},
+				FDOPackageError: "bad FDO JSON",
+			},
+			{
+				Level:           "v4",
+				BuildInfoError:  "no go buildinfo",
+				FDOPackageError: "bad FDO JSON",
+			},
+		},
+	})
+	rustRendered := rustBuf.String()
+	assert.Contains(t, rustRendered, "FDO package: deb rustsvc 2.0.0\n")
+	assert.Contains(t, rustRendered, "FDO package: deb 2.0.0\n")
+	assert.Contains(t, rustRendered, "serde@1.0.219")
+	assert.Contains(t, rustRendered, "corrupt .dep-v0")
+	assert.Contains(t, rustRendered, "bad FDO JSON")
+	converted := convertVariantBuildInfos([]pack.VariantBuildInfo{{
+		Level:       "v1",
+		HasRustDeps: true,
+		RustDeps:    []pack.CrateDep{{Name: "serde", Version: "1.0.219"}},
+		FDOPackage:  &pack.FDOPackageMetadata{Type: "deb", Name: "rustsvc", Version: "2.0.0"},
+	}})
+	require.Len(t, converted, 1)
+	assert.True(t, converted[0].HasRustDeps)
+	assert.Equal(t, "rustsvc", converted[0].FDOPackageName)
 }
 
 func TestExtractCLIWorkflowsAndErrors(t *testing.T) {
@@ -444,12 +486,16 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 		name      string
 		bin       string
 		formatArg string
-		wantSPDX  bool
+		wantMode  string
 	}{
-		{name: "v2_cdx", bin: fatV2, formatArg: "cyclonedx-json"},
-		{name: "v2_spdx", bin: fatV2, formatArg: "spdx-json", wantSPDX: true},
-		{name: "v3_cdx_short", bin: fatV3, formatArg: "cyclonedx"},
-		{name: "v3_spdx_short", bin: fatV3, formatArg: "spdx", wantSPDX: true},
+		{name: "v2_cdx", bin: fatV2, formatArg: "cyclonedx-json", wantMode: sbom.FormatCycloneDX},
+		{name: "v2_cdx16", bin: fatV2, formatArg: "cyclonedx-1.6-json", wantMode: sbom.FormatCycloneDX16},
+		{name: "v2_spdx", bin: fatV2, formatArg: "spdx-json", wantMode: sbom.FormatSPDX},
+		{name: "v2_spdx23", bin: fatV2, formatArg: "spdx-2.3-json", wantMode: sbom.FormatSPDX23},
+		{name: "v3_cdx_short", bin: fatV3, formatArg: "cyclonedx", wantMode: sbom.FormatCycloneDX},
+		{name: "v3_cdx16_short", bin: fatV3, formatArg: "cyclonedx-1.6", wantMode: sbom.FormatCycloneDX16},
+		{name: "v3_spdx_short", bin: fatV3, formatArg: "spdx", wantMode: sbom.FormatSPDX},
+		{name: "v3_spdx23_short", bin: fatV3, formatArg: "spdx-2.3", wantMode: sbom.FormatSPDX23},
 	} {
 		var stdout bytes.Buffer
 		cmd := newRootCmd()
@@ -457,7 +503,8 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 		cmd.SetArgs([]string{"sbom", tc.bin, supplyFlagFormat, tc.formatArg})
 		require.NoError(t, cmd.Execute(), tc.name)
 
-		if tc.wantSPDX {
+		switch tc.wantMode {
+		case sbom.FormatSPDX:
 			graph, err := sbom.ReadSPDX(stdout.Bytes())
 			require.NoError(t, err, tc.name)
 			cat, err := graph.Catalog()
@@ -465,7 +512,20 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/zrip-core@0.14.0")
 			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
 			assert.NotEmpty(t, cat.Contains[cat.Root])
-		} else {
+		case sbom.FormatSPDX23:
+			doc, err := sbom.ReadSPDX23(stdout.Bytes())
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), doc.CreationInfo.Created)
+			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/zrip-core@0.14.0")
+			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
+			assert.NotEmpty(t, doc.DocumentDescribes)
+		case sbom.FormatCycloneDX16:
+			cat, err := sbom.ReadCycloneDX16(stdout.Bytes())
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), cat.BOM.Metadata.Timestamp)
+			assert.Contains(t, string(stdout.Bytes()), "pkg:cargo/libc@0.2.183")
+			assert.Contains(t, string(stdout.Bytes()), "pkg:golang/")
+		default:
 			cat, err := sbom.ReadCycloneDX(stdout.Bytes())
 			require.NoError(t, err, tc.name)
 			assert.Equal(t, time.Unix(1787884200, 0).UTC().Format(time.RFC3339), cat.BOM.Metadata.Timestamp)
@@ -537,8 +597,11 @@ func TestSBOMCLIWorkflowsAndErrors(t *testing.T) {
 
 	assert.Empty(t, convertCrateDeps(nil))
 	assert.Empty(t, convertModuleDeps(nil))
-	assert.NotEmpty(t, convertCrateDeps([]pack.CrateDep{{Name: "a", Version: supplySampleVer}}))
+	convertedCrates := convertCrateDeps([]pack.CrateDep{{Name: "a", Version: supplySampleVer, Source: "registry", Kind: "runtime"}})
+	assert.Equal(t, []sbom.CrateDep{{Name: "a", Version: supplySampleVer, Source: "registry", Kind: "runtime"}}, convertedCrates)
 	assert.NotEmpty(t, convertModuleDeps([]pack.ModuleDep{{Path: "example.com/a", Version: supplySampleVer}}))
 	_, err = renderBinarySBOM(sbom.FormatCycloneDX, sbom.BinaryArtifact{}, sbom.GeneratorMetadata{})
 	require.ErrorContains(t, err, "generating cyclonedx-json SBOM")
+	_, err = renderBinarySBOM("invalid-format", sbom.BinaryArtifact{}, sbom.GeneratorMetadata{})
+	require.ErrorContains(t, err, "unsupported SBOM format")
 }

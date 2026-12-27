@@ -1,6 +1,9 @@
 package runtimeinfo
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -414,4 +417,24 @@ func TestCleanChildEnvWithOptionsStripAutoTunedGoEnv(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestInternalTelemetryKeysParityWithRustStubCore(t *testing.T) {
+	t.Parallel()
+
+	policyPath := filepath.Join("..", "rust", "crates", "microfat-stub-core", "src", "policy.rs")
+	raw, err := os.ReadFile(policyPath)
+	require.NoError(t, err, "reading Rust policy.rs")
+
+	fnMatch := regexp.MustCompile(`(?s)pub fn is_microfat_internal_env\(k: &\[u8\]\) -> bool \{(.*?)\n\}`).FindSubmatch(raw)
+	require.Len(t, fnMatch, 2, "expected is_microfat_internal_env body in policy.rs")
+
+	keyMatches := regexp.MustCompile(`b"(MICROFAT_[A-Z0-9_]+)"`).FindAllSubmatch(fnMatch[1], -1)
+	require.Len(t, keyMatches, expectedTelemetryKeyCount, "Rust is_microfat_internal_env key count mismatch")
+
+	rustKeys := make(map[string]struct{}, len(keyMatches))
+	for _, m := range keyMatches {
+		rustKeys[string(m[1])] = struct{}{}
+	}
+	assert.Equal(t, internalTelemetryKeys, rustKeys, "Go internalTelemetryKeys must match Rust is_microfat_internal_env 1-for-1")
 }
