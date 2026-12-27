@@ -18,6 +18,7 @@ checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 name = "microfat-runtimeinfo"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "microfat-stub-core",
 ]
 
