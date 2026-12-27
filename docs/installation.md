@@ -250,3 +250,23 @@ Failures before activation preserve the previous selection. Complete prior gener
 running processes. Corrupt installations require the installer's explicit repair procedure; the
 updater does not adopt files, repair links, prune generations, or remove workload caches. Locally
 downloaded signed drafts remain an installer qualification facility, not an updater release channel.
+
+## Deterministic Linux Distribution Packages (APT, RPM, Nix, AUR)
+
+To build byte-preserving `.deb`, `.rpm`, `microfat.spec`, Nix `flake.nix`, and AUR `PKGBUILD`/`.SRCINFO`
+definitions strictly from a verified immutable release `checksums.txt` (with optional verified `.tar.gz`
+archives for binary `.deb`/`.rpm` generation and zero post-build stripping), run:
+
+```bash
+go run ./internal/cmd/dist-packages \
+  --version v0.6.0 \
+  --checksums checksums.txt \
+  --source-date-epoch 1787884200 \
+  --amd64-archive microfat_0.6.0_linux_amd64.tar.gz \
+  --arm64-archive microfat_0.6.0_linux_arm64.tar.gz \
+  --out-dir dist/packages
+```
+
+Authenticate `checksums.txt` against `checksums.txt.sig` with Cosign before invoking the generator.
+All generated packages disable stripping (`dontStrip = true`, `dontPatchELF = true`,
+`options=('!strip' '!debug')`, `%global __strip /bin/true`) and emit a sorted `SHA256SUMS` manifest.

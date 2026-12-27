@@ -256,3 +256,13 @@ Re-package existing variant ELF binaries using `microfat pack` (Format v2):
 ```bash
 microfat pack -v v1=bin/v1 -v v3=bin/v3 -o dist/app
 ```
+
+---
+
+## 5. Deterministic Downstream Packaging Generators (`internal/distpkg`)
+
+`go run ./internal/cmd/dist-packages` renders deterministic Nix (`flake.nix`), AUR (`PKGBUILD`, `.SRCINFO`),
+RPM (`microfat.spec` and optional `.rpm`), and Debian APT (optional `.deb`) packages strictly from verified
+immutable release `checksums.txt` digests and unmodified archives, rejecting checksum mismatches, path
+traversal, missing/duplicate binaries, and stripping hooks. See [Linux installation](installation.md#deterministic-linux-distribution-packages-apt-rpm-nix-aur)
+for usage.
