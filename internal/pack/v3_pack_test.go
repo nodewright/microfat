@@ -3950,8 +3950,35 @@ func TestPrewarmAndVerifyFsVerityDeduplicationAndConflicts(t *testing.T) {
 	assert.False(t, pwRes[0].AlreadyCached)
 	assert.True(t, pwRes[1].AlreadyCached)
 
+	// Second prewarm invocation must treat existing verified entries as already_cached and preserve inode.
+	firstStat, err := os.Stat(pwRes[0].CachedPath)
+	require.NoError(t, err)
+	_, pwRes2, err := PrewarmBinaryWithOptions(r, int64(bin.Len()), nil, cacheDir, PrewarmOptions{})
+	require.NoError(t, err)
+	require.Len(t, pwRes2, 2)
+	assert.True(t, pwRes2[0].AlreadyCached)
+	assert.True(t, pwRes2[1].AlreadyCached)
+	secondStat, err := os.Stat(pwRes2[0].CachedPath)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(firstStat, secondStat), "prewarm idempotency must preserve cached inode")
+
 	_, verRes, err := VerifyCacheBinary(r, int64(bin.Len()), nil, cacheDir)
 	require.NoError(t, err)
 	require.Len(t, verRes, 2)
 	assert.True(t, verRes[0].Valid && verRes[1].Valid)
+
+	// Corrupting FsVeritySHA256 in Format v3 index while keeping OrigSHA256 valid must fail TrimBinaryWithOptions closed.
+	corruptVerityBin := bytes.Clone(bin.Bytes())
+	corruptIdx, err := format.ReadTrailerAndIndex(bytes.NewReader(corruptVerityBin), int64(len(corruptVerityBin)))
+	require.NoError(t, err)
+	corruptIdx.V3.Variants[0].FsVeritySHA256[0] ^= 0xff
+	var tampered bytes.Buffer
+	tampered.WriteString("STUB")
+	tampered.Write(payload)
+	_, err = format.WriteV3IndexAndTrailer(&tampered, corruptIdx.V3, int64(tampered.Len()))
+	require.NoError(t, err)
+
+	_, err = TrimBinaryWithOptions(bytes.NewReader(tampered.Bytes()), int64(tampered.Len()), "v1", io.Discard, TrimOptions{})
+	require.ErrorIs(t, err, format.ErrPayloadCorrupted)
+	assert.Contains(t, err.Error(), "fs-verity")
 }

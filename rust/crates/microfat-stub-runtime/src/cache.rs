@@ -12,11 +12,12 @@ use microfat_stub_core::protocols::{cache_dir_safe, cache_hash_verified, CacheEn
 
 use crate::extract::{hash_fd_stream, DispatchVariant};
 use crate::fsverity::{
-    enable_fsverity, measure_fsverity, EnableVerityOutcome, MeasureVerityOutcome,
+    compute_fsverity_sha256, enable_fsverity, measure_fsverity, EnableVerityOutcome,
+    MeasureVerityOutcome,
 };
 use crate::io::{
-    bytes_to_cstr, clear_errno, fstat_fd, getenv_bytes, last_errno, random_bytes_8, CacheError,
-    MappedFile, OwnedFd,
+    bytes_to_cstr, clear_errno, fstat_fd, getenv_bytes, last_errno, random_bytes_8, write_all_fd,
+    CacheError, MappedFile, OwnedFd,
 };
 use crate::v3_extract::{extract_source_to_fd_with_mmap, ExtractionSource};
 
@@ -942,6 +943,108 @@ fn preallocate_temp_cache_fd(fd: libc::c_int, size_off: libc::off_t) -> Result<b
     )
 }
 
+fn reopen_staged_ro_for_verity(
+    dir_fd: libc::c_int,
+    tmp_name: &[u8],
+    tmp_fd: OwnedFd,
+    euid: libc::uid_t,
+    staged_stat: libc::stat,
+) -> Result<OwnedFd, CacheMaterializeError> {
+    let ro_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let ro_raw = retry_eintr(|| {
+        // SAFETY: `dir_fd` is a validated open directory fd and `tmp_name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), ro_flags) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(last_errno())
+        }
+    })
+    .map_err(|errno| CacheMaterializeError::Extract {
+        msg: "cannot reopen temp cache file read-only for fs-verity",
+        errno,
+    })?;
+    let ro_fd = OwnedFd::from_raw(ro_raw);
+    let Some(ro_st) = fstat_fd(ro_fd.as_raw_fd()) else {
+        return Err(CacheMaterializeError::Extract {
+            msg: "cannot fstat read-only temp cache file for fs-verity",
+            errno: 0,
+        });
+    };
+    validate_stat_metadata(&ro_st, euid, false).map_err(|e| CacheMaterializeError::Extract {
+        msg: e.msg(),
+        errno: e.errno(),
+    })?;
+    #[allow(clippy::unnecessary_cast)]
+    let same_staged = (ro_st.st_dev as u64) == (staged_stat.st_dev as u64)
+        && (ro_st.st_ino as u64) == (staged_stat.st_ino as u64);
+    if !same_staged {
+        return Err(CacheMaterializeError::Extract {
+            msg: "staged temp cache file inode changed before fs-verity",
+            errno: 0,
+        });
+    }
+    // Drop writable descriptor so kernel `i_writecount == 0` before `FS_IOC_ENABLE_VERITY`.
+    drop(tmp_fd);
+    Ok(ro_fd)
+}
+
+/// Probes whether `FS_IOC_ENABLE_VERITY` can enable `fs-verity` on new regular files inside
+/// `dir_fd`, returning `false` cleanly on unsupported mounts (`ENOTTY`, `EOPNOTSUPP`,
+/// `EINVAL`, `EPERM`, `EROFS`, `EACCES`, `ENOSYS`) and always removing the probe file.
+pub fn supports_fsverity_enable_at_dir_fd(dir_fd: libc::c_int, euid: libc::uid_t) -> bool {
+    let mut tmp_name = [0u8; 33];
+    let mut created_fd: Option<OwnedFd> = None;
+    for _ in 0..64 {
+        let rnd = encode_hex_8(&random_bytes_8());
+        tmp_name[..12].copy_from_slice(b".exec-probe-");
+        tmp_name[12..28].copy_from_slice(&rnd);
+        tmp_name[28..32].copy_from_slice(b".tmp");
+        tmp_name[32] = 0;
+
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+        match retry_eintr(|| {
+            // SAFETY: `dir_fd` is a valid open directory fd and `tmp_name` is NUL-terminated.
+            let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), flags, 0o600) };
+            if fd >= 0 {
+                Ok(fd)
+            } else {
+                Err(last_errno())
+            }
+        }) {
+            Ok(fd) => {
+                created_fd = Some(OwnedFd::from_raw(fd));
+                break;
+            }
+            Err(libc::EEXIST) => {}
+            Err(_) => return false,
+        }
+    }
+    let Some(tmp_fd) = created_fd else {
+        return false;
+    };
+    let _guard = TempUnlinkGuard {
+        dir_fd,
+        tmp_cstr: &tmp_name,
+        armed: true,
+    };
+    if write_all_fd(tmp_fd.as_raw_fd(), &[0u8]).is_err() {
+        return false;
+    }
+    let Some(staged_stat) = fstat_fd(tmp_fd.as_raw_fd()) else {
+        return false;
+    };
+    let Ok(ro_fd) = reopen_staged_ro_for_verity(dir_fd, &tmp_name, tmp_fd, euid, staged_stat)
+    else {
+        return false;
+    };
+    let expected = compute_fsverity_sha256(&[0u8]);
+    matches!(
+        enable_fsverity(ro_fd.as_raw_fd(), &expected),
+        EnableVerityOutcome::Enabled
+    )
+}
+
 fn stage_and_rename_in_dir_fd(
     dir_fd: libc::c_int,
     euid: libc::uid_t,
@@ -1076,44 +1179,7 @@ fn stage_and_rename_in_dir_fd(
                 errno: 0,
             });
         };
-        let ro_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let ro_raw = retry_eintr(|| {
-            // SAFETY: `dir_fd` is a validated open directory fd and `tmp_name` is NUL-terminated.
-            let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), ro_flags) };
-            if fd >= 0 {
-                Ok(fd)
-            } else {
-                Err(last_errno())
-            }
-        })
-        .map_err(|errno| CacheMaterializeError::Extract {
-            msg: "cannot reopen temp cache file read-only for fs-verity",
-            errno,
-        })?;
-        let ro_fd = OwnedFd::from_raw(ro_raw);
-        let Some(ro_st) = fstat_fd(ro_fd.as_raw_fd()) else {
-            return Err(CacheMaterializeError::Extract {
-                msg: "cannot fstat read-only temp cache file for fs-verity",
-                errno: 0,
-            });
-        };
-        validate_stat_metadata(&ro_st, euid, false).map_err(|e| {
-            CacheMaterializeError::Extract {
-                msg: e.msg(),
-                errno: e.errno(),
-            }
-        })?;
-        #[allow(clippy::unnecessary_cast)]
-        let same_staged = (ro_st.st_dev as u64) == (staged_stat.st_dev as u64)
-            && (ro_st.st_ino as u64) == (staged_stat.st_ino as u64);
-        if !same_staged {
-            return Err(CacheMaterializeError::Extract {
-                msg: "staged temp cache file inode changed before fs-verity",
-                errno: 0,
-            });
-        }
-        // Drop writable descriptor so kernel `i_writecount == 0` before `FS_IOC_ENABLE_VERITY`.
-        drop(tmp_fd);
+        let ro_fd = reopen_staged_ro_for_verity(dir_fd, &tmp_name, tmp_fd, euid, staged_stat)?;
         match enable_fsverity(ro_fd.as_raw_fd(), &expected_verity) {
             EnableVerityOutcome::Enabled | EnableVerityOutcome::FallbackUnsupported => {}
             EnableVerityOutcome::Failed { msg, errno } => {
@@ -2236,7 +2302,7 @@ mod tests {
         let euid = unsafe { libc::geteuid() };
         let payload = b"#!/bin/sh\necho microfat-fsverity-materialize\n";
         let fixture = CacheV2Fixture::new("verity-mat", payload);
-        let verity = crate::fsverity::tests::compute_fsverity_sha256_for_test(payload);
+        let verity = crate::fsverity::compute_fsverity_sha256(payload);
         let mut summary = fixture.summary();
         summary.fsverity_sha256 = Some(verity);
 
@@ -2392,6 +2458,33 @@ mod tests {
         let second = prune_cache_dir_at_fd(dir_fd.as_raw_fd(), euid, &[keep_sha_a]).unwrap();
         assert_eq!(second.kept_count, 1);
         assert_eq!(second.removed_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_fsverity_enable_probe_cleans_up_and_handles_invalid_fd() {
+        let euid = unsafe { libc::geteuid() };
+        assert!(!supports_fsverity_enable_at_dir_fd(-1, euid));
+
+        let dir = make_temp_dir("verity-probe");
+        let dir_fd = open_test_dir_fd(&dir);
+        let _supported = supports_fsverity_enable_at_dir_fd(dir_fd.as_raw_fd(), euid);
+
+        // Probe must never leave temporary files behind.
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "probe temp file leaked in cache dir");
+
+        if let Some(verity_dir) = std::env::var_os("MICROFAT_TEST_VERITY_DIR") {
+            let vp = PathBuf::from(verity_dir);
+            let vfd = open_test_dir_fd(&vp);
+            assert!(supports_fsverity_enable_at_dir_fd(vfd.as_raw_fd(), euid));
+            let leftover = fs::read_dir(&vp)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".exec-probe-"));
+            assert!(!leftover, "probe temp file leaked in verity dir");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -585,3 +585,63 @@ func TestOpenAndValidateVariant_NilEntry(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "nil variant entry")
 }
+
+func TestDirSupportsFsVerityEnable(t *testing.T) {
+	assert.False(t, DirSupportsFsVerityEnable(-1))
+
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(dirFD) })
+
+	for _, mode := range []struct {
+		name           string
+		disableTmpfile bool
+	}{
+		{name: "tmpfile_or_fallback", disableTmpfile: false},
+		{name: "named_probe_fallback", disableTmpfile: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			if mode.disableTmpfile {
+				origTmp := openVerityProbeTmpfileFunc
+				t.Cleanup(func() { openVerityProbeTmpfileFunc = origTmp })
+				openVerityProbeTmpfileFunc = nil
+			}
+
+			t.Run("supported_returns_true", func(t *testing.T) {
+				installFsVerityHooks(t, nil, func(fd int, arg *fsverityEnableArg) (bool, error) {
+					assert.GreaterOrEqual(t, fd, 0)
+					assert.Equal(t, fsVerityVersion, arg.Version)
+					assert.Equal(t, fsVerityHashAlgSHA256, arg.HashAlgorithm)
+					assert.Equal(t, fsVerityBlockSize, arg.BlockSize)
+					return true, nil
+				})
+				assert.True(t, DirSupportsFsVerityEnable(dirFD))
+				entries, rErr := os.ReadDir(dir)
+				require.NoError(t, rErr)
+				assert.Empty(t, entries, "probe must not leave hidden files behind")
+			})
+
+			for _, errno := range []unix.Errno{
+				unix.EOPNOTSUPP, unix.ENOTTY, unix.EPERM, unix.EINVAL, unix.EROFS, unix.EACCES, unix.ENOSYS,
+			} {
+				t.Run("unsupported_"+errno.Error(), func(t *testing.T) {
+					installFsVerityHooks(t, nil, func(int, *fsverityEnableArg) (bool, error) {
+						return true, errno
+					})
+					assert.False(t, DirSupportsFsVerityEnable(dirFD))
+					entries, rErr := os.ReadDir(dir)
+					require.NoError(t, rErr)
+					assert.Empty(t, entries, "probe must unlink staging file on unsupported errno")
+				})
+			}
+		})
+	}
+
+	// Real kernel probe on tmpfs/ext4 leaves directory clean without panics or dangling files.
+	_ = DirSupportsFsVerityEnable(dirFD)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
