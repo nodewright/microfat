@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
 )
@@ -106,7 +107,7 @@ func EmitSPDX(catalog *Catalog) ([]byte, error) {
 		"@id":         creationID,
 		spdxKeyType:   spdxTypeCreationInfo,
 		"specVersion": spdxSpecVersion,
-		"created":     catalog.BOM.Metadata.Timestamp,
+		"created":     normalizeSPDXTimestamp(catalog.BOM.Metadata.Timestamp),
 		"createdBy":   []string{createdBy},
 	}
 	if len(toolIDs) > 0 {
@@ -240,6 +241,14 @@ func emitComponentRelationships(emitter *spdxEmitter, edges map[string][]string,
 		}
 		emitter.appendRelationship(kind, emitter.spdxIDs[fromRef], targetIDs)
 	}
+}
+
+func normalizeSPDXTimestamp(raw string) string {
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	return parsed.UTC().Format(time.RFC3339)
 }
 
 func spdxBaseID(bom *cdx.BOM) string {

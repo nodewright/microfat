@@ -141,6 +141,66 @@ func TestEmitSPDX23ArchiveRoundTripAndMetadata(t *testing.T) {
 	assert.Equal(t, "MIT OR Apache-2.0", spdx23DeclaredLicense(&cdx.Licenses{{Expression: "MIT OR Apache-2.0"}}))
 	assert.Equal(t, spdx23NoAssertion, spdx23DeclaredLicense(&cdx.Licenses{}))
 
+	// Multiple license expressions handle outer parens and NOASSERTION/NONE safely.
+	const bsd3Clause = "BSD-3-Clause"
+	for _, tc := range []struct {
+		name  string
+		exprs []string
+		want  string
+	}{
+		{
+			name:  "grouped_subexpressions_preserve_outer_parens",
+			exprs: []string{"(MIT) OR (Apache-2.0)", bsd3Clause},
+			want:  "((MIT) OR (Apache-2.0)) AND " + bsd3Clause,
+		},
+		{
+			name:  "already_wrapped_single_outer_parens_not_doubled",
+			exprs: []string{"(MIT OR Apache-2.0)", bsd3Clause},
+			want:  "(MIT OR Apache-2.0) AND " + bsd3Clause,
+		},
+		{
+			name:  "nested_single_outer_parens_not_doubled",
+			exprs: []string{"((MIT) OR (Apache-2.0))", bsd3Clause},
+			want:  "((MIT) OR (Apache-2.0)) AND " + bsd3Clause,
+		},
+		{
+			name:  "partial_leading_parens_wrapped",
+			exprs: []string{"(MIT) OR Apache-2.0", bsd3Clause},
+			want:  "((MIT) OR Apache-2.0) AND " + bsd3Clause,
+		},
+		{
+			name:  "multiple_with_noassertion_returns_noassertion",
+			exprs: []string{"MIT OR Apache-2.0", "NOASSERTION"},
+			want:  spdx23NoAssertion,
+		},
+		{
+			name:  "multiple_with_none_returns_noassertion",
+			exprs: []string{"NONE", bsd3Clause},
+			want:  spdx23NoAssertion,
+		},
+		{
+			name:  "single_none_preserved",
+			exprs: []string{"NONE"},
+			want:  spdx23None,
+		},
+		{
+			name:  "single_noassertion_preserved",
+			exprs: []string{"NOASSERTION"},
+			want:  spdx23NoAssertion,
+		},
+	} {
+		lics := make(cdx.Licenses, 0, len(tc.exprs))
+		for _, expr := range tc.exprs {
+			lics = append(lics, cdx.LicenseChoice{Expression: expr})
+		}
+		assert.Equal(t, tc.want, spdx23DeclaredLicense(&lics), tc.name)
+	}
+	assert.False(t, hasSingleOuterParens("(MIT"))
+	assert.False(t, hasSingleOuterParens("((MIT)"))
+	assert.False(t, hasSingleOuterParens(")MIT("))
+	assert.False(t, hasSingleOuterParens("(MIT) OR (Apache-2.0)"))
+	assert.True(t, hasSingleOuterParens("((MIT) OR (Apache-2.0))"))
+
 	// Collision-free IDs across reserved names, underscores, and pre-suffixed entries.
 	refs := []string{"", "DOCUMENT", "DOCUMENT-1", "v8_0", "v8+0", "v8/0", "v8-0-1"}
 	ids := assignSPDX23IDs(refs)
@@ -321,6 +381,28 @@ func TestSPDX23ValidationAndMarshalErrors(t *testing.T) {
 	}`)
 	_, err = ReadSPDX23(withFiles)
 	require.NoError(t, err)
+
+	// DocumentDescribes may reference File and Snippet SPDXIDs (as well as Packages), but not SPDXRef-DOCUMENT.
+	for _, tc := range []struct {
+		name      string
+		describes string
+	}{
+		{"describes_file", `"documentDescribes": ["SPDXRef-file-1"]`},
+		{"describes_snippet", `"documentDescribes": ["SPDXRef-snippet-1"]`},
+		{"describes_mixed", `"documentDescribes": ["SPDXRef-app", "SPDXRef-file-1", "SPDXRef-snippet-1"]`},
+	} {
+		payload := strings.Replace(string(withFiles), `"documentDescribes": ["SPDXRef-app"]`, tc.describes, 1)
+		_, dErr := ReadSPDX23([]byte(payload))
+		require.NoError(t, dErr, tc.name)
+	}
+	docSelfDescribes := strings.Replace(
+		string(withFiles),
+		`"documentDescribes": ["SPDXRef-app"]`,
+		`"documentDescribes": ["SPDXRef-DOCUMENT"]`,
+		1,
+	)
+	_, err = ReadSPDX23([]byte(docSelfDescribes))
+	require.ErrorContains(t, err, "documentDescribes references unknown")
 
 	// Duplicate file SPDXID is rejected.
 	dupFile := base
