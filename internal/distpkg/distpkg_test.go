@@ -57,6 +57,9 @@ const (
 	rpmHeaderSections     = 2
 	rpmHexFieldWidth      = 4
 	rpmDecimalBase        = 10
+	rpmEvalFlagArgs       = 2
+	rpmEvalBaseMacroArgs  = 12
+	rpmDefineFlag         = "--define"
 )
 
 func buildSyntheticELF64(machine elf.Machine, tail []byte) []byte {
@@ -824,23 +827,110 @@ func parseCPIOHex32(t *testing.T, b []byte) uint32 {
 	return uint32(v)
 }
 
-func expectedRPMBuildLicenseDir(t *testing.T, rpmBin, version string) string {
+func evalRPMMacro(t *testing.T, rpmBin, expr string, extraArgs ...string) string {
 	t.Helper()
-	expr := "%{_defaultlicensedir}/%{expand:%{?_docdir_fmt:%{_docdir_fmt}}%{!?_docdir_fmt:%{NAME}-%{VERSION}}}"
-	out, err := exec.CommandContext(
-		t.Context(),
-		rpmBin,
-		"--define", "NAME microfat",
-		"--define", "name microfat",
-		"--define", "VERSION "+version,
-		"--define", "version "+version,
-		"--eval", expr,
-	).CombinedOutput()
-	require.NoError(t, err, "rpm --eval license dir failed:\n%s", out)
-	licDir := strings.TrimSpace(string(out))
-	allowed := []string{rpmLicenseDirPath, rpmLicenseDirPath + "-" + version}
-	require.Contains(t, allowed, licDir, "unexpected host rpm license directory macro expansion")
-	return licDir
+	args := make([]string, 0, len(extraArgs)+rpmEvalFlagArgs)
+	args = append(args, extraArgs...)
+	args = append(args, "--eval", expr)
+	out, err := exec.CommandContext(t.Context(), rpmBin, args...).Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			require.NoError(t, err, "rpm --eval %q failed:\n%s", expr, exitErr.Stderr)
+		}
+		require.NoError(t, err, "rpm --eval %q failed", expr)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func expectedRPMBuildLicenseDir(t *testing.T, rpmBin, version string, extraArgs ...string) string {
+	t.Helper()
+	macroArgs := make([]string, 0, len(extraArgs)+rpmEvalBaseMacroArgs)
+	macroArgs = append(macroArgs, extraArgs...)
+	macroArgs = append(macroArgs,
+		rpmDefineFlag, "NAME "+testRPMLicenseDirName,
+		rpmDefineFlag, "name "+testRPMLicenseDirName,
+		rpmDefineFlag, "VERSION "+version,
+		rpmDefineFlag, "version "+version,
+		rpmDefineFlag, "RELEASE 1",
+		rpmDefineFlag, "release 1",
+	)
+	baseDir := strings.TrimRight(evalRPMMacro(t, rpmBin, "%{_defaultlicensedir}", macroArgs...), "/")
+	require.True(t, strings.HasPrefix(baseDir, "/"), "unexpected %%{_defaultlicensedir}: %q", baseDir)
+	require.NotContains(t, baseDir, "%", "unexpanded %%{_defaultlicensedir}: %q", baseDir)
+
+	subDir := evalRPMMacro(t, rpmBin, "%{expand:%{?_docdir_fmt}}", macroArgs...)
+	if subDir == "" {
+		subDir = testRPMLicenseDirName + "-" + version
+	}
+	require.NotContains(t, subDir, "%", "unexpanded %%{_docdir_fmt}: %q", subDir)
+	require.NotContains(t, subDir, "/", "invalid %%{_docdir_fmt} subdir: %q", subDir)
+	require.True(t, strings.HasPrefix(subDir, testRPMLicenseDirName), "unexpected license subdir: %q", subDir)
+	return baseDir + "/" + subDir
+}
+
+func TestExpectedRPMBuildLicenseDir_MacroVariants(t *testing.T) {
+	t.Parallel()
+	rpmBin, err := exec.LookPath("rpm")
+	if err != nil {
+		t.Skip("rpm not installed; skipping macro expansion verification")
+	}
+
+	const (
+		defaultLicBase = "/usr/share/licenses"
+		customLicBase  = "/usr/local/share/licenses"
+	)
+	for _, tc := range []struct {
+		name      string
+		extraArgs []string
+		want      string
+	}{
+		{
+			name:      "name_only_docdir_fmt",
+			extraArgs: []string{rpmDefineFlag, "_defaultlicensedir " + defaultLicBase, rpmDefineFlag, "_docdir_fmt %%{NAME}"},
+			want:      rpmLicenseDirPath,
+		},
+		{
+			name:      "undefined_docdir_fmt_falls_back_to_name_version",
+			extraArgs: []string{rpmDefineFlag, "_defaultlicensedir " + defaultLicBase, "--undefine", "_docdir_fmt"},
+			want:      rpmLicenseDirPath + "-" + testVersion,
+		},
+		{
+			name:      "empty_docdir_fmt_falls_back_to_name_version",
+			extraArgs: []string{rpmDefineFlag, "_defaultlicensedir " + defaultLicBase, rpmDefineFlag, "_docdir_fmt %{nil}"},
+			want:      rpmLicenseDirPath + "-" + testVersion,
+		},
+		{
+			name: "name_version_release_docdir_fmt",
+			extraArgs: []string{
+				rpmDefineFlag, "_defaultlicensedir " + defaultLicBase,
+				rpmDefineFlag, "_docdir_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}",
+			},
+			want: rpmLicenseDirPath + "-" + testVersion + "-1",
+		},
+		{
+			name: "custom_defaultlicensedir",
+			extraArgs: []string{
+				rpmDefineFlag, "_defaultlicensedir " + customLicBase,
+				rpmDefineFlag, "_docdir_fmt %%{NAME}",
+			},
+			want: customLicBase + "/" + testRPMLicenseDirName,
+		},
+		{
+			name: "stderr_warning_does_not_pollute_stdout",
+			extraArgs: []string{
+				rpmDefineFlag, "_defaultlicensedir " + defaultLicBase,
+				rpmDefineFlag, "_docdir_fmt %{warn:host macro notice}%%{NAME}",
+			},
+			want: rpmLicenseDirPath,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := expectedRPMBuildLicenseDir(t, rpmBin, testVersion, tc.extraArgs...)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func assertRPMQLPVDirEntry(t *testing.T, qlpvOut, dirPath string) {
