@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +27,36 @@ const (
 	testEpoch     = int64(1787884200)
 	testFatMarker = "MICROFAT-TRAILER-BYTES"
 	testLicense   = "Apache License Version 2.0\n"
+
+	cpioNewcMagic         = "070701"
+	cpioNewcHeaderLen     = 110
+	cpioHexBase           = 16
+	cpioHexBits32         = 32
+	cpioInoStart          = 6
+	cpioInoEnd            = 14
+	cpioModeStart         = 14
+	cpioModeEnd           = 22
+	cpioNlinkStart        = 38
+	cpioNlinkEnd          = 46
+	cpioSizeStart         = 54
+	cpioSizeEnd           = 62
+	cpioNameSizeStart     = 94
+	cpioNameSizeEnd       = 102
+	testCPIOModeDir       = uint32(0o040755)
+	testCPIODirNlink      = uint32(2)
+	rpmHeaderHdrBytes     = 16
+	rpmHeaderNidxOff      = 8
+	rpmHeaderHsizeOff     = 12
+	rpmTagEntrySize       = 16
+	rpmDirPermText        = "drwxr-xr-x"
+	rpmDirModeOctal       = "40755"
+	rpmLicenseParent      = "/usr/share/licenses/"
+	rpmLicenseDirPath     = "/usr/share/licenses/microfat"
+	testRPMLicenseDirName = "microfat"
+	rpmDirMetaFields      = 7
+	rpmHeaderSections     = 2
+	rpmHexFieldWidth      = 4
+	rpmDecimalBase        = 10
 )
 
 func buildSyntheticELF64(machine elf.Machine, tail []byte) []byte {
@@ -303,6 +334,9 @@ func TestRenderNixAURAndRPMSpec(t *testing.T) {
 	rpmSpec, err := RenderRPMSpec(spec)
 	require.NoError(t, err)
 	for _, want := range []string{
+		"%global _build_id_links none",
+		"%global _missing_build_ids_terminate_build 0",
+		"%global __brp_strip_lto %{nil}",
 		"%global __strip /bin/true",
 		"%global __objcopy /bin/true",
 		"%global __brp_strip %{nil}",
@@ -317,6 +351,29 @@ func TestRenderNixAURAndRPMSpec(t *testing.T) {
 		assert.Contains(t, string(rpmSpec), want)
 	}
 
+	for _, tc := range []struct {
+		license string
+		want    string
+	}{
+		{license: "Apache-2.0", want: "license = licenses.asl20;"},
+		{license: "MIT", want: "license = licenses.mit;"},
+		{license: "BSD-3-Clause", want: "license = licenses.bsd3;"},
+	} {
+		t.Run("nix_license_"+tc.license, func(t *testing.T) {
+			t.Parallel()
+			licSpec := spec
+			licSpec.License = tc.license
+			rendered, rErr := RenderNixFlake(licSpec)
+			require.NoError(t, rErr)
+			assert.Contains(t, string(rendered), tc.want)
+		})
+	}
+
+	unsupportedSpec := spec
+	unsupportedSpec.License = "Custom-Unsupported-1.0"
+	_, err = RenderNixFlake(unsupportedSpec)
+	require.Error(t, err)
+
 	badSpec := ReleaseSpec{Version: "bad"}
 	_, err = RenderNixFlake(badSpec)
 	require.Error(t, err)
@@ -326,6 +383,46 @@ func TestRenderNixAURAndRPMSpec(t *testing.T) {
 	require.Error(t, err)
 	_, err = RenderRPMSpec(badSpec)
 	require.Error(t, err)
+}
+
+func TestValidatePrintableSafe(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		val     string
+		wantErr bool
+	}{
+		{name: "ascii", val: "nodewright <microfat@users.noreply.github.com>"},
+		{name: "utf8_printable", val: "Maintainer ñ 日本語"},
+		{name: "nbsp_u00a0", val: "bad\u00a0space", wantErr: true},
+		{name: "zwsp_u200b", val: "zero\u200bwidth", wantErr: true},
+		{name: "del_x7f", val: "del\x7fchar", wantErr: true},
+		{name: "esc_ctrl", val: "esc\x1bchar", wantErr: true},
+		{name: "newline", val: "bad\nline", wantErr: true},
+		{name: "nul", val: "bad\x00nul", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validatePrintableSafe("maintainer", tc.val)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+
+	_, amdSum, _ := buildTestReleaseArchiveOpts(t, testArchiveOpts{arch: archAMD64})
+	for _, fieldVal := range []string{"bad\u00a0nbsp", "bad\u200bzwsp", "bad\x7fdel"} {
+		_, err := Validate(ReleaseSpec{
+			Version:     testVersion,
+			AMD64SHA256: amdSum,
+			ARM64SHA256: amdSum,
+			Maintainer:  fieldVal,
+		})
+		require.Error(t, err, "%q", fieldVal)
+	}
 }
 
 func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
@@ -369,7 +466,7 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	assert.Equal(t, cliAMD, dataEntries["./usr/bin/microfat"])
 	assert.Equal(t, []byte(testLicense), dataEntries["./"+debCopyrightRel])
 
-	// Deterministic RPM v4 build + live rpm 6.0.2 & rpm2cpio qualification when installed.
+	// Deterministic RPM v4 build + CPIO/header directory ownership + live rpm 6.0.2 qualification.
 	rpm1, err := BuildRPM(spec, archARM64, armArch)
 	require.NoError(t, err)
 	rpm2, err := BuildRPM(spec, archARM64, armArch)
@@ -377,6 +474,14 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 	assert.Equal(t, rpm1, rpm2)
 	assert.Equal(t, rpmLeadMagic, rpm1[0:4])
 	assert.Equal(t, uint16(rpmArchNumAArch64), binary.BigEndian.Uint16(rpm1[8:10]))
+
+	cpioEntries := readRPMNewcCPIO(t, rpm1)
+	dirEntry, ok := cpioEntries["."+rpmLicenseDirPath]
+	require.True(t, ok, "CPIO missing explicit directory entry %s", "."+rpmLicenseDirPath)
+	assert.Equal(t, testCPIOModeDir, dirEntry.mode)
+	assert.Equal(t, uint32(0), dirEntry.size)
+	assert.Equal(t, testCPIODirNlink, dirEntry.nlink)
+	assert.NotZero(t, dirEntry.ino)
 
 	if rpmBin, lookErr := exec.LookPath("rpm"); lookErr == nil {
 		rpmPath := filepath.Join(t.TempDir(), "microfat.aarch64.rpm")
@@ -395,6 +500,40 @@ func TestBuildDebAndRPM_DeterminismAndRoundTrip(t *testing.T) {
 		assert.Contains(t, string(queryOut), "microfat-"+testVersion+"-1.src.rpm|microfat|")
 		assert.Contains(t, string(queryOut), "/usr/bin/microfat,")
 		assert.Contains(t, string(queryOut), rpmLicenseDir+licenseFileName+",")
+
+		dirQF := "[%{DIRNAMES},]\n[%{FILENAMES}|%{DIRINDEXES}|%{BASENAMES}|%{FILEMODES:octal}|%{FILESIZES}|%{FILEDIGESTS}|%{FILEINODES}\n]"
+		dirOut, dErr := exec.CommandContext(t.Context(), rpmBin, "-q", "--qf", dirQF, "-p", rpmPath).CombinedOutput()
+		require.NoError(t, dErr, "rpm -q dir metadata failed:\n%s", dirOut)
+		dirLines := strings.Split(strings.TrimSpace(string(dirOut)), "\n")
+		require.NotEmpty(t, dirLines)
+		assert.Contains(t, dirLines[0], rpmLicenseParent+",")
+		assert.Contains(t, dirLines[0], rpmLicenseDir+",")
+
+		dirNames := strings.Split(strings.TrimSuffix(dirLines[0], ","), ",")
+		dirMetaFound := false
+		wantDirLine := rpmLicenseDirPath + "|"
+		for _, line := range dirLines[1:] {
+			if !strings.HasPrefix(line, wantDirLine) {
+				continue
+			}
+			parts := strings.Split(line, "|")
+			require.Len(t, parts, rpmDirMetaFields)
+			dirIdx, idxErr := strconv.Atoi(parts[1])
+			require.NoError(t, idxErr)
+			require.Less(t, dirIdx, len(dirNames))
+			assert.Equal(t, rpmLicenseParent, dirNames[dirIdx])
+			assert.Equal(t, testRPMLicenseDirName, parts[2])
+			assert.Equal(t, rpmDirModeOctal, parts[3])
+			assert.Equal(t, "0", parts[4])
+			assert.Equal(t, "", parts[5])
+			assert.Equal(t, strconv.FormatUint(uint64(dirEntry.ino), rpmDecimalBase), parts[6])
+			dirMetaFound = true
+		}
+		assert.True(t, dirMetaFound, "rpm metadata missing explicit entry for %s", rpmLicenseDirPath)
+
+		qlpvOut, lErr := exec.CommandContext(t.Context(), rpmBin, "-qlpv", rpmPath).CombinedOutput()
+		require.NoError(t, lErr, "rpm -qlpv failed:\n%s", qlpvOut)
+		assertRPMQLPVDirEntry(t, string(qlpvOut), rpmLicenseDirPath)
 
 		tmpDB := filepath.Join(t.TempDir(), "rpmdb")
 		require.NoError(t, os.MkdirAll(tmpDB, 0o750))
@@ -560,6 +699,18 @@ func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 	require.Len(t, metaRes.Artifacts, 4)
 
 	_, err = GenerateAll(GenerateOptions{
+		Spec: ReleaseSpec{
+			Version:     testVersion,
+			AMD64SHA256: amdSum,
+			ARM64SHA256: armSum,
+			CreatedUnix: testEpoch,
+			License:     "Custom-Unsupported-1.0",
+		},
+		OutDir: filepath.Join(t.TempDir(), "bad-nix-license"),
+	})
+	require.ErrorContains(t, err, "Nix")
+
+	_, err = GenerateAll(GenerateOptions{
 		Spec:         ReleaseSpec{Version: testVersion, AMD64SHA256: amdSum, ARM64SHA256: armSum, CreatedUnix: testEpoch},
 		OutDir:       filepath.Join(t.TempDir(), "bad-deb"),
 		AMD64Archive: []byte("corrupt"),
@@ -595,4 +746,220 @@ func TestGenerateAll_WritesSortedChecksums(t *testing.T) {
 		OutDir: dirSumsBlock,
 	})
 	require.ErrorContains(t, err, "writing SHA256SUMS")
+}
+
+type parsedCPIOEntry struct {
+	ino   uint32
+	mode  uint32
+	nlink uint32
+	size  uint32
+	data  []byte
+}
+
+func readRPMNewcCPIO(t *testing.T, rpmBytes []byte) map[string]parsedCPIOEntry {
+	t.Helper()
+	require.Greater(t, len(rpmBytes), rpmLeadSize)
+	pos := rpmLeadSize
+	for i := range rpmHeaderSections {
+		require.GreaterOrEqual(t, len(rpmBytes)-pos, rpmHeaderHdrBytes)
+		require.Equal(t, rpmHeaderMagic, rpmBytes[pos:pos+len(rpmHeaderMagic)])
+		nindex := int(binary.BigEndian.Uint32(rpmBytes[pos+rpmHeaderNidxOff : pos+rpmHeaderNidxOff+rpmHexFieldWidth]))
+		hsize := int(binary.BigEndian.Uint32(rpmBytes[pos+rpmHeaderHsizeOff : pos+rpmHeaderHsizeOff+rpmHexFieldWidth]))
+		pos += rpmHeaderHdrBytes + nindex*rpmTagEntrySize + hsize
+		if i == 0 && pos%rpmHeaderAlign != 0 {
+			pos += rpmHeaderAlign - (pos % rpmHeaderAlign)
+		}
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(rpmBytes[pos:]))
+	require.NoError(t, err)
+	defer func() { _ = gz.Close() }()
+	raw, err := io.ReadAll(gz)
+	require.NoError(t, err)
+	return parseNewcCPIO(t, raw)
+}
+
+func parseNewcCPIO(t *testing.T, raw []byte) map[string]parsedCPIOEntry {
+	t.Helper()
+	entries := make(map[string]parsedCPIOEntry)
+	pos := 0
+	for pos < len(raw) {
+		require.GreaterOrEqual(t, len(raw)-pos, cpioNewcHeaderLen)
+		hdr := raw[pos : pos+cpioNewcHeaderLen]
+		require.Equal(t, cpioNewcMagic, string(hdr[:len(cpioNewcMagic)]))
+		ino := parseCPIOHex32(t, hdr[cpioInoStart:cpioInoEnd])
+		mode := parseCPIOHex32(t, hdr[cpioModeStart:cpioModeEnd])
+		nlink := parseCPIOHex32(t, hdr[cpioNlinkStart:cpioNlinkEnd])
+		size := parseCPIOHex32(t, hdr[cpioSizeStart:cpioSizeEnd])
+		nameSize := int(parseCPIOHex32(t, hdr[cpioNameSizeStart:cpioNameSizeEnd]))
+		pos += cpioNewcHeaderLen
+
+		require.Greater(t, nameSize, 0)
+		require.GreaterOrEqual(t, len(raw)-pos, nameSize)
+		name := strings.TrimSuffix(string(raw[pos:pos+nameSize]), "\x00")
+		pos += nameSize
+		if rem := pos % cpioAlign; rem != 0 {
+			pos += cpioAlign - rem
+		}
+		var data []byte
+		if size > 0 {
+			require.GreaterOrEqual(t, len(raw)-pos, int(size))
+			data = raw[pos : pos+int(size)]
+			pos += int(size)
+			if rem := pos % cpioAlign; rem != 0 {
+				pos += cpioAlign - rem
+			}
+		}
+		if name == "TRAILER!!!" {
+			break
+		}
+		entries[name] = parsedCPIOEntry{ino: ino, mode: mode, nlink: nlink, size: size, data: data}
+	}
+	return entries
+}
+
+func parseCPIOHex32(t *testing.T, b []byte) uint32 {
+	t.Helper()
+	v, err := strconv.ParseUint(string(b), cpioHexBase, cpioHexBits32)
+	require.NoError(t, err)
+	return uint32(v)
+}
+
+func assertRPMQLPVDirEntry(t *testing.T, qlpvOut, dirPath string) {
+	t.Helper()
+	for line := range strings.SplitSeq(qlpvOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[len(fields)-1] != dirPath {
+			continue
+		}
+		assert.Equal(t, rpmDirPermText, fields[0], line)
+		assert.Equal(t, strconv.FormatUint(uint64(testCPIODirNlink), rpmDecimalBase), fields[1], line)
+		assert.Equal(t, packageOwnerRoot, fields[2], line)
+		assert.Equal(t, packageOwnerRoot, fields[3], line)
+		assert.Equal(t, "0", fields[4], line)
+		return
+	}
+	require.Failf(t, "missing directory entry in rpm -qlpv output", "expected %s in:\n%s", dirPath, qlpvOut)
+}
+
+func TestRenderRPMSpec_RPMBuild(t *testing.T) {
+	t.Parallel()
+	rpmbuildBin, err := exec.LookPath("rpmbuild")
+	if err != nil {
+		t.Skip("rpmbuild not installed; skipping live rpmbuild verification")
+	}
+	rpmBin, err := exec.LookPath("rpm")
+	if err != nil {
+		t.Skip("rpm not installed; skipping live rpmbuild verification")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not installed; skipping live rpmbuild verification")
+	}
+
+	var hostArch string
+	switch runtime.GOARCH {
+	case archAMD64:
+		hostArch = archAMD64
+	case archARM64:
+		hostArch = archARM64
+	default:
+		t.Skipf("unsupported host GOARCH %s for RPM spec ExclusiveArch", runtime.GOARCH)
+	}
+
+	// Build a stripped ELF64 executable lacking .note.gnu.build-id.
+	srcDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module example.com/tiny\n\ngo 1.27\n"), outFileMode))
+	require.NoError(t, os.WriteFile(filepath.Join(srcDir, "main.go"), []byte("package main\nfunc main() {}\n"), outFileMode))
+	binPath := filepath.Join(srcDir, "tiny")
+	buildCmd := exec.CommandContext(t.Context(), goBin, "build", "-ldflags=-s -w -buildid=", "-o", binPath, ".")
+	buildCmd.Dir = srcDir
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOARCH="+hostArch, "GOOS=linux")
+	buildOut, bErr := buildCmd.CombinedOutput()
+	require.NoError(t, bErr, "building stripped ELF failed:\n%s", buildOut)
+
+	ef, efErr := elf.Open(binPath)
+	require.NoError(t, efErr)
+	assert.Nil(t, ef.Section(".note.gnu.build-id"), "test ELF must lack .note.gnu.build-id")
+	assert.Nil(t, ef.Section(".symtab"), "test ELF must be stripped")
+	require.NoError(t, ef.Close())
+
+	elfBytes, err := os.ReadFile(binPath)
+	require.NoError(t, err)
+	elfSHA := sha256Hex(elfBytes)
+
+	var tarBuf bytes.Buffer
+	gz := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gz)
+	for _, name := range expectedBinaries {
+		require.NoError(t, tw.WriteHeader(&tar.Header{
+			Name: name, Typeflag: tar.TypeReg, Mode: executableMode, Size: int64(len(elfBytes)),
+		}))
+		_, err = tw.Write(elfBytes)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name: licenseFileName, Typeflag: tar.TypeReg, Mode: regularFileMode, Size: int64(len(testLicense)),
+	}))
+	_, err = tw.Write([]byte(testLicense))
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+
+	archBytes := tarBuf.Bytes()
+	archSum := sha256Hex(archBytes)
+	dummySum := strings.Repeat("a", sha256ByteLen*2)
+	spec := ReleaseSpec{
+		Version:     testVersion,
+		AMD64SHA256: dummySum,
+		ARM64SHA256: dummySum,
+		CreatedUnix: testEpoch,
+	}
+	if hostArch == archAMD64 {
+		spec.AMD64SHA256 = archSum
+	} else {
+		spec.ARM64SHA256 = archSum
+	}
+
+	renderedSpec, err := RenderRPMSpec(spec)
+	require.NoError(t, err)
+	for _, want := range []string{
+		"%global _build_id_links none",
+		"%global _missing_build_ids_terminate_build 0",
+		"%global __brp_strip_lto %{nil}",
+	} {
+		assert.Contains(t, string(renderedSpec), want)
+	}
+
+	topDir := t.TempDir()
+	for _, sub := range []string{"BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(topDir, sub), 0o750))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(topDir, "SOURCES", ArchiveName(testVersion, hostArch)), archBytes, outFileMode))
+	specPath := filepath.Join(topDir, "SPECS", "microfat.spec")
+	require.NoError(t, os.WriteFile(specPath, renderedSpec, outFileMode))
+
+	rbOut, rbErr := exec.CommandContext(
+		t.Context(), rpmbuildBin, "--define", "_topdir "+topDir, "-bb", specPath,
+	).CombinedOutput()
+	require.NoError(t, rbErr, "rpmbuild -bb failed:\n%s", rbOut)
+
+	rpmArch, _ := rpmArchFor(hostArch)
+	builtRPM := filepath.Join(topDir, "RPMS", rpmArch, "microfat-"+testVersion+"-1."+rpmArch+".rpm")
+	verifyOut, vErr := exec.CommandContext(t.Context(), rpmBin, "-Kv", "--nosignature", builtRPM).CombinedOutput()
+	require.NoError(t, vErr, "rpm -Kv failed on rpmbuild output:\n%s", verifyOut)
+
+	qlpvOut, lErr := exec.CommandContext(t.Context(), rpmBin, "-qlpv", builtRPM).CombinedOutput()
+	require.NoError(t, lErr, "rpm -qlpv failed on rpmbuild output:\n%s", qlpvOut)
+	assertRPMQLPVDirEntry(t, string(qlpvOut), rpmLicenseDirPath)
+	assert.Contains(t, string(qlpvOut), rpmLicenseDir+licenseFileName)
+	assert.Contains(t, string(qlpvOut), "/usr/bin/microfat")
+
+	if rpm2cpioBin, cErr := exec.LookPath("rpm2cpio"); cErr == nil {
+		cpioRaw, pErr := exec.CommandContext(t.Context(), rpm2cpioBin, builtRPM).Output()
+		require.NoError(t, pErr)
+		builtCPIO := parseNewcCPIO(t, cpioRaw)
+		cliEntry, hasCLI := builtCPIO["./usr/bin/microfat"]
+		require.True(t, hasCLI, "rpmbuild RPM missing ./usr/bin/microfat")
+		assert.Equal(t, elfSHA, sha256Hex(cliEntry.data), "rpmbuild altered stripped ELF bytes")
+	}
 }

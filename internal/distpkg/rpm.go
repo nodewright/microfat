@@ -27,6 +27,8 @@ const (
 	cpioAlign           = 4
 	cpioModeRegExec     = 0o100755
 	cpioModeRegFile     = 0o100644
+	cpioModeDir         = 0o040755
+	cpioDirNlink        = 2
 	rpmTypeInt16        = uint32(3)
 	rpmTypeInt32        = uint32(4)
 	rpmTypeString       = uint32(6)
@@ -89,7 +91,15 @@ const (
 	rpmTagPayloadSHA256Algo = uint32(5093)
 	rpmTagPayloadSHA256Alt  = uint32(5097)
 
-	rpmLicenseDir = "/usr/share/licenses/microfat/"
+	rpmBinDir           = "/usr/bin/"
+	rpmLicenseParentDir = "/usr/share/licenses/"
+	rpmLicenseDirName   = "microfat"
+	rpmLicenseDir       = "/usr/share/licenses/microfat/"
+	rpmDirIdxBin        = uint32(0)
+	rpmDirIdxLicParent  = uint32(1)
+	rpmDirIdxLicDir     = uint32(2)
+	rpmInodeLicDirOff   = 1
+	rpmInodeLicFileOff  = 2
 )
 
 var (
@@ -112,7 +122,10 @@ func renderRPMSpecValidated(spec ReleaseSpec) []byte {
 %%global __brp_strip %%{nil}
 %%global __brp_strip_comment_note %%{nil}
 %%global __brp_strip_static_archive %%{nil}
+%%global __brp_strip_lto %%{nil}
 %%global __brp_check_rpaths %%{nil}
+%%global _build_id_links none
+%%global _missing_build_ids_terminate_build 0
 %%global debug_package %%{nil}
 
 Name:           microfat
@@ -355,16 +368,40 @@ func buildRPMMainHeader(
 	payloadSHA256, payloadAltSHA256 string,
 ) []byte {
 	type fileMeta struct {
-		file     PackagedFile
+		name     string
+		data     []byte
+		sha256   string
 		dirIndex uint32
 		mode     uint16
 		flags    uint32
 	}
-	items := make([]fileMeta, 0, len(rel.Binaries)+1)
+	items := make([]fileMeta, 0, len(rel.Binaries)+rpmInodeLicFileOff)
 	for _, f := range rel.Binaries {
-		items = append(items, fileMeta{file: f, dirIndex: 0, mode: cpioModeRegExec, flags: 0})
+		items = append(items, fileMeta{
+			name:     f.Name,
+			data:     f.Data,
+			sha256:   f.SHA256,
+			dirIndex: rpmDirIdxBin,
+			mode:     cpioModeRegExec,
+			flags:    0,
+		})
 	}
-	items = append(items, fileMeta{file: rel.License, dirIndex: 1, mode: cpioModeRegFile, flags: rpmFileFlagLicense})
+	items = append(items,
+		fileMeta{
+			name:     rpmLicenseDirName,
+			dirIndex: rpmDirIdxLicParent,
+			mode:     cpioModeDir,
+			flags:    0,
+		},
+		fileMeta{
+			name:     rel.License.Name,
+			data:     rel.License.Data,
+			sha256:   rel.License.SHA256,
+			dirIndex: rpmDirIdxLicDir,
+			mode:     cpioModeRegFile,
+			flags:    rpmFileFlagLicense,
+		},
+	)
 
 	count := len(items)
 	var totalSize uint32
@@ -385,23 +422,23 @@ func buildRPMMainHeader(
 	baseNames := make([]string, count)
 
 	for i, it := range items {
-		sz := uint32(len(it.file.Data)) // #nosec G115 -- bounded by maxArchiveFileBytes
+		sz := uint32(len(it.data)) // #nosec G115 -- bounded by maxArchiveFileBytes
 		totalSize += sz
 		fileSizes[i] = sz
 		fileModes[i] = it.mode
 		fileRdevs[i] = 0
 		fileMtimes[i] = mtime32
-		fileDigests[i] = it.file.SHA256
+		fileDigests[i] = it.sha256
 		fileLinktos[i] = ""
 		fileFlags[i] = it.flags
 		fileUsers[i] = packageOwnerRoot
 		fileGroups[i] = packageOwnerRoot
 		fileVerify[i] = rpmVerifyAllFlags
 		fileDevices[i] = 1
-		fileInodes[i] = uint32(i + 1) // #nosec G115 -- fixed 4 entries
+		fileInodes[i] = uint32(i + 1) // #nosec G115 -- fixed 5 entries
 		fileLangs[i] = ""
 		dirIndexes[i] = it.dirIndex
-		baseNames[i] = it.file.Name
+		baseNames[i] = it.name
 	}
 
 	return buildRPMHeader([]rpmTagEntry{
@@ -440,7 +477,7 @@ func buildRPMMainHeader(
 		stringTag(rpmTagProvideVersion, rpmTypeStringArray, spec.Version+"-1"),
 		uint32Tag(rpmTagDirIndexes, dirIndexes...),
 		stringTag(rpmTagBaseNames, rpmTypeStringArray, baseNames...),
-		stringTag(rpmTagDirNames, rpmTypeStringArray, "/usr/bin/", rpmLicenseDir),
+		stringTag(rpmTagDirNames, rpmTypeStringArray, rpmBinDir, rpmLicenseParentDir, rpmLicenseDir),
 		stringTag(rpmTagPayloadFormat, rpmTypeString, "cpio"),
 		stringTag(rpmTagPayloadComp, rpmTypeString, "gzip"),
 		stringTag(rpmTagPayloadFlags, rpmTypeString, "9"),
@@ -455,9 +492,11 @@ func buildNewcCPIO(rel *ExtractedRelease, mtime32 uint32) []byte {
 	var buf bytes.Buffer
 	for i, f := range rel.Binaries {
 		ino := uint32(i + 1) // #nosec G115 -- fixed 3 binary entries
-		writeCPIOEntry(&buf, "./usr/bin/"+f.Name, ino, cpioModeRegExec, 1, mtime32, f.Data)
+		writeCPIOEntry(&buf, "."+rpmBinDir+f.Name, ino, cpioModeRegExec, 1, mtime32, f.Data)
 	}
-	licIno := uint32(len(rel.Binaries) + 1) // #nosec G115 -- fixed 4th license entry
+	licDirIno := uint32(len(rel.Binaries) + rpmInodeLicDirOff) // #nosec G115 -- fixed 4th directory entry
+	writeCPIOEntry(&buf, "."+rpmLicenseParentDir+rpmLicenseDirName, licDirIno, cpioModeDir, cpioDirNlink, mtime32, nil)
+	licIno := uint32(len(rel.Binaries) + rpmInodeLicFileOff) // #nosec G115 -- fixed 5th license entry
 	writeCPIOEntry(&buf, "."+rpmLicenseDir+rel.License.Name, licIno, cpioModeRegFile, 1, mtime32, rel.License.Data)
 	writeCPIOEntry(&buf, "TRAILER!!!", 0, 0, 1, 0, nil)
 	return buf.Bytes()
