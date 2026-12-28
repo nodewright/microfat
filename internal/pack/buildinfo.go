@@ -645,7 +645,7 @@ func computeCargoDependencyDrift(variants []VariantBuildInfo) []DependencyDrift 
 		}
 		grouped := make(map[string][]string, len(v.RustDeps))
 		for _, c := range v.RustDeps {
-			grouped[c.Name] = append(grouped[c.Name], c.Version)
+			grouped[c.Name] = append(grouped[c.Name], formatCrateCoordinate(c))
 			allNames[c.Name] = struct{}{}
 		}
 		resolved := make(map[string]string, len(grouped))
@@ -692,6 +692,21 @@ func computeCargoDependencyDrift(variants []VariantBuildInfo) []DependencyDrift 
 		}
 	}
 	return drift
+}
+
+func formatCrateCoordinate(c CrateDep) string {
+	coord := c.Version
+	var meta []string
+	if c.Source != "" {
+		meta = append(meta, "source="+c.Source)
+	}
+	if c.Kind != "" {
+		meta = append(meta, "kind="+c.Kind)
+	}
+	if len(meta) > 0 {
+		coord += " (" + strings.Join(meta, ", ") + ")"
+	}
+	return coord
 }
 
 func formatModuleCoordinate(dep ModuleDep) string {

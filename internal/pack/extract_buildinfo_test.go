@@ -1063,3 +1063,78 @@ func slicesCloneVariants(in []format.VariantEntry) []format.VariantEntry {
 	copy(out, in)
 	return out
 }
+
+func TestComputeCargoDependencyDrift_SourceAndKind(t *testing.T) {
+	t.Parallel()
+	const (
+		cratesIO    = "crates.io"
+		kindRuntime = "runtime"
+		kindBuild   = "build"
+	)
+
+	t.Run("same_version_different_source_triggers_drift", func(t *testing.T) {
+		t.Parallel()
+		drift := computeCargoDependencyDrift([]VariantBuildInfo{
+			{
+				Level:       "v1",
+				HasRustDeps: true,
+				RustDeps:    []CrateDep{{Name: "serde", Version: "1.0.219", Source: cratesIO, Kind: kindRuntime}},
+			},
+			{
+				Level:       "v3",
+				HasRustDeps: true,
+				RustDeps:    []CrateDep{{Name: "serde", Version: "1.0.219", Source: "git+https://example.com/serde", Kind: kindRuntime}},
+			},
+		})
+		require.Len(t, drift, 1)
+		assert.Equal(t, "pkg:cargo/serde", drift[0].Path)
+		assert.Equal(t, "cargo", drift[0].Ecosystem)
+		assert.Equal(t, "1.0.219 (source=crates.io, kind=runtime)", drift[0].Variants["v1"])
+		assert.Equal(t, "1.0.219 (source=git+https://example.com/serde, kind=runtime)", drift[0].Variants["v3"])
+	})
+
+	t.Run("same_version_different_kind_triggers_drift", func(t *testing.T) {
+		t.Parallel()
+		drift := computeCargoDependencyDrift([]VariantBuildInfo{
+			{
+				Level:       "v1",
+				HasRustDeps: true,
+				RustDeps:    []CrateDep{{Name: "cc", Version: "1.2.0", Source: cratesIO, Kind: kindBuild}},
+			},
+			{
+				Level:       "v3",
+				HasRustDeps: true,
+				RustDeps:    []CrateDep{{Name: "cc", Version: "1.2.0", Source: cratesIO, Kind: kindRuntime}},
+			},
+		})
+		require.Len(t, drift, 1)
+		assert.Equal(t, "1.2.0 (source=crates.io, kind=build)", drift[0].Variants["v1"])
+		assert.Equal(t, "1.2.0 (source=crates.io, kind=runtime)", drift[0].Variants["v3"])
+	})
+
+	t.Run("empty_vs_explicit_source_and_matching_crates", func(t *testing.T) {
+		t.Parallel()
+		drift := computeCargoDependencyDrift([]VariantBuildInfo{
+			{
+				Level:       "v1",
+				HasRustDeps: true,
+				RustDeps: []CrateDep{
+					{Name: "same", Version: "0.1.0", Source: cratesIO, Kind: kindRuntime},
+					{Name: "mixed", Version: "0.2.0"},
+				},
+			},
+			{
+				Level:       "v3",
+				HasRustDeps: true,
+				RustDeps: []CrateDep{
+					{Name: "same", Version: "0.1.0", Source: cratesIO, Kind: kindRuntime},
+					{Name: "mixed", Version: "0.2.0", Source: "local"},
+				},
+			},
+		})
+		require.Len(t, drift, 1)
+		assert.Equal(t, "pkg:cargo/mixed", drift[0].Path)
+		assert.Equal(t, "0.2.0", drift[0].Variants["v1"])
+		assert.Equal(t, "0.2.0 (source=local)", drift[0].Variants["v3"])
+	})
+}
