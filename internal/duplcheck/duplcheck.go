@@ -1,12 +1,12 @@
 package duplcheck
 
 import (
+	"cmp"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -175,6 +175,9 @@ func discoverFiles(rootDir string, langs []Language, includeGoTests bool) (map[L
 			}
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		lang, ok := languageForPath(path)
 		if !ok || !enabled[lang] {
 			return nil
@@ -240,8 +243,7 @@ func findClones(lang Language, files []sourceFile, minLines, minTokens int) ([]F
 	}
 
 	buckets := indexWindows(tokens, minTokens)
-	seen := make(map[findingKey]bool)
-	var findings []Finding
+	bestByKey := make(map[findingKey]Finding)
 	for _, positions := range buckets {
 		if len(positions) < minBucketSize {
 			continue
@@ -260,13 +262,18 @@ func findClones(lang Language, files []sourceFile, minLines, minTokens int) ([]F
 					startLineB: f.StartLineB,
 					endLineB:   f.EndLineB,
 				}
-				if !seen[key] {
-					seen[key] = true
-					findings = append(findings, f)
+				prev, exists := bestByKey[key]
+				if !exists || f.Tokens > prev.Tokens || (f.Tokens == prev.Tokens && f.CodeLines > prev.CodeLines) {
+					bestByKey[key] = f
 				}
 			}
 		}
 	}
+	findings := make([]Finding, 0, len(bestByKey))
+	for _, f := range bestByKey {
+		findings = append(findings, f)
+	}
+	sortFindings(findings)
 	return findings, nil
 }
 
@@ -313,9 +320,6 @@ func evaluatePair(
 	if i+minTokens > j {
 		return Finding{}, false
 	}
-	if i > 0 && j > 0 && !isSentinel(tokens[i-1].id) && tokens[i-1].id == tokens[j-1].id {
-		return Finding{}, false
-	}
 	for k := range minTokens {
 		if isSentinel(tokens[i+k].id) || tokens[i+k].id != tokens[j+k].id {
 			return Finding{}, false
@@ -327,6 +331,9 @@ func evaluatePair(
 			break
 		}
 		matchLen++
+	}
+	if i > 0 && j > 0 && !isSentinel(tokens[i-1].id) && tokens[i-1].id == tokens[j-1].id && i+matchLen < j {
+		return Finding{}, false
 	}
 	spanA := tokens[i : i+matchLen]
 	spanB := tokens[j : j+matchLen]
@@ -370,20 +377,17 @@ func normalizeFinding(f Finding) Finding {
 }
 
 func sortFindings(findings []Finding) {
-	sort.Slice(findings, func(i, j int) bool {
-		a, b := findings[i], findings[j]
-		if a.Language != b.Language {
-			return a.Language < b.Language
-		}
-		if a.FileA != b.FileA {
-			return a.FileA < b.FileA
-		}
-		if a.StartLineA != b.StartLineA {
-			return a.StartLineA < b.StartLineA
-		}
-		if a.FileB != b.FileB {
-			return a.FileB < b.FileB
-		}
-		return a.StartLineB < b.StartLineB
+	slices.SortFunc(findings, func(a, b Finding) int {
+		return cmp.Or(
+			cmp.Compare(a.Language, b.Language),
+			cmp.Compare(a.FileA, b.FileA),
+			cmp.Compare(a.StartLineA, b.StartLineA),
+			cmp.Compare(a.FileB, b.FileB),
+			cmp.Compare(a.StartLineB, b.StartLineB),
+			cmp.Compare(a.EndLineA, b.EndLineA),
+			cmp.Compare(a.EndLineB, b.EndLineB),
+			cmp.Compare(a.CodeLines, b.CodeLines),
+			cmp.Compare(a.Tokens, b.Tokens),
+		)
 	})
 }
