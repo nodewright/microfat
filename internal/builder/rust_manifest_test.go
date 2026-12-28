@@ -412,6 +412,7 @@ name: rust-app
 toolchain: cargo
 cargo:
   manifest_path: crate/Cargo.toml
+  package: rust-app-pkg
   binary: rust-app
   target: x86_64-unknown-linux-musl
   profile: release
@@ -429,6 +430,9 @@ variants:
 
 		cloned := cloneManifest(m)
 		require.NotNil(t, cloned.Cargo)
+		assert.Equal(t, "rust-app-pkg", cloned.Cargo.Package)
+		cloned.Cargo.Package = "mutated-pkg"
+		assert.Equal(t, "rust-app-pkg", m.Cargo.Package)
 		require.NotNil(t, cloned.Cargo.Locked)
 		*cloned.Cargo.Locked = true
 		cloned.Cargo.Features[0] = "mutated"
@@ -1026,11 +1030,12 @@ func TestCargoAndExecHelperCoverageBranches(t *testing.T) {
 		mArgs := &Manifest{
 			Toolchain: ToolchainCargo,
 			Cargo: &CargoConfig{
+				Package:           "  my-crate  ",
 				Profile:           "dev",
 				Locked:            &lockedFalse,
 				NoDefaultFeatures: true,
 				Features:          []string{"f1", "f2"},
-				Binary:            "mybin",
+				Binary:            "  mybin  ",
 			},
 			BuildFlags: []string{"--offline"},
 		}
@@ -1040,8 +1045,21 @@ func TestCargoAndExecHelperCoverageBranches(t *testing.T) {
 		assert.Contains(t, devArgs, "--no-default-features")
 		assert.Contains(t, devArgs, "--features")
 		assert.Contains(t, devArgs, "f1,f2")
-		assert.Contains(t, devArgs, "--bin")
-		assert.Contains(t, devArgs, "mybin")
+		pkgIdx := slices.Index(devArgs, "--package")
+		require.GreaterOrEqual(t, pkgIdx, 0)
+		assert.Equal(t, "my-crate", devArgs[pkgIdx+1])
+		binIdx := slices.Index(devArgs, "--bin")
+		require.GreaterOrEqual(t, binIdx, 0)
+		assert.Equal(t, "mybin", devArgs[binIdx+1])
+		assert.Less(t, pkgIdx, binIdx)
+
+		mNoPkg := &Manifest{
+			Toolchain: ToolchainCargo,
+			Cargo:     &CargoConfig{Package: "   ", Binary: "   "},
+		}
+		noPkgArgs := buildCargoArgs(mNoPkg, VariantConfig{Level: "v1"}, tomlPath, testAMD64MuslTriple, tmpDir)
+		assert.NotContains(t, noPkgArgs, "--package")
+		assert.NotContains(t, noPkgArgs, "--bin")
 
 		mArgs.Cargo.Profile = "dist"
 		distArgs := buildCargoArgs(mArgs, VariantConfig{Level: "v1"}, tomlPath, testAMD64MuslTriple, tmpDir)
@@ -1120,13 +1138,39 @@ func TestValidateManifest_CargoControlledShortFlagBypass(t *testing.T) {
 	t.Parallel()
 
 	for _, flag := range []string{
+		"-p",
 		"-pother",
+		"-p=other",
 		"-m",
 		"-m=Cargo.toml",
 		"-mCargo.toml",
+		"-r",
+		"-rfoo",
+		"-r=true",
+		"-vr",
+		"-vp",
+		"-vvpsvc-a",
+		"-qFfeat",
+		"-qr",
+		"-F",
+		"-Ffeat",
+		"-F=feat1,feat2",
+		"--config",
+		"--config=build.jobs=2",
+		"--workspace",
+		"--all",
+		"--all-targets",
+		"--bins",
+		"--release",
+		"--profile",
+		"--profile=dist",
+		"--features",
+		"--features=simd,avx2",
+		"--no-default-features",
 	} {
 		t.Run("root_"+flag, func(t *testing.T) {
 			t.Parallel()
+			assert.True(t, isCargoControlledFlag(flag))
 			m := &Manifest{
 				Toolchain:  ToolchainCargo,
 				BuildFlags: []string{flag},
@@ -1143,6 +1187,70 @@ func TestValidateManifest_CargoControlledShortFlagBypass(t *testing.T) {
 			require.ErrorIs(t, ValidateManifest(m), ErrInvalidManifest)
 		})
 	}
+
+	for _, allowed := range []string{
+		"--offline",
+		"--frozen",
+		"-v",
+		"-vv",
+		"-q",
+		"-j4",
+		"--jobs=4",
+		"--lib",
+		"--all-features",
+	} {
+		t.Run("allowed_"+allowed, func(t *testing.T) {
+			t.Parallel()
+			assert.False(t, isCargoControlledFlag(allowed))
+			m := &Manifest{
+				Toolchain:  ToolchainCargo,
+				BuildFlags: []string{allowed},
+				Variants:   []VariantConfig{{Level: "v1", Flags: []string{allowed}}},
+			}
+			require.NoError(t, ValidateManifest(m))
+		})
+	}
+}
+
+func TestValidateManifest_CargoPackageBinaryProfileConstraints(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name  string
+		cargo *CargoConfig
+	}{
+		{name: "package_nul", cargo: &CargoConfig{Package: "my\x00pkg"}},
+		{name: "binary_nul", cargo: &CargoConfig{Binary: "my\x00bin"}},
+		{name: "profile_nul", cargo: &CargoConfig{Profile: "my\x00profile"}},
+		{name: "package_leading_dash", cargo: &CargoConfig{Package: "-evil"}},
+		{name: "package_whitespace_leading_dash", cargo: &CargoConfig{Package: "  --all-targets"}},
+		{name: "binary_leading_dash", cargo: &CargoConfig{Binary: "-evil"}},
+		{name: "binary_whitespace_leading_dash", cargo: &CargoConfig{Binary: "\t--bin"}},
+		{name: "profile_leading_dash", cargo: &CargoConfig{Profile: "-r"}},
+		{name: "profile_whitespace_leading_dash", cargo: &CargoConfig{Profile: "  --release"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &Manifest{
+				Toolchain: ToolchainCargo,
+				Cargo:     tc.cargo,
+				Variants:  []VariantConfig{{Level: "v1"}},
+			}
+			require.ErrorIs(t, ValidateManifest(m), ErrInvalidManifest)
+		})
+	}
+
+	valid := &Manifest{
+		Toolchain: ToolchainCargo,
+		Cargo: &CargoConfig{
+			Package: "my-workspace-pkg",
+			Binary:  "my-bin",
+			Profile: "release-lto",
+		},
+		Variants: []VariantConfig{{Level: "v1"}},
+	}
+	require.NoError(t, ValidateManifest(valid))
 }
 
 func TestCargoExecManifestAndBuilderErrorBranches(t *testing.T) {
