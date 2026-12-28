@@ -1,6 +1,8 @@
 package docgate
 
 import (
+	"go/ast"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ const (
 	testDateLine    = "- **Date**: 2026-11-27"
 	testTableSep5   = "| :--- | :--- | :--- | :--- | :--- |"
 	testPkgMain     = "package main"
+	testImportCobra = `import "github.com/spf13/cobra"`
 	testCLIHeader   = "# CLI"
 	testCLIDetect   = "### `microfat detect`"
 	testCLIPrewarm  = "### `microfat prewarm <binary>`"
@@ -616,7 +619,7 @@ func TestExpandedCLIFlagsMetaEnvAndFormatV3Drift(t *testing.T) {
 		root := seedMinimalValidRepo(t)
 		writeFixtureFile(t, root, "cmd/microfat/main.go", strings.Join([]string{
 			testPkgMain,
-			`import "github.com/spf13/cobra"`,
+			testImportCobra,
 			"func newRootCmd() *cobra.Command {",
 			"\tcmd := &cobra.Command{Use: \"microfat\"}",
 			"\tcmd.AddCommand(newDetectCmd(), newBenchmarkCmd())",
@@ -631,7 +634,7 @@ func TestExpandedCLIFlagsMetaEnvAndFormatV3Drift(t *testing.T) {
 		}, "\n"))
 		writeFixtureFile(t, root, "cmd/microfat/benchmark.go", strings.Join([]string{
 			testPkgMain,
-			`import "github.com/spf13/cobra"`,
+			testImportCobra,
 			"func newBenchmarkCmd() *cobra.Command {",
 			"\tcmd := &cobra.Command{Use: \"benchmark\"}",
 			"\taddExperimentCommands(cmd)",
@@ -640,7 +643,7 @@ func TestExpandedCLIFlagsMetaEnvAndFormatV3Drift(t *testing.T) {
 		}, "\n"))
 		writeFixtureFile(t, root, "cmd/microfat/benchmark_experiment.go", strings.Join([]string{
 			testPkgMain,
-			`import "github.com/spf13/cobra"`,
+			testImportCobra,
 			"func addExperimentCommands(parent *cobra.Command) {",
 			"\tparent.AddCommand(newExperimentRunCmd())",
 			"\tparent.AddCommand(&cobra.Command{",
@@ -696,7 +699,7 @@ func TestExpandedCLIFlagsMetaEnvAndFormatV3Drift(t *testing.T) {
 		root := seedMinimalValidRepo(t)
 		writeFixtureFile(t, root, "cmd/microfat/main.go", strings.Join([]string{
 			testPkgMain,
-			`import "github.com/spf13/cobra"`,
+			testImportCobra,
 			"func newRootCmd() *cobra.Command {",
 			"\tcmd := &cobra.Command{Use: \"microfat\"}",
 			"\tcmd.AddCommand(newDetectCmd())",
@@ -1119,5 +1122,292 @@ func TestSiteContentFrontmatterRedirectAndPortalRoutes(t *testing.T) {
 		report, err := Check(root)
 		require.NoError(t, err)
 		assert.True(t, hasRule(report.Findings, "drift-format-parse"), report.Format())
+	})
+}
+
+func TestDocgateMarkdownAndGovernanceEdgePaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("hugo_toml_parsing_globs_and_route_helpers", func(t *testing.T) {
+		t.Parallel()
+		raw := strings.Join([]string{
+			"[[module.mounts]]",
+			"  not_a_kv_line",
+			`  source = "../docs/a\"b#keep" # trailing comment`,
+			`  target = "content/concepts"`,
+			`  files = ["! README.md", ""]`,
+			"[[module.mounts]]",
+			`  source = ""`,
+			`  target = "content/empty"`,
+		}, "\n")
+		mounts := parseHugoMounts(raw)
+		require.Len(t, mounts, 2)
+		assert.Equal(t, `../docs/a\"b#keep`, mounts[0].source)
+		assert.Equal(t, []string{"! README.md", ""}, mounts[0].files)
+
+		assert.Equal(t, []string{"ok"}, extractTOMLStrings(`"ok" "unterminated`))
+		assert.True(t, hugoFilesMatch("sub/file.md", "file.md", []string{"", "! README.md"}))
+		assert.True(t, matchHugoGlob("sub/*.md", "sub/file.md", "file.md"))
+		assert.Equal(t, "/docs/foo", normalizePortalRoute("docs/foo"))
+
+		root := seedMinimalValidRepo(t)
+		portal := &hugoPortal{routes: map[string]string{}}
+		require.NoError(t, applyHugoMount(root, portal, hugoMount{source: "", target: "content/x"}))
+		require.NoError(t, applyHugoMount(root, portal, hugoMount{source: "../../../../outside", target: "content/x"}))
+		require.NoError(t, applyHugoMount(root, portal, hugoMount{source: "../docs/missing-dir", target: "content/x"}))
+
+		f, found := checkTargetAnchor(root, map[string]*parsedMarkdown{}, &parsedMarkdown{relPath: "README.md"}, 1, "docs/missing.md", "h")
+		assert.True(t, found)
+		assert.Equal(t, "broken-link", f.Rule)
+		assert.Contains(t, f.Message, "unable to read anchor target")
+	})
+
+	t.Run("hugo_toml_and_markdown_read_errors", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "site", "hugo.toml"), 0o755))
+		_, _, err := checkMarkdownLinks(root)
+		require.ErrorContains(t, err, "reading site/hugo.toml")
+
+		root2 := seedMinimalValidRepo(t)
+		danglingTarget := filepath.Join(t.TempDir(), "nonexistent.md")
+		require.NoError(t, os.Symlink(danglingTarget, filepath.Join(root2, "docs", "escape.md")))
+		_, _, err = checkMarkdownLinks(root2)
+		require.Error(t, err)
+	})
+
+	t.Run("governance_edge_and_error_paths", func(t *testing.T) {
+		t.Parallel()
+		rows := parseSpecIndexTable("| short | row |\n| [SPEC-0001](SPEC-0001-x.md) | T | Normative | 2026-01-01 | ADR-0001 |\n")
+		require.Len(t, rows, 1)
+
+		// Missing docs/specs directory returns no symmetry findings and no error.
+		noSpecsRoot := t.TempDir()
+		findings, err := checkSpecLedgerSymmetry(noSpecsRoot, map[string]int{"LAW-CGROUP-01": 1})
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+
+		// Unreadable spec file (dangling symlink) propagates error through checkVerificationLedger.
+		badSpecRoot := seedMinimalValidRepo(t)
+		danglingSpec := filepath.Join(t.TempDir(), "missing-spec.md")
+		require.NoError(t, os.Symlink(danglingSpec, filepath.Join(badSpecRoot, "docs", "specs", "SPEC-0099-escape.md")))
+		_, err = checkVerificationLedger(badSpecRoot)
+		require.Error(t, err)
+
+		// Non-YAML files in .github/workflows are skipped; dangling YAML symlink returns read error.
+		wfRoot := seedMinimalValidRepo(t)
+		writeFixtureFile(t, wfRoot, ".github/workflows/README.md", "# Workflows\n")
+		wfs, err := loadAllWorkflowStepIDs(wfRoot)
+		require.NoError(t, err)
+		assert.NotContains(t, wfs, "README.md")
+
+		danglingWF := filepath.Join(t.TempDir(), "missing-wf.yml")
+		require.NoError(t, os.Symlink(danglingWF, filepath.Join(wfRoot, ".github", "workflows", "escape.yml")))
+		_, err = loadAllWorkflowStepIDs(wfRoot)
+		require.Error(t, err)
+	})
+}
+
+func TestDocgateDriftHelpersAndErrorPaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ast_helper_edge_cases_and_eval_branches", func(t *testing.T) {
+		t.Parallel()
+		cmds := map[string]struct{}{}
+		flags := map[string][]cliFlagDef{}
+		collectCommandTreeFromFunc(nil, "", "", nil, nil, cmds, flags)
+		collectAddedCommandsFromHelper(nil, "", nil, nil, cmds, flags)
+		assert.Empty(t, cmds)
+
+		_, ok := parseSubCallExpr(&ast.CallExpr{
+			Fun: &ast.SelectorExpr{X: ast.NewIdent("pkg"), Sel: ast.NewIdent("New")},
+		}, nil)
+		assert.False(t, ok)
+
+		assert.False(t, isCobraCommandType(ast.NewIdent("Command")))
+		assert.False(t, isFlagReceiver(&ast.BasicLit{Kind: token.INT, Value: "1"}))
+
+		lit := &ast.CompositeLit{
+			Elts: []ast.Expr{
+				ast.NewIdent("positional"),
+				&ast.KeyValueExpr{Key: &ast.BasicLit{Kind: token.STRING, Value: `"k"`}, Value: ast.NewIdent("v")},
+			},
+		}
+		assert.Equal(t, "fallback", extractCobraCommandLit(lit, nil, "fallback").useExpr)
+
+		flagSel := &ast.SelectorExpr{X: ast.NewIdent("flags"), Sel: ast.NewIdent("StringP")}
+		_, ok = extractFlagFromCall(flagSel, []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"only"`}}, nil)
+		assert.False(t, ok)
+		_, ok = extractFlagFromCall(flagSel, []ast.Expr{
+			&ast.BasicLit{Kind: token.STRING, Value: `""`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"n"`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"def"`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"usage"`},
+		}, nil)
+		assert.False(t, ok)
+		_, ok = extractFlagFromCall(flagSel, []ast.Expr{
+			&ast.BasicLit{Kind: token.STRING, Value: `"name"`},
+			ast.NewIdent("unknownShorthand"),
+			&ast.BasicLit{Kind: token.STRING, Value: `"def"`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"usage"`},
+		}, nil)
+		assert.False(t, ok)
+
+		// Unquoted fallback for malformed string literal + unresolved binary expr + unsupported AST expr.
+		val, ok := evalASTExpr(&ast.BasicLit{Kind: token.STRING, Value: `"raw`}, nil, "")
+		assert.True(t, ok)
+		assert.Equal(t, "raw", val)
+		_, ok = evalASTExpr(&ast.BinaryExpr{X: ast.NewIdent("unkA"), Op: token.ADD, Y: ast.NewIdent("unkB")}, nil, "")
+		assert.False(t, ok)
+		_, ok = evalASTExpr(&ast.CompositeLit{}, nil, "")
+		assert.False(t, ok)
+
+		// evalSpecialCallExpr fallback when argument is not a string literal.
+		assert.Empty(t, evalSpecialCallExpr(&ast.CallExpr{
+			Fun:  &ast.SelectorExpr{X: ast.NewIdent("os"), Sel: ast.NewIdent("Getenv")},
+			Args: []ast.Expr{ast.NewIdent("envKey")},
+		}))
+
+		// evalInt64Expr non-int BasicLit and binary ADD.
+		_, ok = evalInt64Expr(&ast.BasicLit{Kind: token.STRING, Value: `"str"`}, nil)
+		assert.False(t, ok)
+		sum, ok := evalInt64Expr(&ast.BinaryExpr{
+			X:  &ast.BasicLit{Kind: token.INT, Value: "2"},
+			Op: token.ADD,
+			Y:  &ast.BasicLit{Kind: token.INT, Value: "3"},
+		}, nil)
+		assert.True(t, ok)
+		assert.Equal(t, int64(5), sum)
+
+		// evalNumericLiteralExpr invalid multiplication operand.
+		_, ok = evalNumericLiteralExpr("bad * 4", nil)
+		assert.False(t, ok)
+
+		// parseBenchmarkSubcommandTable short row reset.
+		benchSecs := map[string]*cliDocSection{}
+		parseBenchmarkSubcommandTable("| Subcommand | Flag | Default |\n| --- | --- | --- |\n| short |\n", benchSecs)
+		assert.Empty(t, benchSecs)
+
+		// checkCommandFlagsAgainstDoc fallback shorthand missing finding.
+		shFindings := checkCommandFlagsAgainstDoc(
+			"demo",
+			[]cliFlagDef{{name: "output", shorthand: "x"}},
+			map[string]*cliDocSection{"demo": {cmdKey: "demo", body: "Use --output here."}},
+			"",
+		)
+		require.Len(t, shFindings, 1)
+		assert.Contains(t, shFindings[0].Message, "shorthand -x")
+
+		// compareGoAndSpec0010Consts magic divergence.
+		v3Findings := compareGoAndSpec0010Consts(
+			map[string]string{"IndexMagicV3": "\x00\xfa\x7fMFV3"},
+			"IndexMagicV3 (`\\x00\\xFA\\x7FWRONG`)",
+		)
+		assert.NotEmpty(t, v3Findings)
+	})
+
+	t.Run("ast_command_variants_and_meta_dedup", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "cmd/microfat/extra_cmds.go", strings.Join([]string{
+			testPkgMain,
+			testImportCobra,
+			`var hiddenTop = &cobra.Command{Use: "hidden-top", Hidden: true}`,
+			`var emptyTop = &cobra.Command{Use: ""}`,
+			`func newRootCmd() *cobra.Command {`,
+			`	cmd := &cobra.Command{Use: "microfat"}`,
+			`	cmd.AddCommand(newHiddenSubCmd(), newEmptyUseCmd(), newDetectCmd(), newPrewarmCmd())`,
+			`	addExtraCommands(cmd)`,
+			testRetCmd,
+			`}`,
+			`func newHiddenSubCmd() *cobra.Command { return &cobra.Command{Use: "secret", Hidden: true} }`,
+			`func newEmptyUseCmd() *cobra.Command { return &cobra.Command{Use: ""} }`,
+			`func addExtraCommands(root *cobra.Command) {`,
+			`	root.AddCommand(&cobra.Command{Use: "inline-cmd"}, &cobra.Command{Use: "inline-hidden", Hidden: true})`,
+			`}`,
+		}, "\n"))
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			testCLIPrewarm,
+			"### `microfat inline-cmd`",
+			"`--microfat:info`",
+			testEnvExecMode,
+		}, "\n"))
+		writeFixtureFile(t, root, "rust/crates/microfat-stub-full/src/lib.rs", strings.Join([]string{
+			`const A: &[u8] = b"--microfat:info";`,
+			`const B: &[u8] = b"--microfat:info";`,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, report.OK(), report.Format())
+	})
+
+	t.Run("collectPkgConsts_and_drift_read_parse_errors", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+
+		// collectPkgConsts: escape, missing dir, unreadable file, bad Go syntax.
+		assert.NotEmpty(t, collectPkgConsts(root, "../escape"))
+		assert.NotEmpty(t, collectPkgConsts(root, "does/not/exist"))
+		danglingGo := filepath.Join(t.TempDir(), "missing.go")
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "internal", "badpkg"), 0o755))
+		require.NoError(t, os.Symlink(danglingGo, filepath.Join(root, "internal", "badpkg", "esc.go")))
+		writeFixtureFile(t, root, "internal/badpkg/syntax.go", "package badpkg\nconst =\n")
+		assert.NotEmpty(t, collectPkgConsts(root, "internal/badpkg"))
+
+		// Bad Go syntax in cmd/microfat fails checkCodeDocDrift.
+		rSyntax := seedMinimalValidRepo(t)
+		writeFixtureFile(t, rSyntax, "cmd/microfat/broken.go", "package main\nfunc (\n")
+		_, err := checkCodeDocDrift(rSyntax)
+		require.ErrorContains(t, err, "parsing cmd/microfat/broken.go")
+
+		// Dangling symlink in cmd/microfat fails loadAndIndexCmdASTDir.
+		rCmdEsc := seedMinimalValidRepo(t)
+		require.NoError(t, os.Symlink(danglingGo, filepath.Join(rCmdEsc, "cmd", "microfat", "esc.go")))
+		_, err = checkCodeDocDrift(rCmdEsc)
+		require.Error(t, err)
+
+		// Directory at rust lib.rs fails checkMetaCommandDrift.
+		rMeta := seedMinimalValidRepo(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(rMeta, filepath.FromSlash(rustFullLibRel)), 0o755))
+		_, err = checkCodeDocDrift(rMeta)
+		require.Error(t, err)
+
+		// Directory at rust format.rs fails checkCodeDocDrift.
+		rFmt := seedMinimalValidRepo(t)
+		fmtPath := filepath.Join(rFmt, filepath.FromSlash(rustProdFmtRel))
+		require.NoError(t, os.Remove(fmtPath))
+		require.NoError(t, os.MkdirAll(fmtPath, 0o755))
+		_, err = checkCodeDocDrift(rFmt)
+		require.Error(t, err)
+
+		// Directory at rust format_v3.rs and SPEC-0010 fail checkFormatV3ConstantDrift.
+		rV3Rust := seedMinimalValidRepo(t)
+		writeFixtureFile(t, rV3Rust, goV3RelPath, "package format\nconst IndexMagicV3 = \"\\x00\\xfa\\x7fMFV3\"\nconst FormatVersion3 = 3\n")
+		writeFixtureFile(t, rV3Rust, goV3BoundsRelPath, "package format\n")
+		require.NoError(t, os.MkdirAll(filepath.Join(rV3Rust, filepath.FromSlash(rustProdFmtV3Rel)), 0o755))
+		_, err = checkCodeDocDrift(rV3Rust)
+		require.Error(t, err)
+
+		rV3Spec := seedMinimalValidRepo(t)
+		writeFixtureFile(t, rV3Spec, goV3RelPath, "package format\nconst IndexMagicV3 = \"\\x00\\xfa\\x7fMFV3\"\nconst FormatVersion3 = 3\n")
+		writeFixtureFile(t, rV3Spec, goV3BoundsRelPath, "package format\n")
+		require.NoError(t, os.MkdirAll(filepath.Join(rV3Spec, filepath.FromSlash(spec0010RelPath)), 0o755))
+		_, err = checkCodeDocDrift(rV3Spec)
+		require.Error(t, err)
+
+		// internal/builder as a regular file or containing dangling symlink fails checkAllEnvVarDrift & checkCodeDocDrift.
+		rBuilderFile := seedMinimalValidRepo(t)
+		writeFixtureFile(t, rBuilderFile, "internal/builder", "not-a-dir")
+		_, err = checkCodeDocDrift(rBuilderFile)
+		require.Error(t, err)
+
+		rBuilderEsc := seedMinimalValidRepo(t)
+		require.NoError(t, os.MkdirAll(filepath.Join(rBuilderEsc, "internal", "builder"), 0o755))
+		require.NoError(t, os.Symlink(danglingGo, filepath.Join(rBuilderEsc, "internal", "builder", "esc.go")))
+		_, err = checkAllEnvVarDrift(rBuilderEsc, "", "")
+		require.Error(t, err)
 	})
 }
