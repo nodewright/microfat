@@ -647,11 +647,20 @@ func TestDirSupportsFsVerityEnable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries)
 
-	// Closed non-negative dirFD triggers openVerityProbeRO error path in DirSupportsFsVerityEnable.
-	closedDirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// Non-directory FD deterministically fails openVerityProbeRO with ENOTDIR without using a closed FD.
+	notDirPath := filepath.Join(dir, "not-a-dir")
+	require.NoError(t, os.WriteFile(notDirPath, []byte("x"), verityProbeFileMode))
+	notDirFD, err := unix.Open(notDirPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	require.NoError(t, err)
-	require.NoError(t, unix.Close(closedDirFD))
-	assert.False(t, DirSupportsFsVerityEnable(closedDirFD))
+	t.Cleanup(func() { _ = unix.Close(notDirFD) })
+	assert.False(t, DirSupportsFsVerityEnable(notDirFD))
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	require.NoError(t, err)
+	return len(entries)
 }
 
 func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
@@ -662,11 +671,13 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 	t.Cleanup(func() { _ = unix.Close(dirFD) })
 
 	t.Run("tmpfile_openat_error", func(t *testing.T) {
+		fdsBefore := countOpenFDs(t)
 		ops := defaultVerityProbeOps()
 		ops.openat = func(int, string, int, uint32) (int, error) { return -1, unix.EOPNOTSUPP }
 		fd, ok := openTmpfileVerityProbeROWithOps(dirFD, ops)
 		assert.False(t, ok)
 		assert.Equal(t, -1, fd)
+		assert.Equal(t, fdsBefore, countOpenFDs(t))
 	})
 
 	t.Run("tmpfile_finalize_write_fstat_openro_and_inode_errors", func(t *testing.T) {
@@ -681,12 +692,14 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 		}
 
 		// Happy path works even if host filesystem lacks O_TMPFILE.
+		fdsBefore := countOpenFDs(t)
 		okOps := defaultVerityProbeOps()
 		okOps.openat = openUnlinked
 		okFD, ok := openTmpfileVerityProbeROWithOps(dirFD, okOps)
 		require.True(t, ok)
 		require.GreaterOrEqual(t, okFD, 0)
 		require.NoError(t, closeFD(okFD))
+		assert.Equal(t, fdsBefore, countOpenFDs(t))
 
 		for _, tc := range []struct {
 			name   string
@@ -699,6 +712,12 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 				},
 			},
 			{
+				name: "short_write",
+				mutate: func(o *verityProbeOps) {
+					o.write = func(int, []byte) (int, error) { return 0, nil }
+				},
+			},
+			{
 				name: "first_fstat_error",
 				mutate: func(o *verityProbeOps) {
 					o.fstat = func(int, *unix.Stat_t) error { return unix.EIO }
@@ -708,6 +727,19 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 				name: "open_ro_error",
 				mutate: func(o *verityProbeOps) {
 					o.openRO = func(string) (int, error) { return -1, unix.EACCES }
+				},
+			},
+			{
+				name: "second_fstat_error",
+				mutate: func(o *verityProbeOps) {
+					calls := 0
+					o.fstat = func(fd int, st *unix.Stat_t) error {
+						calls++
+						if calls == 2 {
+							return unix.EIO
+						}
+						return unix.Fstat(fd, st)
+					}
 				},
 			},
 			{
@@ -728,17 +760,20 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				subFDsBefore := countOpenFDs(t)
 				ops := defaultVerityProbeOps()
 				ops.openat = openUnlinked
 				tc.mutate(&ops)
 				fd, ok := openTmpfileVerityProbeROWithOps(dirFD, ops)
 				assert.False(t, ok)
 				assert.Equal(t, -1, fd)
+				assert.Equal(t, subFDsBefore, countOpenFDs(t), "probe failure must not leak FDs")
 			})
 		}
 	})
 
 	t.Run("named_probe_rand_eexist_openat_and_finalize_errors", func(t *testing.T) {
+		fdsBefore := countOpenFDs(t)
 		origRand := cryptoRandReader
 		t.Cleanup(func() { cryptoRandReader = origRand })
 		cryptoRandReader = iotest.ErrReader(errors.New("entropy unavailable"))
@@ -758,14 +793,37 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 		_, _, pErr := openNamedVerityProbeROWithOps(dirFD, permOps)
 		require.ErrorIs(t, pErr, unix.EACCES)
 
-		// Finalize failure unlinks the named staging file cleanly.
+		// Finalize write error unlinks the named staging file cleanly and closes tmpFD.
 		failWriteOps := defaultVerityProbeOps()
 		failWriteOps.write = func(int, []byte) (int, error) { return 0, unix.EIO }
 		_, _, wErr := openNamedVerityProbeROWithOps(dirFD, failWriteOps)
 		require.ErrorIs(t, wErr, unix.EIO)
 
+		// Finalize short write unlinks the named staging file cleanly and returns io.ErrShortWrite.
+		shortWriteOps := defaultVerityProbeOps()
+		shortWriteOps.write = func(int, []byte) (int, error) { return 0, nil }
+		_, _, swErr := openNamedVerityProbeROWithOps(dirFD, shortWriteOps)
+		require.ErrorIs(t, swErr, io.ErrShortWrite)
+
+		// Finalize inode mismatch closes roFD and unlinks the named staging file cleanly.
+		mismatchCalls := 0
+		mismatchOps := defaultVerityProbeOps()
+		mismatchOps.fstat = func(fd int, st *unix.Stat_t) error {
+			mismatchCalls++
+			if fErr := unix.Fstat(fd, st); fErr != nil {
+				return fErr
+			}
+			if mismatchCalls == 2 {
+				st.Ino++
+			}
+			return nil
+		}
+		_, _, mErr := openNamedVerityProbeROWithOps(dirFD, mismatchOps)
+		require.ErrorContains(t, mErr, "inode changed")
+
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
 		assert.Empty(t, entries)
+		assert.Equal(t, fdsBefore, countOpenFDs(t), "named probe failures must not leak FDs")
 	})
 }

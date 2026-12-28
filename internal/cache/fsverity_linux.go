@@ -210,9 +210,12 @@ func defaultVerityProbeOps() verityProbeOps {
 
 func finalizeVerityProbeFD(tmpFD int, ops verityProbeOps, openReadOnly func() (int, error)) (int, error) {
 	var one [1]byte
-	if _, wErr := ops.write(tmpFD, one[:]); wErr != nil {
+	if n, wErr := ops.write(tmpFD, one[:]); wErr != nil || n != len(one) {
 		_ = closeFD(tmpFD)
-		return -1, wErr
+		if wErr != nil {
+			return -1, wErr
+		}
+		return -1, io.ErrShortWrite
 	}
 	var tmpStat unix.Stat_t
 	if fErr := ops.fstat(tmpFD, &tmpStat); fErr != nil {
