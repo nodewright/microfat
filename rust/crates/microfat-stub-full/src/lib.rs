@@ -238,9 +238,17 @@ impl<'a> ParsedFullIndex<'a> {
                 let mut any_filtered = false;
                 for v in variants {
                     total_refs = total_refs.saturating_add(v.extent_count as usize);
+                    if any_filtered {
+                        continue;
+                    }
+                    if v.filtered {
+                        any_filtered = true;
+                        continue;
+                    }
                     for ext in v.extents(parsed.header.machine).flatten() {
                         if ext.filtered {
                             any_filtered = true;
+                            break;
                         }
                     }
                 }
@@ -920,5 +928,73 @@ mod tests {
         );
         assert_eq!(summary.sha256, [0xAB; 32]);
         assert_eq!(summary.compression, "zstd");
+    }
+
+    #[test]
+    fn v3_diagnostics_marks_elffilter_when_variant_filtered_and_extents_unfiltered() {
+        let mut block_pool_bytes = Vec::with_capacity(V3_BLOCK_META_WIRE_SIZE);
+        block_pool_bytes.extend_from_slice(&1024u64.to_le_bytes());
+        block_pool_bytes.extend_from_slice(&128u32.to_le_bytes());
+        block_pool_bytes.extend_from_slice(&128u32.to_le_bytes());
+        block_pool_bytes.push(V3BlockCodec::None.to_byte());
+        block_pool_bytes.extend_from_slice(&[0x11; 32]);
+
+        let mut extents_bytes = Vec::with_capacity(17);
+        extents_bytes.extend_from_slice(&0u32.to_le_bytes());
+        extents_bytes.extend_from_slice(&0u64.to_le_bytes());
+        extents_bytes.extend_from_slice(&128u32.to_le_bytes());
+        extents_bytes.push(0); // ext.filtered == false
+
+        let parsed = V3ParsedIndex {
+            header: V3ValidatedHeader {
+                app_name: b"demo",
+                target_os: b"linux",
+                target_arch: b"amd64",
+                created_unix: 1,
+                machine: V3_MACHINE_X86_64,
+                has_dict: false,
+            },
+            dict: None,
+            block_count: 1,
+            block_pool_bytes: &block_pool_bytes,
+            variant_count: 1,
+        };
+
+        let idx_v_filtered = ParsedFullIndex::V3 {
+            parsed,
+            variants: vec![V3SelectedVariant {
+                level: b"v3",
+                filtered: true,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_range_count: 0,
+                exec_ranges_bytes: b"",
+                extent_count: 1,
+                extents_bytes: &extents_bytes,
+                rank: 3,
+            }],
+        };
+        assert_eq!(
+            idx_v_filtered.diagnostics().elffilter_version,
+            "bcj-rip+arm64-v1"
+        );
+
+        let idx_unfiltered = ParsedFullIndex::V3 {
+            parsed,
+            variants: vec![V3SelectedVariant {
+                level: b"v3",
+                filtered: false,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_range_count: 0,
+                exec_ranges_bytes: b"",
+                extent_count: 1,
+                extents_bytes: &extents_bytes,
+                rank: 3,
+            }],
+        };
+        assert_eq!(idx_unfiltered.diagnostics().elffilter_version, "none");
     }
 }
