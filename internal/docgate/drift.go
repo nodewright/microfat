@@ -654,42 +654,46 @@ func extractFlagFromCall(sel *ast.SelectorExpr, args []ast.Expr, consts map[stri
 	if !isFlagReceiver(sel.X) {
 		return cliFlagDef{}, false
 	}
+	const (
+		flagArgIdxName   = 0
+		flagArgIdxShort  = 1
+		flagArgIdxDef    = 1
+		flagArgIdxDefP   = 2
+		minFlagArgsNoP   = 3
+		minFlagArgsWithP = 4
+	)
 	method := sel.Sel.Name
 	hasP := strings.HasSuffix(method, "VarP") || (strings.HasSuffix(method, "P") && !strings.HasSuffix(method, "Var"))
 	isVar := strings.Contains(method, "Var")
-	offset := 0
-	if isVar {
-		offset = 1
-	}
 
-	minArgs := offset + submatchTwoGroups
-	if hasP {
-		minArgs++
+	rest := args
+	if isVar {
+		if len(rest) == 0 {
+			return cliFlagDef{}, false
+		}
+		rest = rest[1:]
 	}
-	if len(args) < minArgs {
+	if hasP {
+		if len(rest) < minFlagArgsWithP {
+			return cliFlagDef{}, false
+		}
+		name, ok := evalASTExpr(rest[flagArgIdxName], consts, "")
+		sh, shOK := evalASTExpr(rest[flagArgIdxShort], consts, "")
+		if !ok || name == "" || !shOK {
+			return cliFlagDef{}, false
+		}
+		defVal, _ := evalFlagDefaultExpr(method, rest[flagArgIdxDefP], consts)
+		return cliFlagDef{name: name, shorthand: sh, defaultVal: defVal}, true
+	}
+	if len(rest) < minFlagArgsNoP {
 		return cliFlagDef{}, false
 	}
-
-	name, ok := evalASTExpr(args[offset], consts, "")
+	name, ok := evalASTExpr(rest[flagArgIdxName], consts, "")
 	if !ok || name == "" {
 		return cliFlagDef{}, false
 	}
-	var shorthand string
-	defIdx := offset + 1
-	if hasP {
-		sh, shOK := evalASTExpr(args[offset+1], consts, "")
-		if !shOK {
-			return cliFlagDef{}, false
-		}
-		shorthand = sh
-		defIdx++
-	}
-	defVal, _ := evalFlagDefaultExpr(method, args[defIdx], consts)
-	return cliFlagDef{
-		name:       name,
-		shorthand:  shorthand,
-		defaultVal: defVal,
-	}, true
+	defVal, _ := evalFlagDefaultExpr(method, rest[flagArgIdxDef], consts)
+	return cliFlagDef{name: name, defaultVal: defVal}, true
 }
 
 func isFlagReceiver(expr ast.Expr) bool {

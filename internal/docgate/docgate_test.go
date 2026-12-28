@@ -1235,6 +1235,20 @@ func TestDocgateDriftHelpersAndErrorPaths(t *testing.T) {
 		}
 		assert.Equal(t, "fallback", extractCobraCommandLit(lit, nil, "fallback").useExpr)
 
+		flagVarSel := &ast.SelectorExpr{X: ast.NewIdent("flags"), Sel: ast.NewIdent("StringVar")}
+		_, ok = extractFlagFromCall(flagVarSel, nil, nil)
+		assert.False(t, ok)
+
+		flagNoPSel := &ast.SelectorExpr{X: ast.NewIdent("flags"), Sel: ast.NewIdent("String")}
+		_, ok = extractFlagFromCall(flagNoPSel, []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"only"`}}, nil)
+		assert.False(t, ok)
+		_, ok = extractFlagFromCall(flagNoPSel, []ast.Expr{
+			&ast.BasicLit{Kind: token.STRING, Value: `""`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"def"`},
+			&ast.BasicLit{Kind: token.STRING, Value: `"usage"`},
+		}, nil)
+		assert.False(t, ok)
+
 		flagSel := &ast.SelectorExpr{X: ast.NewIdent("flags"), Sel: ast.NewIdent("StringP")}
 		_, ok = extractFlagFromCall(flagSel, []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"only"`}}, nil)
 		assert.False(t, ok)
