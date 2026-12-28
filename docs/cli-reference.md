@@ -33,6 +33,7 @@ flowchart TD
         E["microfat trim"] --> Trimmed["Single-Variant Fat Binary"]
         F["microfat prewarm"] --> PrewarmedCache["$XDG_CACHE_HOME/microfat"]
         G["microfat cache status / gc"] --> PrewarmedCache
+        EV["microfat eval"] --> ROI["Size, Startup & Throughput ROI"]
     end
 
     subgraph RuntimeDispatches ["Runtime Execution (Rust Launcher Stubs)"]
@@ -41,6 +42,7 @@ flowchart TD
         ExistingCache -->|Hit| CachedExec["Execute verified cache descriptor"]
         ExistingCache -->|Miss| RAM["Verified sealed memfd"]
         Dispatch -->|--microfat:info| Info["Host & Binary Diagnostics"]
+        Dispatch -->|--microfat:verify| Verify["Read-Only Integrity Check"]
         Dispatch -->|--microfat:prewarm| Cache["Node Cache Prewarm"]
         Dispatch -->|--microfat:trim| InPlaceTrim["Trim in-place (-50% disk)"]
         Dispatch -->|--microfat:optimize| NativeELF["Raw Native ELF (no launcher)"]
@@ -896,13 +898,13 @@ when applying the work.
 
 ---
 
-## `cache`
+### `microfat cache`
 
 Inspect and garbage-collect extracted executable variants in the local node cache using the same
 descriptor-pinned security model as runtime dispatch (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
 ownership validation, mode checks, and `unlinkat`).
 
-### `microfat cache status`
+#### `microfat cache status`
 
 Inspect the resolved cache directory strictly read-only and report mount execution capability,
 aggregate entry/byte counts, and per-entry integrity status without creating directories, repairing
@@ -916,7 +918,7 @@ microfat cache status
 microfat cache status --cache-dir /var/cache/microfat --json
 ```
 
-#### Flags
+##### Flags
 | Flag | Shorthand | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--cache-dir` | *(none)* | `string` | *(unset)* | Custom cache directory path (rejects explicit empty string). |
@@ -924,7 +926,7 @@ microfat cache status --cache-dir /var/cache/microfat --json
 
 No positional arguments are accepted.
 
-#### Read-Only Resolution & Inspection Semantics
+##### Read-Only Resolution & Inspection Semantics
 
 - **Candidate precedence**: `--cache-dir` → `MICROFAT_CACHE_DIR` → `$XDG_CACHE_HOME/microfat`
   (or `$HOME/.cache/microfat`) → `$TMPDIR/.microfat-<euid>` (or `/tmp/.microfat-<euid>`).
@@ -951,7 +953,7 @@ No positional arguments are accepted.
     mismatches report `validity: "corrupt"` (`valid: false`).
   - `entries` are sorted deterministically by `name` ascending.
 
-#### JSON Schema (`event: "cache_status"`)
+##### JSON Schema (`event: "cache_status"`)
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
@@ -967,13 +969,13 @@ No positional arguments are accepted.
 | `untracked_count` | `int` | Count of directory entries matching neither `[0-9a-f]{64}` nor `.exec-*.tmp`. |
 | `entries` | `[]CacheStatusEntry` | Always non-null array sorted by `name` ascending (`name`, `kind`, `size_bytes`, `mtime_unix_nano`, `mtime`, `mode`, `validity`, `valid`, optional `error`). |
 
-#### Exit Codes
+##### Exit Codes
 - `0`: Inspection succeeded (including `exists: false` and `mount_exec: "noexec"`).
 - `1`: Invalid flags/arguments or cache directory security validation failure.
 
 ---
 
-### `microfat cache gc`
+#### `microfat cache gc`
 
 Prune superseded, expired, or over-budget cached variants and stale staging temporary files while
 protecting active fat binary digests and enforcing strict descriptor-pinned security boundaries.
@@ -989,7 +991,7 @@ microfat cache gc --keep-for bin/myapp --max-age 7d --max-bytes 512MiB --dry-run
 microfat cache gc --cache-dir /var/cache/microfat --max-bytes 0
 ```
 
-#### Flags
+##### Flags
 | Flag | Shorthand | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--cache-dir` | *(none)* | `string` | *(unset)* | Custom cache directory path (rejects explicit empty string). |
@@ -1001,7 +1003,7 @@ microfat cache gc --cache-dir /var/cache/microfat --max-bytes 0
 
 No positional arguments are accepted. At least one of `--keep-for`, `--max-age`, or `--max-bytes` is required.
 
-#### Pre-Checks, Precedence & Eviction Order
+##### Pre-Checks, Precedence & Eviction Order
 
 1. **Up-front fail-closed validation**: Before touching the cache directory, validates policy flags
    and opens/parses every `--keep-for` Format v2/v3 fat binary. Any missing, unreadable, or corrupt
@@ -1030,7 +1032,7 @@ No positional arguments are accepted. At least one of `--keep-for`, `--max-age`,
      or no evictable entries remain (if `kept_bytes > max_bytes`, eviction stops cleanly after
      removing all evictable entries).
 
-#### Security Invariants
+##### Security Invariants
 - Enumerates via `openat(dirFD, ".", O_RDONLY|O_DIRECTORY|O_CLOEXEC, 0)` and `fstatat(dirFD, name, AT_SYMLINK_NOFOLLOW)`,
   and removes entries solely via `unlinkat(dirFD, name, 0)`.
 - **Never** follows symlinks or deletes symlinks, subdirectories, FIFOs, sockets, devices, foreign-owned
@@ -1038,7 +1040,7 @@ No positional arguments are accepted. At least one of `--keep-for`, `--max-age`,
 - Entries disappearing concurrently (`ENOENT` on `fstatat` or `unlinkat`) are skipped cleanly and
   omitted from `removed`, `removed_count`, and `reclaimed_bytes`.
 
-#### JSON Schema (`event: "cache_gc"`)
+##### JSON Schema (`event: "cache_gc"`)
 
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
@@ -1055,11 +1057,176 @@ No positional arguments are accepted. At least one of `--keep-for`, `--max-age`,
 | `skipped_other_count` | `int` | Unrelated filenames and fresh (non-stale) staging files left untouched. |
 | `removed` | `[]CacheGCEntry` | Always non-null array (`name`, `kind`, `size_bytes`, `mtime_unix_nano`, `reason`: `"superseded"` \| `"max_age"` \| `"max_bytes"` \| `"stale_staging"`). |
 
-#### Exit Codes
+##### Exit Codes
 - `0`: GC completed (or planned under `--dry-run`), including `exists: false` or zero removals.
 - `1`: Invalid flags/arguments, missing/corrupt `--keep-for` binary, cache directory security or
   `ST_NOEXEC` failure, or non-`ENOENT` `unlinkat` failure (in `--json` mode, partial `CacheGCReport`
   reflecting completed removals is emitted to stdout before exiting `1`).
+
+---
+
+### `microfat eval`
+
+Run a single-command ROI evaluation comparing supplied or auto-discovered Linux ELF microarchitecture variants across Format v2, Format v3, and Format v3 `--prune-redundant` containers inside a private temporary directory. Reports bundle size, block deduplication, pruned tier aliases, cold `memfd` / warm `cache` startup latency, and optional `--bench-cmd` workload throughput without executing variants above the host CPU tier.
+
+```bash
+# Auto-discover variants and report size + startup latency
+microfat eval --variant-dir dist --startup-args --version
+
+# Measure size and Format v3 pruning only (safe for cross-arch CI runners)
+microfat eval --arch arm64 -v v8.0=dist/app_v80 -v v8.2=dist/app_v82 --skip-exec --json
+
+# Include a custom workload throughput command ({bin} substituted without a shell)
+microfat eval -v v1=dist/app_v1 -v v3=dist/app_v3 -v v4=dist/app_v4 \
+  --bench-cmd "{bin} bench --iters 1000" --bench-runs 3
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (mutually exclusive with `--variant-dir`). |
+| `--variant-dir` | *(none)* | `string` | `""` | Auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0`. |
+| `--arch` | *(none)* | `string` | *(host arch)* | Target architecture (`amd64` or `arm64`). |
+| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations (explicit empty value rejected). |
+| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted and excluded from `--variant-dir`). |
+| `--stub-profile` | *(none)* | `string` | `""` | Launcher stub profile: `minimal` (default) or `full`. |
+| `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
+| `--compression` | *(none)* | `string` | `""` | Compression algorithm: `lz4`, `zstd`, `none`. |
+| `--compression-level` | *(none)* | `string` | `""` | Compression level override. |
+| `--startup-args` | *(none)* | `stringArray` | `[]` | Repeatable argument passed to each binary during startup latency probes (one argument per flag). |
+| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`; explicit out-of-range values rejected). |
+| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell; explicit empty value rejected). |
+| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`; explicit out-of-range values rejected). |
+| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs (must be positive when explicitly set). |
+| `--skip-exec` | *(none)* | `bool` | `false` | Measure container sizes and deduplication only without executing binaries. |
+| `--json` | *(none)* | `bool` | `false` | Emit pure JSON report to stdout (progress logs route to stderr). |
+
+---
+
+### `microfat benchmark`
+
+Run the built-in baseline benchmark harness or the paired Fortio server experiment suite (`run`, `verify`, `report`, `compare`, `qualify`, `calibrate`, `gate`).
+
+```bash
+# Run built-in baseline workload and emit JSON evidence
+microfat benchmark --workload baseline --trials 5 --trial-time 1s --warmup 500ms --json
+microfat benchmark -o results/baseline.json
+```
+
+#### Flags (top-level `microfat benchmark`)
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--workload` | *(none)* | `string` | `"baseline"` | Benchmark workload to execute (`baseline`). |
+| `--trials` | *(none)* | `int` | `5` | Number of benchmark trials to execute. |
+| `--trial-time` | *(none)* | `duration` | `1s` | Target duration per trial (e.g. `1s`, `500ms`). |
+| `--warmup` | *(none)* | `duration` | `500ms` | Warmup duration before trial measurements (e.g. `500ms`, `0s`). |
+| `--output` | `-o` | `string` | `""` | Destination file path to save evidence envelope JSON. |
+| `--json` | *(none)* | `bool` | `false` | Emit canonical JSON experiment payload to stdout. |
+
+#### Paired server experiments
+
+`microfat benchmark` retains the legacy baseline suite. Its `run` subcommand builds
+identical native and packaged server payloads, drives them with pinned external Fortio,
+and records a counterbalanced trial schedule and resource evidence.
+
+```bash
+task benchmark-tools
+task benchmark-smoke
+bin/microfat benchmark run --config benchmarks/config/smoke.json \
+  --fortio .work/benchmark-tools/fortio --output-dir .work/server-evidence
+bin/microfat benchmark verify <bundle>
+bin/microfat benchmark report --input <bundle> --format markdown
+bin/microfat benchmark compare --input <bundle> --baseline native-specialized --json
+```
+
+For paired packer/stub revision comparisons, add `--base-repository <base-checkout>`
+to `run`; the native payload source remains fixed to the current checkout. `benchmark gate`
+evaluates those retained base/head pairs offline. Startup enforcement requires an explicit
+calibrated absolute floor; size enforcement uses the default 5% coarse threshold.
+
+##### Subcommand Flags (`microfat benchmark <subcommand>`)
+| Subcommand | Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `run` | `--config` | `string` | `""` | Versioned experiment suite JSON path. |
+| `run` | `--output-dir` | `string` | `"results/benchmarks"` | Parent directory for immutable evidence bundles. |
+| `run` | `--fortio` | `string` | `MICROFAT_BENCH_FORTIO` | Path to pinned Fortio binary. |
+| `run` | `--repository` | `string` | `"."` | Harness source repository; default source for native and fat builds. |
+| `run` | `--head-repository` | `string` | `""` | Head payload/packer/stub checkout (defaults to `--repository`). |
+| `run` | `--base-repository` | `string` | `""` | Base checkout for counterbalanced packer/stub revision comparison. |
+| `run` | `--go` | `string` | `"go"` | Go executable path. |
+| `report`, `compare` | `--input` | `string` | `""` | Evidence bundle directory. |
+| `report`, `compare` | `--format` | `string` | `"terminal"` | Output format (`terminal`, `markdown`, or `json`). |
+| `report`, `compare` | `--json` | `bool` | `false` | Emit JSON only on stdout. |
+| `report`, `compare` | `--baseline` | `string` | `""` | Baseline configuration ID for comparison. |
+| `qualify` | `--input` | `string` | `""` | Verified paired evidence bundle. |
+| `qualify` | `--policy` | `string` | `"hosted-release"` | Publication policy (`hosted-release`). |
+| `calibrate` | `--input` | `string` | `""` | JSON list of independently verified no-change bundle directories. |
+| `gate` | `--input` | `string` | `""` | Verified paired base/head evidence bundle. |
+| `gate` | `--calibration` | `string` | `""` | Trusted base revision calibration policy JSON. |
+| `gate` | `--startup-calibrated` | `bool` | `false` | Enable a previously calibrated startup threshold. |
+| `gate` | `--startup-floor-ns` | `float64` | `0` | Absolute startup regression floor from no-change calibration. |
+
+See [server benchmark usage](benchmarks/README.md) for configuration fields, controls,
+CI tiers, and evidence replay, and [measurement methodology](benchmarks/methodology.md)
+for uncertainty, histogram, cache, tuning, and memory qualifications.
+
+#### Hosted benchmark evidence and calibration
+
+- `microfat benchmark qualify --policy hosted-release --input <bundle>`: JSON publication verdict; nonzero for
+  incomplete, uncontrolled or invalid hosted evidence. This never grants dedicated-hardware qualification.
+- `microfat benchmark calibrate --input <bundle-list.json>`: verify listed no-change bundles and generate a
+  candidate runner-class policy from independent training/holdout jobs.
+- `microfat benchmark gate --input <bundle> --calibration <trusted-policy.json>`: retain coarse size gating and
+  enable startup gating only for a matching validated runner class. Unmatched startup results remain report-only.
+
+---
+
+### `microfat update`
+
+Check official release metadata or explicitly update an installer-owned Linux amd64/arm64 installation.
+
+```bash
+microfat update --check --json
+microfat update
+microfat update --version 0.6.0
+microfat update --version 0.2.5 --allow-downgrade
+```
+
+#### Flags
+| Flag | Shorthand | Type | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `--check` | *(none)* | `bool` | `false` | Read published stable release metadata; no artifact authentication or installation changes. |
+| `--json` | *(none)* | `bool` | `false` | Emit one schema-versioned result for successful operations and operational failures; usage errors leave stdout empty. Diagnostics go to stderr. |
+| `--version` | *(none)* | `string` | `""` | Select an exact published stable release (default: latest stable), optionally prefixed with `v`. |
+| `--allow-downgrade` | *(none)* | `bool` | `false` | Permit an explicitly selected older release; requires `--version`. |
+| `--system` | *(none)* | `bool` | `false` | Explicit root-owned update while already running as root. |
+| `--staging-dir` | *(none)* | `string` | `""` | Existing safe parent for private acquisition storage and verifier execution. |
+| `--cosign` | *(none)* | `string` | `""` | Paired independent verifier override binary path. |
+| `--cosign-sha256` | *(none)* | `string` | `""` | Independent SHA-256 pin for the verifier override. |
+
+`--check` cannot be combined with mutation-only options. No positional arguments are accepted.
+Stable releases before v0.2.3, prereleases, drafts, and unknown development versions are unsupported.
+The top-level `microfat --version` still prints build identity.
+
+Exit codes: 0 for successful checks, no-ops and updates; 1 for operational failure; 2 for invalid
+updater arguments. Both `current` and `update_available` checks return 0. Exit 2 leaves stdout empty even
+with `--json`; scripts must check the exit status before decoding stdout. Successful operations and
+operational failures emit a JSON result when output can be written. JSON schema 1 reports:
+
+| Field | Meaning |
+| :--- | :--- |
+| `status` | `current`, `update_available`, `installed_newer`, `selected_older`, `updated`, `downgraded`, or `error`. |
+| `running_version`, `current_version`, `target_version` | Canonical stable versions without `v`, or null when unknown. |
+| `update_available` | Target is newer than the observed installation; false after successful activation. |
+| `management` | `microfat-installer`, `homebrew`, `unmanaged`, or null when not established. |
+| `can_self_update` | The process owns the active managed generation; false after activation makes this process stale. Root still needs `--system`. |
+| `verification` | `not_performed`, `metadata_only`, or `artifact_verified`. |
+| `activated` | Whether this operation activated a generation, including before a later failure. |
+| `error`, `guidance` | Optional diagnostic and next-step text. |
+
+Manual/Homebrew installations may check but cannot self-update. Failed activation completion may
+leave the new version active: inspect `activated` and the reported current version before recovery.
+See [installation and recovery](installation.md#explicit-release-checks-and-updates).
 
 ---
 
@@ -1203,7 +1370,7 @@ use each candidate's `effective_environment` to inspect its inherited or injecte
 | `MICROFAT_EXPORT_META` | `bool` (`1`/`0`, `true`/`false`, `yes`/`no`, `off`) | `1` | Export the 19 `MICROFAT_*` launcher telemetry variables into the child process environment. Setting `0`, `false`, `no`, or `off` (ASCII-trimmed, case-insensitive) suppresses telemetry export while still scrubbing inherited telemetry on entry and retaining `MICROFAT_EXEC_MODE`, `MICROFAT_EXPORT_META`, and cgroup auto-tuning (unless `MICROFAT_AUTOTUNE=0` or `MICROFAT_DRY_RUN=1`). |
 | `MICROFAT_CACHE_DIR` | `string` | *(unset)* | Custom node cache directory path (defaults to `$XDG_CACHE_HOME/microfat`). |
 | `MICROFAT_VERIFY_CACHE` | *(ignored)* | *(ignored)* | Cache size, owner, permissions and SHA-256 checks are mandatory on every hit; this variable cannot disable them. |
-| `MICROFAT_LOG` | `string` | `text` | Logging mode: `text` or `json` (structured JSON telemetry on stderr). |
+| `MICROFAT_LOG` | `string` | *(unset: off)* | Logging mode: unset/off (zero stderr bytes), `text`, or `json` (structured JSON telemetry on stderr). |
 | `MICROFAT_DEBUG` | `bool` | `0` | Enable detailed microsecond startup and dispatch logging on stderr. |
 | `MICROFAT_PPROF_PORT` | `string` | *(unset)* | Port or address for background `microfat` CLI `pprof` HTTP server (overridden by `--pprof-port`). |
 | `MICROFAT_PPROF_BLOCK_RATE` | `int` | `0` | Block profile sampling rate for `microfat` CLI (overridden by `--pprof-block-rate`). |
@@ -1211,6 +1378,7 @@ use each candidate's `effective_environment` to inspect its inherited or injecte
 | `MICROFAT_BENCH_FORTIO` | `string` | *(unset)* | Default path to pinned Fortio binary for `microfat benchmark run` (overridden by `--fortio`). |
 | `GOMEMLIMIT` | `string` | *(unset)* | If already set in the environment, Microfat **never** overrides it. |
 | `GOMAXPROCS` | `string` | *(unset)* | If already set in the environment, Microfat **never** overrides it. |
+| `GOGC` | `string` | *(unset)* | If already set in the environment, Microfat **never** overrides it. |
 
 In auto mode, cache lookup is read-only: absent or corrupt safe regular entries remain untouched
 before sealed memfd execution. Unsafe entries fail closed. A valid hit executes the verified
@@ -1246,141 +1414,17 @@ Whenever the launcher stub executes a payload variant, it exports runtime metada
 | `MICROFAT_CGROUP_GOGC_SKIPPED_REASON` | `string` | `live_heap_missing` | Reason automatic `GOGC` tuning was skipped when `GOGC` is unset in the parent environment. |
 | `MICROFAT_CGROUP_GC_PROFILE` | `string` | `latency_critical` | Active GC workload profile name. |
 
-### `microfat eval`
+### Build Driver Environment Variables (`toolchain: exec`)
 
-Run a single-command ROI evaluation comparing supplied or auto-discovered Linux ELF microarchitecture variants across Format v2, Format v3, and Format v3 `--prune-redundant` containers inside a private temporary directory. Reports bundle size, block deduplication, pruned tier aliases, cold `memfd` / warm `cache` startup latency, and optional `--bench-cmd` workload throughput without executing variants above the host CPU tier.
+When `microfat pack --manifest` or `microfat pgo-pack` invokes a `toolchain: exec` driver (`internal/builder/exec.go`), it exports the following build-step variables to the child command alongside expanded placeholders:
 
-```bash
-# Auto-discover variants and report size + startup latency
-microfat eval --variant-dir dist --startup-args --version
-
-# Measure size and Format v3 pruning only (safe for cross-arch CI runners)
-microfat eval --arch arm64 -v v8.0=dist/app_v80 -v v8.2=dist/app_v82 --skip-exec --json
-
-# Include a custom workload throughput command ({bin} substituted without a shell)
-microfat eval -v v1=dist/app_v1 -v v3=dist/app_v3 -v v4=dist/app_v4 \
-  --bench-cmd "{bin} bench --iters 1000" --bench-runs 3
-```
-
-#### Flags
-| Flag | Shorthand | Type | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `--variant` | `-v` | `stringArray` | `[]` | Variant mapping in `<level>=<path>` format (mutually exclusive with `--variant-dir`). |
-| `--variant-dir` | *(none)* | `string` | `""` | Auto-discover Linux ELF variants via Go `debug/buildinfo` and AMD64 `NT_GNU_PROPERTY_TYPE_0`. |
-| `--arch` | *(none)* | `string` | *(host arch)* | Target architecture (`amd64` or `arm64`). |
-| `--baseline` | *(none)* | `string` | *(lowest tier)* | Baseline tier used for size ratios and workload speedup calculations (explicit empty value rejected). |
-| `--stub` | *(none)* | `string` | `""` | Path to microfat launcher stub binary (auto-discovered when omitted and excluded from `--variant-dir`). |
-| `--stub-profile` | *(none)* | `string` | `""` | Launcher stub profile: `minimal` (default) or `full`. |
-| `--profile` | *(none)* | `string` | `""` | Compression profile preset: `latency`, `balanced`, `size`. |
-| `--compression` | *(none)* | `string` | `""` | Compression algorithm: `lz4`, `zstd`, `none`. |
-| `--compression-level` | *(none)* | `string` | `""` | Compression level override. |
-| `--startup-args` | *(none)* | `stringArray` | `[]` | Repeatable argument passed to each binary during startup latency probes (one argument per flag). |
-| `--startup-runs` | *(none)* | `int` | `5` | Number of startup latency samples per target/mode (`1`–`100`; explicit out-of-range values rejected). |
-| `--bench-cmd` | *(none)* | `string` | `""` | Optional POSIX-tokenized command template containing `{bin}` (executed directly without a shell; explicit empty value rejected). |
-| `--bench-runs` | *(none)* | `int` | `3` | Number of workload benchmark samples per target (`1`–`50`; explicit out-of-range values rejected). |
-| `--timeout` | *(none)* | `duration` | `30s` | Per-invocation timeout for startup and workload runs (must be positive when explicitly set). |
-| `--skip-exec` | *(none)* | `bool` | `false` | Measure container sizes and deduplication only without executing binaries. |
-| `--json` | *(none)* | `bool` | `false` | Emit pure JSON report to stdout (progress logs route to stderr). |
-
-### `microfat benchmark`
-
-Run the built-in baseline benchmark harness or the paired Fortio server experiment suite (`run`, `verify`, `report`, `compare`, `qualify`, `calibrate`, `gate`).
-
-```bash
-# Run built-in baseline workload and emit JSON evidence
-microfat benchmark --workload baseline --trials 5 --trial-time 1s --warmup 500ms --json
-microfat benchmark -o results/baseline.json
-```
-
-#### Flags (top-level `microfat benchmark`)
-| Flag | Shorthand | Type | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `--workload` | *(none)* | `string` | `"baseline"` | Benchmark workload to execute (`baseline`). |
-| `--trials` | *(none)* | `int` | `5` | Number of benchmark trials to execute. |
-| `--trial-time` | *(none)* | `duration` | `1s` | Target duration per trial (e.g. `1s`, `500ms`). |
-| `--warmup` | *(none)* | `duration` | `500ms` | Warmup duration before trial measurements (e.g. `500ms`, `0s`). |
-| `--output` | `-o` | `string` | `""` | Destination file path to save evidence envelope JSON. |
-| `--json` | *(none)* | `bool` | `false` | Emit canonical JSON experiment payload to stdout. |
-
-### Paired server experiments
-
-`microfat benchmark` retains the legacy baseline suite. Its `run` subcommand builds
-identical native and packaged server payloads, drives them with pinned external Fortio,
-and records a counterbalanced trial schedule and resource evidence.
-
-```bash
-task benchmark-tools
-task benchmark-smoke
-bin/microfat benchmark run --config benchmarks/config/smoke.json \
-  --fortio .work/benchmark-tools/fortio --output-dir .work/server-evidence
-bin/microfat benchmark verify <bundle>
-bin/microfat benchmark report --input <bundle> --format markdown
-bin/microfat benchmark compare --input <bundle> --baseline native-specialized --json
-```
-
-For paired packer/stub revision comparisons, add `--base-repository <base-checkout>`
-to `run`; the native payload source remains fixed to the current checkout. `benchmark gate`
-evaluates those retained base/head pairs offline. Startup enforcement requires an explicit
-calibrated absolute floor; size enforcement uses the default 5% coarse threshold.
-
-See [server benchmark usage](benchmarks/README.md) for configuration fields, controls,
-CI tiers, and evidence replay, and [measurement methodology](benchmarks/methodology.md)
-for uncertainty, histogram, cache, tuning, and memory qualifications.
-
-
-### Hosted benchmark evidence and calibration
-
-- `microfat benchmark qualify --policy hosted-release --input <bundle>`: JSON publication verdict; nonzero for
-  incomplete, uncontrolled or invalid hosted evidence. This never grants dedicated-hardware qualification.
-- `microfat benchmark calibrate --input <bundle-list.json>`: verify listed no-change bundles and generate a
-  candidate runner-class policy from independent training/holdout jobs.
-- `microfat benchmark gate --input <bundle> --calibration <trusted-policy.json>`: retain coarse size gating and
-  enable startup gating only for a matching validated runner class. Unmatched startup results remain report-only.
-
-## `update`
-
-Check official release metadata or explicitly update an installer-owned Linux amd64/arm64 installation.
-
-```bash
-microfat update --check --json
-microfat update
-microfat update --version 0.6.0
-microfat update --version 0.2.5 --allow-downgrade
-```
-
-| Option | Meaning |
-| --- | --- |
-| `--check` | Read published stable release metadata; no artifact authentication or installation changes. |
-| `--json` | Emit one schema-versioned result for successful operations and operational failures; usage errors leave stdout empty. Diagnostics go to stderr. |
-| `--version VERSION` | Select an exact published stable release, optionally prefixed with `v`. |
-| `--allow-downgrade` | Permit a pinned older version; requires `--version`. |
-| `--system` | Explicit root-owned update, while already running as root. |
-| `--staging-dir PATH` | Existing safe parent for private acquisition storage and verifier execution. |
-| `--cosign PATH` / `--cosign-sha256 HEX` | Paired independent verifier override. |
-
-`--check` cannot be combined with mutation-only options. No positional arguments are accepted.
-Stable releases before v0.2.3, prereleases, drafts, and unknown development versions are unsupported.
-The top-level `microfat --version` still prints build identity.
-
-Exit codes: 0 for successful checks, no-ops and updates; 1 for operational failure; 2 for invalid
-updater arguments. Both `current` and `update_available` checks return 0. Exit 2 leaves stdout empty even
-with `--json`; scripts must check the exit status before decoding stdout. Successful operations and
-operational failures emit a JSON result when output can be written. JSON schema 1 reports:
-
-| Field | Meaning |
-| --- | --- |
-| `status` | `current`, `update_available`, `installed_newer`, `selected_older`, `updated`, `downgraded`, or `error`. |
-| `running_version`, `current_version`, `target_version` | Canonical stable versions without `v`, or null when unknown. |
-| `update_available` | Target is newer than the observed installation; false after successful activation. |
-| `management` | `microfat-installer`, `homebrew`, `unmanaged`, or null when not established. |
-| `can_self_update` | The process owns the active managed generation; false after activation makes this process stale. Root still needs `--system`. |
-| `verification` | `not_performed`, `metadata_only`, or `artifact_verified`. |
-| `activated` | Whether this operation activated a generation, including before a later failure. |
-| `error`, `guidance` | Optional diagnostic and next-step text. |
-
-Manual/Homebrew installations may check but cannot self-update. Failed activation completion may
-leave the new version active: inspect `activated` and the reported current version before recovery.
-See [installation and recovery](installation.md#explicit-release-checks-and-updates).
+| Environment Variable | Type | Example Value | Description |
+| :--- | :--- | :--- | :--- |
+| `MICROFAT_BUILD_OUTPUT` | `string` | `/tmp/.../app_v3` | Destination file path where the driver must write the built ELF binary. |
+| `MICROFAT_BUILD_LEVEL` | `string` | `v3` | Target microarchitecture level for the current variant build. |
+| `MICROFAT_BUILD_ARCH` | `string` | `amd64` | Target architecture (`amd64` or `arm64`). |
+| `MICROFAT_BUILD_OS` | `string` | `linux` | Target operating system (`linux`). |
+| `MICROFAT_BUILD_PGO` | `string` | `/abs/profiles/v3.pgo` | Resolved PGO profile path, or empty string when unset/`off`. |
 
 ---
 

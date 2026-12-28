@@ -5,7 +5,7 @@
 - **Date**: 2026-11-28
 - **Related ADRs**: [`ADR-0004`](../adr/ADR-0004-sealed-memfd-cache-first-dispatch-and-privilege-refusal.md), [`ADR-0007`](../adr/ADR-0007-executable-lifecycle-operations-and-advisory-locking.md)
 - **Related Issues**: [#365](https://github.com/nodewright/microfat/issues/365), [#519](https://github.com/nodewright/microfat/issues/519), [#520](https://github.com/nodewright/microfat/issues/520), [#527](https://github.com/nodewright/microfat/issues/527), [#528](https://github.com/nodewright/microfat/issues/528), [#729](https://github.com/nodewright/microfat/issues/729)
-- **Verified By**: [`internal/lifecycle`](../../internal/lifecycle/transaction_test.go), [`rust/crates/microfat-stub-full`](../../rust/crates/microfat-stub-full/src/trim.rs), [`tests/e2e/lifecycle_test.go`](../../tests/e2e/lifecycle_test.go), `LAW-LIFECYCLE-01`
+- **Verified By**: [`internal/lifecycle`](../../internal/lifecycle/transaction_test.go), [`rust/crates/microfat-stub-core/src/lifecycle.rs`](../../rust/crates/microfat-stub-core/src/lifecycle.rs), [`rust/crates/microfat-stub-full`](../../rust/crates/microfat-stub-full/src/trim.rs), [`tests/e2e/lifecycle_test.go`](../../tests/e2e/lifecycle_test.go), `LAW-LIFECYCLE-01`, `LAW-VERUS-10`
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119.
 
@@ -26,6 +26,7 @@ This specification defines in-place and out-of-place executable mutation operati
 ## Formal Laws & Invariants
 
 - `LAW-LIFECYCLE-01`: `IntentCreateOnly` vs `IntentReplaceSource` ownership preservation and octal `PolicyStrip` triad masking invariants ([`resolveOwnershipPreservation`](../../internal/lifecycle/mode_policy.go), [`computeTargetModeBits`](../../internal/lifecycle/mode_policy.go), [`stripRxOnlyTriad`](../../internal/lifecycle/mode_policy.go), called by [`internal/lifecycle/transaction.go`](../../internal/lifecycle/transaction.go), `task verify-lifecycle-policy`).
+- `LAW-VERUS-10`: Verus proof of Rust `#520` `IntentCreateOnly` invoking-user ownership default unless explicit `strict`, setuid/setgid stripping, and `PolicyStrip` write-bit/owner-exec invariants ([`resolve_ownership_preservation`](../../rust/crates/microfat-stub-core/src/lifecycle.rs), [`compute_target_mode_bits`](../../rust/crates/microfat-stub-core/src/lifecycle.rs), `task verify-verus`).
 
 ## Traceability Matrix
 
@@ -39,3 +40,4 @@ This specification defines in-place and out-of-place executable mutation operati
 | `REQ-0006-06` | `prewarm` cache materialization matrix | [`cmd/microfat/prewarm.go`](../../cmd/microfat/prewarm.go) | [`cmd/microfat/prewarm_test.go`](../../cmd/microfat/prewarm_test.go), [`tests/e2e/prewarm_plan_matrix_test.go`](../../tests/e2e/prewarm_plan_matrix_test.go) |
 | `REQ-0006-07` | `prewarm --prune` & `--microfat:prewarm --prune` post-success pruning | [`cmd/microfat/prewarm.go`](../../cmd/microfat/prewarm.go), [`internal/cache/gc.go`](../../internal/cache/gc.go), [`rust/crates/microfat-stub-full/src/prewarm.rs`](../../rust/crates/microfat-stub-full/src/prewarm.rs), [`rust/crates/microfat-stub-runtime/src/cache.rs`](../../rust/crates/microfat-stub-runtime/src/cache.rs) | [`cmd/microfat/prewarm_test.go`](../../cmd/microfat/prewarm_test.go), [`internal/cache/gc_test.go`](../../internal/cache/gc_test.go), `tests/e2e/cache_gc_test.go` |
 | `LAW-LIFECYCLE-01` | Lifecycle ownership & mode policy invariants | [`internal/lifecycle/mode_policy.go`](../../internal/lifecycle/mode_policy.go) | `task verify-lifecycle-policy` |
+| `LAW-VERUS-10` | Rust lifecycle ownership & mode policy invariants | [`rust/crates/microfat-stub-core/src/lifecycle.rs`](../../rust/crates/microfat-stub-core/src/lifecycle.rs) | `task verify-verus` |

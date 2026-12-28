@@ -411,8 +411,8 @@ is separate from native hardware evidence.
 
 | Profile | Build Directive | Stub Binary Size | Supported Capabilities | Recommended Use Case |
 | :--- | :--- | :--- | :--- | :--- |
-| **Minimal Stub (Default)** | `task build` (`rust/crates/microfat-stub-minimal`) | `~217–225 KiB` (`230,160 B` `amd64`; `222,496 B` `arm64`) | Fast binary table decoding (Format v2 + v3), cache-first auto/sealed memfd dispatch, cgroup auto-tuning. Meta-commands rejected fail-closed. | Default profile (`--stub-profile=minimal`): production containers, microVMs, CLIs, general cloud services. |
-| **Standard Full Stub** | `task build` (`rust/crates/microfat-stub-full`) | `~285–302 KiB` (`309,504 B` `amd64`; `292,024 B` `arm64`) | Same verified runtime dispatch plus full interactive meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:specialize`). | Opt-in (`--stub-profile=full`) standalone troubleshooting and on-host inspection/specialization. |
+| **Minimal Stub (Default)** | `task build` (`rust/crates/microfat-stub-minimal`) | `~219–232 KiB` (`237,664 B` `amd64`; `224,480 B` `arm64`) | Fast binary table decoding (Format v2 + v3), cache-first auto/sealed memfd dispatch, cgroup auto-tuning. Meta-commands rejected fail-closed. | Default profile (`--stub-profile=minimal`): production containers, microVMs, CLIs, general cloud services. |
+| **Standard Full Stub** | `task build` (`rust/crates/microfat-stub-full`) | `~300–324 KiB` (`331,760 B` `amd64`; `307,560 B` `arm64`) | Same verified runtime dispatch plus full interactive meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:specialize`). | Opt-in (`--stub-profile=full`) standalone troubleshooting and on-host inspection/specialization. |
 
 ---
 
@@ -433,7 +433,7 @@ is separate from native hardware evidence.
 4. **Non-Go Autotune Boundary & Rust `microfat-runtimeinfo` Companion Crate (`#813`):**
    - At dispatch time, the launcher stub exports language-agnostic telemetry (`MICROFAT_ORIGINAL_EXE`, `MICROFAT_SELECTED_*`, `MICROFAT_CGROUP_*`) alongside Go-specific variables (`GOMEMLIMIT`, `GOGC`, and under `static` policy `GOMAXPROCS`).
    - Non-Go workloads can suppress Go-specific runtime env injection with `MICROFAT_AUTOTUNE=0`, suppress launcher telemetry export with `MICROFAT_EXPORT_META=0`, or scrub inherited telemetry and matching auto-tuned Go variables before spawning child processes via `clean_child_env_with_options`.
-   - Under `memfd` and `cache` dispatch on Linux, `std::env::current_exe()` points to `/memfd:<name> (deleted)` or the cache file path rather than the outer fat binary. Rust applications should use the zero-external-dependency `#![forbid(unsafe_code)]` workspace crate [`rust/crates/microfat-runtimeinfo`](../rust/crates/microfat-runtimeinfo/src/lib.rs) for typed `read()` parsing, `resolve_verified_executable()` container-consistency checks, `CgroupBudget` sizing (Tokio/Rayon/custom allocators), and `clean_child_env()` parity with Go [`runtimeinfo`](../runtimeinfo/runtimeinfo.go) and `is_microfat_internal_env`.
+   - Under `memfd` and `cache` dispatch on Linux, `std::env::current_exe()` points to `/memfd:<name> (deleted)` or the cache file path rather than the outer fat binary. Rust applications should use the workspace crate [`rust/crates/microfat-runtimeinfo`](../rust/crates/microfat-runtimeinfo/src/lib.rs) (which queries host page size via `libc::sysconf(libc::_SC_PAGESIZE)` on Unix under `#[deny(unsafe_op_in_unsafe_fn)]` while keeping all core policy/parsing in `#![forbid(unsafe_code)]` `microfat-stub-core`) for typed `read()` parsing, `resolve_verified_executable()` container-consistency checks, `CgroupBudget` sizing (Tokio/Rayon/custom allocators), and `clean_child_env()` parity with Go [`runtimeinfo`](../runtimeinfo/runtimeinfo.go) and `is_microfat_internal_env`.
 
 ---
 
