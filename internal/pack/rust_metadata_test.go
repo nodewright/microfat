@@ -682,3 +682,142 @@ func TestRustMetadataBoundedELFEdgeCases(t *testing.T) {
 		assert.False(t, found)
 	})
 }
+
+func TestParseCargoAuditableDepV0_StreamingLimitAndStrictness(t *testing.T) {
+	t.Parallel()
+
+	buildPayload := func(count int, tail string) []byte {
+		var sb strings.Builder
+		sb.WriteString(`{"packages":[`)
+		for i := range count {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			_, _ = fmt.Fprintf(&sb, `{"name":"c%d","version":"1.0.0"}`, i)
+		}
+		sb.WriteString(tail)
+		sb.WriteString(`]}`)
+		return zlibCompress(t, []byte(sb.String()))
+	}
+
+	t.Run("accepts_exact_max_packages_and_compatible_extra_fields", func(t *testing.T) {
+		t.Parallel()
+		_, _, deps, err := parseCargoAuditableDepV0(buildPayload(maxDepV0Packages, ""))
+		require.NoError(t, err)
+		assert.Len(t, deps, maxDepV0Packages)
+
+		compatRaw := zlibCompress(t, []byte(
+			`{"format":0,"packages":[{"name":"a","version":"1.0.0","dependencies":[0]}]}`,
+		))
+		_, _, compatDeps, err := parseCargoAuditableDepV0(compatRaw)
+		require.NoError(t, err)
+		assert.Equal(t, []CrateDep{{Name: "a", Version: "1.0.0"}}, compatDeps)
+	})
+
+	t.Run("rejects_8193rd_entry_before_decoding_and_strict_json_errors", func(t *testing.T) {
+		t.Parallel()
+		// 8192 valid items followed by an invalid/type-mismatched 8193rd item:
+		// must fail on package count BEFORE decoding the 8193rd element.
+		_, _, _, err := parseCargoAuditableDepV0(buildPayload(maxDepV0Packages, `,{"name":12345}`))
+		require.ErrorContains(t, err, "package count")
+
+		const wantDepV0DecodeErr = "decoding .dep-v0 JSON"
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantErr string
+		}{
+			{"empty_json", ``, wantDepV0DecodeErr},
+			{"not_an_object", `[]`, "expected object"},
+			{"mismatched_object_close", `{]`, wantDepV0DecodeErr},
+			{"bad_object_key", `{123:[]}`, wantDepV0DecodeErr},
+			{"duplicate_packages", `{"packages":[],"packages":[]}`, "duplicate packages"},
+			{"truncated_packages_value", `{"packages":`, wantDepV0DecodeErr},
+			{"non_array_packages", `{"packages":{}}`, "expected packages array"},
+			{"non_object_package_element", `{"packages":[123]}`, wantDepV0DecodeErr},
+			{"missing_closing_bracket", `{"packages":[`, wantDepV0DecodeErr},
+			{"mismatched_array_close", `{"packages":[}`, wantDepV0DecodeErr},
+			{"bad_unknown_field_value", `{"packages":[],"extra":{bad}}`, wantDepV0DecodeErr},
+			{"missing_closing_brace", `{"packages":[]`, wantDepV0DecodeErr},
+			{"trailing_token", `{"packages":[]} 123`, "trailing"},
+		} {
+			_, _, _, err := parseCargoAuditableDepV0(zlibCompress(t, []byte(tc.payload)))
+			require.ErrorContains(t, err, tc.wantErr, tc.name)
+		}
+	})
+}
+
+func TestFDONoteAlignmentFallbackAndUnpaddedEOF(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	fdoPayload := []byte(`{"type":"deb","name":"fdo-unpadded","version":"1.2.3"}`)
+	// Build a 4-byte aligned preceding note whose namesz=5 (unaligned under 8-byte rules)
+	// followed by an unpadded final FDO note at EOF (no trailing padding after descsz).
+	buildUnpaddedPair := func() []byte {
+		var buf bytes.Buffer
+		appendNoteRecord(&buf, "ABCD", 1, []byte{1, 2, 3, 4})
+		nameBytes := append([]byte(fdoNoteOwner), 0)
+		_ = binary.Write(&buf, le, uint32(len(nameBytes)))
+		_ = binary.Write(&buf, le, uint32(len(fdoPayload)))
+		_ = binary.Write(&buf, le, ntFDOPackagingMeta)
+		buf.Write(nameBytes)
+		for buf.Len()%4 != 0 {
+			buf.WriteByte(0)
+		}
+		buf.Write(fdoPayload)
+		return buf.Bytes()
+	}
+
+	noteData := buildUnpaddedPair()
+	elfFile := &elf.File{
+		FileHeader: elf.FileHeader{ByteOrder: le},
+		Progs: []*elf.Prog{
+			{ProgHeader: elf.ProgHeader{
+				Type:   elf.PT_NOTE,
+				Off:    0,
+				Filesz: uint64(len(noteData)),
+				Align:  elfNoteAlign8,
+			}},
+		},
+	}
+	meta, found, err := extractFDONoteFromProgs(bytes.NewReader(noteData), uint64(len(noteData)), elfFile)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotNil(t, meta)
+	assert.Equal(t, "fdo-unpadded", meta.Name)
+
+	// .note.package section with sh_addralign == 8 containing 4-byte-aligned + unpadded final note.
+	elfNoProgs := &elf.File{FileHeader: elf.FileHeader{ByteOrder: le}}
+	secMeta, err := extractFDOPackageMetadata(bytes.NewReader(noteData), uint64(len(noteData)), elfNoProgs, map[string]boundedELFSection{
+		fdoPackageSectionName: {
+			secType: elf.SHT_NOTE,
+			offset:  0,
+			size:    uint64(len(noteData)),
+			align:   elfNoteAlign8,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, secMeta)
+	assert.Equal(t, "fdo-unpadded", secMeta.Name)
+
+	// PT_NOTE with p_align == 8 and 4-byte preceding note + invalid FDO JSON still fails closed.
+	var badPair bytes.Buffer
+	appendNoteRecord(&badPair, "ABCD", 1, []byte{1, 2, 3, 4})
+	appendNoteRecord(&badPair, fdoNoteOwner, ntFDOPackagingMeta, []byte(`{invalid`))
+	badData := badPair.Bytes()
+	badELF := &elf.File{
+		FileHeader: elf.FileHeader{ByteOrder: le},
+		Progs: []*elf.Prog{
+			{ProgHeader: elf.ProgHeader{
+				Type:   elf.PT_NOTE,
+				Off:    0,
+				Filesz: uint64(len(badData)),
+				Align:  elfNoteAlign8,
+			}},
+		},
+	}
+	_, found, err = extractFDONoteFromProgs(bytes.NewReader(badData), uint64(len(badData)), badELF)
+	require.ErrorIs(t, err, errFDONoteInvalid)
+	assert.False(t, found)
+}

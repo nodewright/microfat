@@ -60,14 +60,12 @@ type FDOPackageMetadata struct {
 	BuildID      string `json:"buildId,omitempty"`
 }
 
-type depV0Document struct {
-	Packages []struct {
-		Name    string `json:"name"`
-		Version string `json:"version"`
-		Source  string `json:"source"`
-		Kind    string `json:"kind"`
-		Root    bool   `json:"root"`
-	} `json:"packages"`
+type depV0Package struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Source  string `json:"source"`
+	Kind    string `json:"kind"`
+	Root    bool   `json:"root"`
 }
 
 func hasControlChar(s string) bool {
@@ -127,43 +125,104 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 			maxDepV0DecompressedBytes)
 	}
 
-	var doc depV0Document
-	if err := decodeStrictJSON(raw, &doc); err != nil {
-		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
+	return decodeDepV0Packages(raw)
+}
+
+func expectJSONDelim(dec *json.Decoder, want json.Delim, label string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("decoding .dep-v0 JSON: %w", err)
 	}
-	if doc.Packages == nil {
-		return "", "", nil, errors.New("cargo-auditable .dep-v0 missing packages array")
+	if delim, ok := tok.(json.Delim); !ok || delim != want {
+		return fmt.Errorf("decoding .dep-v0 JSON: expected %s, got %T", label, tok)
 	}
-	if len(doc.Packages) > maxDepV0Packages {
-		return "", "", nil, fmt.Errorf("cargo-auditable .dep-v0 package count %d exceeds %d",
-			len(doc.Packages), maxDepV0Packages)
+	return nil
+}
+
+func decodeDepV0Packages(raw []byte) (rootName, rootVersion string, deps []CrateDep, err error) {
+	if !utf8.Valid(raw) {
+		return "", "", nil, errors.New("decoding .dep-v0 JSON: metadata payload is not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := expectJSONDelim(dec, '{', "object"); err != nil {
+		return "", "", nil, err
 	}
 
-	hasRoot := false
-	for _, pkg := range doc.Packages {
-		if strings.TrimSpace(pkg.Name) == "" || strings.TrimSpace(pkg.Version) == "" {
-			return "", "", nil, errors.New("cargo-auditable .dep-v0 package has empty name or version")
+	sawPackagesKey := false
+	hasPackagesArray := false
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", keyErr)
 		}
-		if hasControlChar(pkg.Name) || hasControlChar(pkg.Version) ||
-			hasControlChar(pkg.Source) || hasControlChar(pkg.Kind) {
-			return "", "", nil, errors.New("cargo-auditable .dep-v0 package contains control characters")
+		key, ok := keyTok.(string)
+		if !ok {
+			return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: expected string key, got %T", keyTok)
 		}
-		if hasWhitespace(pkg.Name) || hasWhitespace(pkg.Version) {
-			return "", "", nil, errors.New("cargo-auditable .dep-v0 package contains whitespace in name or version")
+		if key != "packages" {
+			var discard json.RawMessage
+			if decErr := dec.Decode(&discard); decErr != nil {
+				return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", decErr)
+			}
+			continue
+		}
+		if sawPackagesKey {
+			return "", "", nil, errors.New("decoding .dep-v0 JSON: duplicate packages field")
+		}
+		sawPackagesKey = true
+		var arrErr error
+		rootName, rootVersion, deps, hasPackagesArray, arrErr = decodeDepV0PackageArray(dec)
+		if arrErr != nil {
+			return "", "", nil, arrErr
+		}
+	}
+
+	if err := expectJSONDelim(dec, '}', "closing object brace"); err != nil {
+		return "", "", nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return "", "", nil, errors.New("decoding .dep-v0 JSON: unexpected trailing JSON data")
+	}
+	if !hasPackagesArray {
+		return "", "", nil, errors.New("cargo-auditable .dep-v0 missing packages array")
+	}
+	return rootName, rootVersion, deps, nil
+}
+
+func decodeDepV0PackageArray(dec *json.Decoder) (rootName, rootVersion string, deps []CrateDep, hasArray bool, err error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return "", "", nil, false, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
+	}
+	if tok == nil {
+		return "", "", nil, false, nil
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return "", "", nil, false, fmt.Errorf("decoding .dep-v0 JSON: expected packages array, got %T", tok)
+	}
+
+	seen := make(map[CrateDep]struct{})
+	deps = make([]CrateDep, 0)
+	pkgCount := 0
+	for dec.More() {
+		if pkgCount >= maxDepV0Packages {
+			return "", "", nil, false, fmt.Errorf("cargo-auditable .dep-v0 package count exceeds %d", maxDepV0Packages)
+		}
+		pkgCount++
+
+		var pkg depV0Package
+		if decErr := dec.Decode(&pkg); decErr != nil {
+			return "", "", nil, false, fmt.Errorf("decoding .dep-v0 JSON: %w", decErr)
+		}
+		if valErr := validateDepV0Package(pkg); valErr != nil {
+			return "", "", nil, false, valErr
 		}
 		if pkg.Root {
-			hasRoot = true
 			if rootName == "" {
 				rootName = pkg.Name
 				rootVersion = pkg.Version
 			}
-		}
-	}
-
-	seen := make(map[CrateDep]struct{}, len(doc.Packages))
-	deps = make([]CrateDep, 0, len(doc.Packages))
-	for _, pkg := range doc.Packages {
-		if hasRoot && pkg.Root {
 			continue
 		}
 		dep := CrateDep{Name: pkg.Name, Version: pkg.Version, Source: pkg.Source, Kind: pkg.Kind}
@@ -173,8 +232,26 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 		seen[dep] = struct{}{}
 		deps = append(deps, dep)
 	}
+
+	if err := expectJSONDelim(dec, ']', "closing array bracket"); err != nil {
+		return "", "", nil, false, err
+	}
 	slices.SortFunc(deps, compareCrateDep)
-	return rootName, rootVersion, deps, nil
+	return rootName, rootVersion, deps, true, nil
+}
+
+func validateDepV0Package(pkg depV0Package) error {
+	if strings.TrimSpace(pkg.Name) == "" || strings.TrimSpace(pkg.Version) == "" {
+		return errors.New("cargo-auditable .dep-v0 package has empty name or version")
+	}
+	if hasControlChar(pkg.Name) || hasControlChar(pkg.Version) ||
+		hasControlChar(pkg.Source) || hasControlChar(pkg.Kind) {
+		return errors.New("cargo-auditable .dep-v0 package contains control characters")
+	}
+	if hasWhitespace(pkg.Name) || hasWhitespace(pkg.Version) {
+		return errors.New("cargo-auditable .dep-v0 package contains whitespace in name or version")
+	}
+	return nil
 }
 
 func compareCrateDep(a, b CrateDep) int {
@@ -378,7 +455,9 @@ func extractFDOPackageMetadata(
 	if readErr != nil {
 		return nil, fmt.Errorf("reading section %s: %w", fdoPackageSectionName, readErr)
 	}
-	meta, _, err = parseFDONoteSegment(data, f.ByteOrder, sec.align)
+	meta, _, err = parseELFNoteWithAlignFallback(sec.align, errFDONoteInvalid, func(align uint64) (*FDOPackageMetadata, bool, error) {
+		return parseFDONoteSegment(data, f.ByteOrder, align)
+	})
 	return meta, err
 }
 
@@ -399,11 +478,13 @@ func extractFDONoteFromProgs(r io.ReaderAt, fileSize uint64, f *elf.File) (*FDOP
 		if err != nil {
 			continue
 		}
-		meta, found, err := parseFDONoteSegment(data, f.ByteOrder, p.Align)
-		if err != nil && !errors.Is(err, errFDONoteInvalid) && p.Align == elfNoteAlign8 {
-			// FDO .note.package notes are 4-byte aligned even when packed in a p_align==8 PT_NOTE.
-			meta, found, err = parseFDONoteSegment(data, f.ByteOrder, elfNoteAlign)
-		}
+		meta, found, err := parseELFNoteWithAlignFallback(
+			p.Align,
+			errFDONoteInvalid,
+			func(align uint64) (*FDOPackageMetadata, bool, error) {
+				return parseFDONoteSegment(data, f.ByteOrder, align)
+			},
+		)
 		if found {
 			return meta, true, nil
 		}

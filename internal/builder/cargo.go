@@ -156,7 +156,7 @@ func compileCargoVariant(
 
 	wantedBin := ""
 	if m.Cargo != nil {
-		wantedBin = m.Cargo.Binary
+		wantedBin = strings.TrimSpace(m.Cargo.Binary)
 	}
 	artifactPath, err := parseCargoArtifactPath(stdoutBuf.Bytes(), wantedBin)
 	if err != nil {
@@ -209,8 +209,13 @@ func buildCargoArgs(m *Manifest, v VariantConfig, cargoTomlPath, triple, targetD
 	if m.Cargo != nil && len(m.Cargo.Features) > 0 {
 		args = append(args, "--features", strings.Join(m.Cargo.Features, ","))
 	}
-	if m.Cargo != nil && m.Cargo.Binary != "" {
-		args = append(args, "--bin", m.Cargo.Binary)
+	if m.Cargo != nil {
+		if pkg := strings.TrimSpace(m.Cargo.Package); pkg != "" {
+			args = append(args, "--package", pkg)
+		}
+		if bin := strings.TrimSpace(m.Cargo.Binary); bin != "" {
+			args = append(args, "--bin", bin)
+		}
 	}
 
 	args = append(args, m.BuildFlags...)

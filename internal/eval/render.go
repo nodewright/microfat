@@ -82,8 +82,13 @@ func RenderText(w io.Writer, r *Report) error {
 				_, _ = fmt.Fprintf(ew, "  • %-20s [%-5s] skipped (%s)\n", row.Target, row.Mode, row.SkippedReason)
 				continue
 			}
+			if row.SpeedupVsBaseline == nil {
+				_, _ = fmt.Fprintf(ew, "  • %-20s [%-5s] %7.2f ms median | %7.2f runs/s | (baseline skipped, n=%d)\n",
+					row.Target, row.Mode, row.MedianMs, row.RunsPerSec, row.Runs)
+				continue
+			}
 			_, _ = fmt.Fprintf(ew, "  • %-20s [%-5s] %7.2f ms median | %7.2f runs/s | %.2fx baseline (n=%d)\n",
-				row.Target, row.Mode, row.MedianMs, row.RunsPerSec, row.SpeedupVsBaseline, row.Runs)
+				row.Target, row.Mode, row.MedianMs, row.RunsPerSec, *row.SpeedupVsBaseline, row.Runs)
 		}
 	}
 

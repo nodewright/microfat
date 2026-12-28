@@ -1,8 +1,10 @@
 package sbom
 
 import (
+	"encoding/json"
 	"testing"
 
+	cdx "github.com/CycloneDX/cyclonedx-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -218,6 +220,18 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 		if component.Licenses == nil {
 			continue
 		}
+		component.Supplier = &cdx.OrganizationalEntity{Name: "nodewright"}
+		component.Authors = &[]cdx.OrganizationalContact{{Name: "nodewright"}}
+		catalog.Components[ref] = component
+		if ref == catalog.Root {
+			rootCopy := component
+			catalog.BOM.Metadata.Component = &rootCopy
+		}
+		supJSON, mErr := json.Marshal(component.Supplier)
+		require.NoError(t, mErr)
+		authJSON, mErr := json.Marshal(component.Authors)
+		require.NoError(t, mErr)
+
 		var targetID string
 		for _, raw := range graphNodes {
 			node := object(raw)
@@ -230,6 +244,19 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 				targetID = text(node["spdxId"])
 				node["suppliedBy"] = orgID
 				node["originatedBy"] = []any{personID}
+				ext := object(array(node["extension"])[0])
+				ext["extension_cdxProperty"] = append(array(ext["extension_cdxProperty"]),
+					Object{
+						spdxKeyType:     cdxPropEntry,
+						cdxPropNameKey:  "supplier",
+						cdxPropValueKey: string(supJSON),
+					},
+					Object{
+						spdxKeyType:     cdxPropEntry,
+						cdxPropNameKey:  "authors",
+						cdxPropValueKey: string(authJSON),
+					},
+				)
 				break
 			}
 		}
@@ -271,6 +298,46 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 	graphWithToolElem, err := ReadSPDX(dataWithToolElem)
 	require.NoError(t, err)
 	assert.Nil(t, graphWithToolElem.Nodes[toolID])
+}
+
+func TestEmitSPDXNormalizesTimestampToUTC(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "positive_offset_and_fractional",
+			raw:  "2026-09-21T16:12:42.123456789+02:00",
+			want: "2026-09-21T14:12:42Z",
+		},
+		{
+			name: "negative_half_hour_offset",
+			raw:  "2026-09-21T08:42:42.5-05:30",
+			want: "2026-09-21T14:12:42Z",
+		},
+		{
+			name: "utc_fractional_with_whitespace",
+			raw:  "  2026-09-21T14:12:42.987Z\n",
+			want: "2026-09-21T14:12:42Z",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			catalog, err := ReadCycloneDX(fixture(t, "archive.cdx.json"))
+			require.NoError(t, err)
+			catalog.BOM.Metadata.Timestamp = tc.raw
+
+			spdxBytes, err := EmitSPDX(catalog)
+			require.NoError(t, err)
+
+			graph, err := ReadSPDX(spdxBytes)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, text(graph.Creation["created"]))
+		})
+	}
 }
 
 func TestSPDXRejectsAttributionMismatch(t *testing.T) {

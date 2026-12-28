@@ -1,23 +1,206 @@
-//! `#![no_std]` Linux `fs-verity` ioctl wrappers (`FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`)
-//! and fail-safe / fail-closed errno classification (`SPEC-0003`, `SPEC-0010`).
+//! `#![no_std]` Linux `fs-verity` ioctl wrappers (`FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`),
+//! streaming `O(log N)` Merkle tree digest calculation (`FsVerityHasher`), and fail-safe /
+//! fail-closed errno classification (`SPEC-0003`, `SPEC-0010`).
 
 use crate::io::last_errno;
+use crate::sha256_hw::FastSha256;
 
-/// Linux asm-generic `_IOW('f', 133, struct fsverity_enable_arg)` (128-byte arg).
+/// Linux `_IOW('f', 133, struct fsverity_enable_arg)` (128-byte arg).
+/// PowerPC/MIPS/SPARC encode `_IOC_WRITE = 4` with a 13-bit size (`0x8080_6685`);
+/// asm-generic architectures encode `_IOC_WRITE = 1` with a 14-bit size (`0x4080_6685`).
+#[cfg(any(
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+))]
+pub const FS_IOC_ENABLE_VERITY: u32 = 0x8080_6685;
+#[cfg(not(any(
+    target_arch = "powerpc",
+    target_arch = "powerpc64",
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64"
+)))]
 pub const FS_IOC_ENABLE_VERITY: u32 = 0x4080_6685;
-/// Linux asm-generic `_IOWR('f', 134, struct fsverity_digest)` (4-byte header).
+
+/// Linux `_IOWR('f', 134, struct fsverity_digest)` (4-byte header).
+/// Identical (`0xC004_6686`) across asm-generic (`(3 << 30)`) and PowerPC/MIPS/SPARC (`(6 << 29)`).
 pub const FS_IOC_MEASURE_VERITY: u32 = 0xC004_6686;
 
 /// `FS_VERITY_HASH_ALG_SHA256` from `<linux/fsverity.h>`.
 pub const FS_VERITY_HASH_ALG_SHA256: u16 = 1;
 /// `fsverity_enable_arg.version` from `<linux/fsverity.h>`.
 pub const FS_VERITY_VERSION: u32 = 1;
+/// Canonical fixed Merkle block log2 size matching `SPEC-0010` (`1 << 12 = 4096`).
+pub const FS_VERITY_LOG_BLOCK_SIZE: u8 = 12;
 /// Canonical fixed Merkle block size matching `SPEC-0010` (`log_blocksize = 12`).
-pub const FS_VERITY_BLOCK_SIZE: u32 = 4096;
+pub const FS_VERITY_BLOCK_SIZE: u32 = 1 << FS_VERITY_LOG_BLOCK_SIZE;
+/// Canonical `<linux/fsverity.h>` `struct fsverity_descriptor` size in bytes.
+pub const FS_VERITY_DESCRIPTOR_SIZE: usize = 256;
+/// Maximum Merkle tree depth (`4096 * 128^7 > 2^60` bytes), keeping memory strictly `O(log N)`.
+pub const FS_VERITY_MAX_LEVELS: usize = 8;
 /// SHA-256 digest length in bytes.
 pub const FS_VERITY_SHA256_DIGEST_SIZE: u16 = 32;
 /// Maximum digest buffer capacity (`SHA-512` = 64 bytes) passed to `FS_IOC_MEASURE_VERITY`.
 pub const FS_VERITY_MAX_DIGEST_SIZE: usize = 64;
+
+static FS_VERITY_ZERO_BLOCK: [u8; FS_VERITY_BLOCK_SIZE as usize] =
+    [0u8; FS_VERITY_BLOCK_SIZE as usize];
+
+struct FsVerityMerkleLevel {
+    hasher: Option<FastSha256>,
+    first_hash: [u8; 32],
+    has_first: bool,
+    multi: bool,
+    in_block: usize,
+}
+
+impl FsVerityMerkleLevel {
+    const fn empty() -> Self {
+        Self {
+            hasher: None,
+            first_hash: [0u8; 32],
+            has_first: false,
+            multi: false,
+            in_block: 0,
+        }
+    }
+}
+
+/// Streaming `O(log N)` Linux `fs-verity` SHA-256 Merkle tree hasher (`version=1`,
+/// `hash_algorithm=1`, `log_blocksize=12`, `salt_size=0`), matching Go `format.FsVerityHasher`.
+pub struct FsVerityHasher {
+    levels: [FsVerityMerkleLevel; FS_VERITY_MAX_LEVELS],
+    total_bytes: u64,
+}
+
+impl FsVerityHasher {
+    /// Creates an initialized streaming `fs-verity` Merkle tree hasher with bounded state.
+    pub fn new() -> Self {
+        let mut levels = [const { FsVerityMerkleLevel::empty() }; FS_VERITY_MAX_LEVELS];
+        levels[0].hasher = Some(FastSha256::new());
+        Self {
+            levels,
+            total_bytes: 0,
+        }
+    }
+
+    /// Streams payload bytes into the leaf level of the `fs-verity` Merkle tree.
+    pub fn update(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
+        let block_size = FS_VERITY_BLOCK_SIZE as usize;
+        let mut rem = data;
+        while !rem.is_empty() {
+            let space = block_size - self.levels[0].in_block;
+            let take = core::cmp::min(rem.len(), space);
+            let h = self.levels[0].hasher.get_or_insert_with(FastSha256::new);
+            h.update(&rem[..take]);
+            self.levels[0].in_block += take;
+            rem = &rem[take..];
+            if self.levels[0].in_block == block_size {
+                let digest = self.levels[0].hasher.take().unwrap_or_default().finalize();
+                self.levels[0].in_block = 0;
+                self.push_hash(1, digest);
+            }
+        }
+    }
+
+    fn push_hash(&mut self, lvl: usize, digest: [u8; 32]) {
+        if lvl >= FS_VERITY_MAX_LEVELS {
+            return;
+        }
+        let block_size = FS_VERITY_BLOCK_SIZE as usize;
+        let l = &mut self.levels[lvl];
+        if !l.has_first {
+            l.first_hash = digest;
+            l.has_first = true;
+            return;
+        }
+        if !l.multi {
+            l.multi = true;
+            let h = l.hasher.get_or_insert_with(FastSha256::new);
+            h.update(&l.first_hash);
+            l.in_block = 32;
+        }
+        let h = l.hasher.get_or_insert_with(FastSha256::new);
+        h.update(&digest);
+        l.in_block += 32;
+        if l.in_block == block_size {
+            let next_digest = l.hasher.take().unwrap_or_default().finalize();
+            l.in_block = 0;
+            self.push_hash(lvl + 1, next_digest);
+        }
+    }
+
+    /// Finalizes the Merkle tree and returns the 32-byte `fs-verity` descriptor digest.
+    pub fn finalize(mut self) -> [u8; 32] {
+        let block_size = FS_VERITY_BLOCK_SIZE as usize;
+        let mut root_hash = [0u8; 32];
+        if self.total_bytes > 0 {
+            if self.levels[0].in_block > 0 {
+                let pad = block_size - self.levels[0].in_block;
+                let mut h = self.levels[0].hasher.take().unwrap_or_default();
+                h.update(&FS_VERITY_ZERO_BLOCK[..pad]);
+                let digest = h.finalize();
+                self.levels[0].in_block = 0;
+                self.push_hash(1, digest);
+            }
+            for lvl in 1..FS_VERITY_MAX_LEVELS {
+                if !self.levels[lvl].has_first {
+                    break;
+                }
+                if !self.levels[lvl].multi {
+                    root_hash = self.levels[lvl].first_hash;
+                    break;
+                }
+                if self.levels[lvl].in_block > 0 {
+                    let pad = block_size - self.levels[lvl].in_block;
+                    let mut h = self.levels[lvl].hasher.take().unwrap_or_default();
+                    h.update(&FS_VERITY_ZERO_BLOCK[..pad]);
+                    let digest = h.finalize();
+                    self.levels[lvl].in_block = 0;
+                    self.push_hash(lvl + 1, digest);
+                }
+            }
+        }
+
+        let mut desc = [0u8; FS_VERITY_DESCRIPTOR_SIZE];
+        desc[0] = FS_VERITY_VERSION as u8;
+        desc[1] = FS_VERITY_HASH_ALG_SHA256 as u8;
+        desc[2] = FS_VERITY_LOG_BLOCK_SIZE;
+        desc[3] = 0;
+        desc[8..16].copy_from_slice(&self.total_bytes.to_le_bytes());
+        if self.total_bytes > 0 {
+            desc[16..48].copy_from_slice(&root_hash);
+        }
+        FastSha256::digest(&desc)
+    }
+}
+
+impl Default for FsVerityHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Computes the canonical Linux `fs-verity` SHA-256 digest of `data`.
+pub fn compute_fsverity_sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = FsVerityHasher::new();
+    h.update(data);
+    h.finalize()
+}
 
 /// Kernel `struct fsverity_enable_arg` from `<linux/fsverity.h>`.
 #[repr(C)]
@@ -265,7 +448,7 @@ pub(crate) mod tests {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
 
-    pub(crate) fn compute_fsverity_sha256_for_test(data: &[u8]) -> [u8; 32] {
+    fn compute_fsverity_sha256_reference(data: &[u8]) -> [u8; 32] {
         let mut level = Vec::new();
         if data.is_empty() {
             level.extend_from_slice(&[0u8; 32]);
@@ -288,11 +471,64 @@ pub(crate) mod tests {
         let mut desc = [0u8; 256];
         desc[0] = FS_VERITY_VERSION as u8;
         desc[1] = FS_VERITY_HASH_ALG_SHA256 as u8;
-        desc[2] = 12; // log2(4096)
+        desc[2] = FS_VERITY_LOG_BLOCK_SIZE;
         desc[3] = 0; // salt_size
         desc[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
         desc[16..48].copy_from_slice(&level[..32]);
         Sha256::digest(&desc)
+    }
+
+    #[test]
+    fn streaming_fsverity_hasher_matches_reference_across_boundaries() {
+        let max_len = 128 * (FS_VERITY_BLOCK_SIZE as usize) + 17;
+        let mut data = vec![0u8; max_len];
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        for b in &mut data {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (seed >> 24) as u8;
+        }
+
+        for len in [
+            0usize,
+            1,
+            37,
+            4095,
+            4096,
+            4097,
+            8192,
+            128 * 4096 - 1,
+            128 * 4096,
+            128 * 4096 + 1,
+            max_len,
+        ] {
+            let slice = &data[..len];
+            let expected = compute_fsverity_sha256_reference(slice);
+            assert_eq!(
+                compute_fsverity_sha256(slice),
+                expected,
+                "one-shot parity mismatch at len={len}"
+            );
+
+            let mut streamed = FsVerityHasher::default();
+            streamed.update(&[]);
+            let mut off = 0usize;
+            for step in [1usize, 7, 63, 64, 4095, 4096, 4097, 16385]
+                .into_iter()
+                .cycle()
+            {
+                if off >= slice.len() {
+                    break;
+                }
+                let take = core::cmp::min(step, slice.len() - off);
+                streamed.update(&slice[off..off + take]);
+                off += take;
+            }
+            assert_eq!(
+                streamed.finalize(),
+                expected,
+                "streaming parity mismatch at len={len}"
+            );
+        }
     }
 
     #[test]
@@ -452,7 +688,7 @@ pub(crate) mod tests {
     #[test]
     fn kernel_fsverity_ioctls_handle_tmpfs_and_optional_verity_mount() {
         let payload = b"microfat-fsverity-kernel-probe-payload";
-        let expected = compute_fsverity_sha256_for_test(payload);
+        let expected = compute_fsverity_sha256(payload);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

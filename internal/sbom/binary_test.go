@@ -235,7 +235,7 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 			HasRustDeps: true,
 			MainVersion: "(devel)",
 			RustDeps: []CrateDep{
-				{Name: "serde", Version: "1.0.219", Source: "registry", Kind: "runtime"},
+				{Name: "serde", Version: "1.0.219", Source: "crates.io", Kind: "runtime"},
 				{Name: "local-lib", Version: "0.1.0", Source: "local", Kind: "runtime"},
 				artifact.Stub.RustDeps[0],
 			},
@@ -995,4 +995,204 @@ func TestGenerateBinarySBOMAppVersionOverride(t *testing.T) {
 			require.Error(t, spdxErr, "expected SPDX error for %q", badVer)
 		}
 	})
+}
+
+func TestCargoCrateComponentSources(t *testing.T) {
+	t.Parallel()
+
+	const (
+		crateVer        = "1.2.3"
+		toolVer         = "0.7.0"
+		toolName        = "microfat"
+		stubEngine      = "rust-minimal"
+		stubImpl        = "rust"
+		stubProfile     = "minimal"
+		crateLibc       = "libc"
+		sourceCratesIO  = "crates.io"
+		sourceGit       = "git"
+		sourceRegistry  = "registry"
+		sourceLocal     = "local"
+		kindRuntime     = "runtime"
+		cratesURLPrefix = "https://crates.io/crates/"
+	)
+
+	cases := []struct {
+		name             string
+		crate            CrateDep
+		wantSupplierName string
+		wantSupplierURL  string
+		wantPURL         string
+	}{
+		{
+			name:             "empty_source_defaults_to_crates_io",
+			crate:            CrateDep{Name: crateLibc, Version: crateVer, Source: ""},
+			wantSupplierName: sourceCratesIO + ":" + crateLibc,
+			wantSupplierURL:  cratesURLPrefix + crateLibc,
+			wantPURL:         "pkg:cargo/" + crateLibc + "@" + crateVer,
+		},
+		{
+			name:             "explicit_crates_io",
+			crate:            CrateDep{Name: "serde", Version: crateVer, Source: sourceCratesIO, Kind: kindRuntime},
+			wantSupplierName: sourceCratesIO + ":serde",
+			wantSupplierURL:  cratesURLPrefix + "serde",
+			wantPURL:         "pkg:cargo/serde@" + crateVer,
+		},
+		{
+			name:             "local_workspace",
+			crate:            CrateDep{Name: "local-pkg", Version: crateVer, Source: sourceLocal, Kind: kindRuntime},
+			wantSupplierName: "local-workspace",
+		},
+		{
+			name:             "git_source",
+			crate:            CrateDep{Name: "git-pkg", Version: crateVer, Source: sourceGit, Kind: kindRuntime},
+			wantSupplierName: "cargo-source:" + sourceGit,
+		},
+		{
+			name:             "private_registry_source",
+			crate:            CrateDep{Name: "corp-pkg", Version: crateVer, Source: sourceRegistry, Kind: kindRuntime},
+			wantSupplierName: "cargo-source:" + sourceRegistry,
+		},
+		{
+			name:             "custom_source",
+			crate:            CrateDep{Name: "custom-pkg", Version: crateVer, Source: "mirror.example/cargo", Kind: "build"},
+			wantSupplierName: "cargo-source:mirror.example/cargo",
+		},
+		{
+			name:             "crates_io_without_version_omits_purl",
+			crate:            CrateDep{Name: "unversioned", Version: "", Source: sourceCratesIO},
+			wantSupplierName: sourceCratesIO + ":unversioned",
+			wantSupplierURL:  cratesURLPrefix + "unversioned",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			comp := cargoCrateComponent(tc.crate)
+			require.NotNil(t, comp.Supplier)
+			assert.Equal(t, tc.wantSupplierName, comp.Supplier.Name)
+			if tc.wantSupplierURL != "" {
+				require.NotNil(t, comp.Supplier.URL)
+				assert.Equal(t, []string{tc.wantSupplierURL}, *comp.Supplier.URL)
+			} else {
+				assert.Nil(t, comp.Supplier.URL)
+				assert.NotContains(t, comp.Supplier.Name, sourceCratesIO)
+			}
+			assert.Equal(t, tc.wantPURL, comp.PackageURL)
+		})
+	}
+
+	t.Run("all_formats_roundtrip_with_mixed_cargo_sources", func(t *testing.T) {
+		t.Parallel()
+		fixedTime := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+		artifact := BinaryArtifact{
+			FileName:        "cargomix",
+			AppName:         "cargomix",
+			TargetOS:        testBinaryOS,
+			TargetArch:      testBinaryArch,
+			ContainerFormat: "v3",
+			BinarySHA256:    digestFor("cargomix-fat"),
+			Stub: StubInventory{
+				Engine:       stubEngine,
+				Impl:         stubImpl,
+				Profile:      stubProfile,
+				SHA256:       digestFor("cargomix-stub"),
+				CrateVersion: toolVer,
+				RustDeps: []CrateDep{
+					{Name: crateLibc, Version: "0.2.183", Source: ""},
+					{Name: "git-stub-dep", Version: "0.1.0", Source: sourceGit},
+				},
+			},
+			Variants: []VariantInventory{{
+				Level:       "v1",
+				SHA256:      digestFor("cargomix-v1"),
+				HasRustDeps: true,
+				RustDeps: []CrateDep{
+					{Name: "serde", Version: "1.0.219", Source: sourceCratesIO, Kind: kindRuntime},
+					{Name: "local-lib", Version: "0.1.0", Source: sourceLocal, Kind: kindRuntime},
+					{Name: "git-lib", Version: "0.2.0", Source: sourceGit, Kind: kindRuntime},
+					{Name: "corp-lib", Version: "0.3.0", Source: sourceRegistry, Kind: kindRuntime},
+					{Name: "custom-lib", Version: "0.4.0", Source: "corp-index", Kind: "build"},
+				},
+			}},
+		}
+		meta := GeneratorMetadata{ToolName: toolName, Version: toolVer, Created: fixedTime}
+
+		for _, tc := range []struct {
+			name string
+			gen  func(BinaryArtifact, GeneratorMetadata) ([]byte, error)
+		}{
+			{"cdx17", GenerateBinaryCycloneDX},
+			{"cdx16", GenerateBinaryCycloneDX16},
+			{"spdx301", GenerateBinarySPDX},
+			{"spdx23", GenerateBinarySPDX23},
+		} {
+			out, err := tc.gen(artifact, meta)
+			require.NoError(t, err, tc.name)
+			s := string(out)
+			assert.Contains(t, s, "pkg:cargo/libc@0.2.183", tc.name)
+			assert.Contains(t, s, "pkg:cargo/serde@1.0.219", tc.name)
+			for _, omitted := range []string{"local-lib", "git-lib", "git-stub-dep", "corp-lib", "custom-lib"} {
+				assert.NotContains(t, s, "pkg:cargo/"+omitted+"@", tc.name)
+			}
+			assert.Contains(t, s, "local-workspace", tc.name)
+			assert.Contains(t, s, "cargo-source:"+sourceGit, tc.name)
+			assert.Contains(t, s, "cargo-source:"+sourceRegistry, tc.name)
+			assert.Contains(t, s, "cargo-source:corp-index", tc.name)
+		}
+	})
+}
+
+func TestBinarySBOMZeroCreatedTimestampMatchesSerialUUID(t *testing.T) {
+	t.Parallel()
+
+	const (
+		toolName    = "microfat"
+		stubEngine  = "rust-minimal"
+		stubImpl    = "rust"
+		stubProfile = "minimal"
+	)
+
+	artifact := BinaryArtifact{
+		FileName:        "zerots",
+		AppName:         "zerots",
+		TargetOS:        testBinaryOS,
+		TargetArch:      testBinaryArch,
+		ContainerFormat: "v3",
+		BinarySHA256:    digestFor("zero-created-fat"),
+		Stub: StubInventory{
+			Engine:       stubEngine,
+			Impl:         stubImpl,
+			Profile:      stubProfile,
+			SHA256:       digestFor("zero-created-stub"),
+			CrateVersion: testTR03183Version,
+		},
+		Variants: []VariantInventory{{
+			Level:  "v1",
+			SHA256: digestFor("zero-created-v1"),
+		}},
+	}
+	zeroMeta := GeneratorMetadata{ToolName: toolName, Version: testTR03183Version}
+
+	before := time.Now().UTC().Truncate(time.Second)
+	cdxBytes, err := GenerateBinaryCycloneDX(artifact, zeroMeta)
+	require.NoError(t, err)
+	after := time.Now().UTC().Truncate(time.Second)
+
+	cat, err := ReadCycloneDX(cdxBytes)
+	require.NoError(t, err)
+	resolvedTS, err := time.Parse(time.RFC3339, cat.BOM.Metadata.Timestamp)
+	require.NoError(t, err)
+	assert.False(t, resolvedTS.IsZero())
+	assert.False(t, resolvedTS.Before(before), "resolved timestamp %v should not be before %v", resolvedTS, before)
+	assert.False(t, resolvedTS.After(after), "resolved timestamp %v should not be after %v", resolvedTS, after)
+
+	expectedSerial := binarySerialUUID(artifact.BinarySHA256, GeneratorMetadata{
+		ToolName: zeroMeta.ToolName,
+		Version:  zeroMeta.Version,
+		Created:  resolvedTS,
+	})
+	zeroTimeSerial := binarySerialUUID(artifact.BinarySHA256, zeroMeta)
+	assert.Equal(t, expectedSerial, cat.BOM.SerialNumber)
+	assert.NotEqual(t, zeroTimeSerial, cat.BOM.SerialNumber)
 }

@@ -27,7 +27,10 @@ SHA-256 pins:
 c72b0928f094c83e5c127784edb1ebca2af74a104fcacc007c332b23cbc788bd  spdx-3.0.1.context.jsonld
 ```
 
-SPDX's schema uses ECMAScript negative lookahead. The validator uses the pinned
-regexp2 engine with a one-second match bound, rather than rewriting the schema
-for Go's narrower regexp syntax. Schema acceptance is followed by separate
-reference, containment and independent archive/build-info inventory checks.
+SPDX's schema uses ECMAScript negative lookahead. The validator uses Go's
+linear-time RE2 engine for ASCII-RE2-equivalent patterns and falls back to the
+pinned `regexp2` engine (in ECMAScript mode, without `MatchTimeout` since
+documents are pre-bounded by `MaxDocumentBytes`), rather than rewriting the
+schema for Go's narrower regexp syntax. Schema acceptance is followed by
+separate reference, containment and independent archive/build-info inventory
+checks.

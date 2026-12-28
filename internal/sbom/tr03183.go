@@ -212,8 +212,10 @@ func validateTR03183Library(ref string, comp cdx.Component) error {
 	if !hasLicenses && strings.TrimSpace(props["microfat:license_status"]) == "" {
 		return fmt.Errorf("BSI TR-03183-2 requires license or explicit license_status for library %s", ref)
 	}
-	isLocalCrate := props["microfat:ecosystem"] == "cargo" && props["microfat:crate_source"] == "local"
-	if comp.Version != "" && !isLocalCrate && !strings.HasPrefix(comp.Name, ".") && !filepath.IsAbs(comp.Name) {
+	isNonCratesIOCargo := props["microfat:ecosystem"] == "cargo" &&
+		props["microfat:crate_source"] != "" &&
+		props["microfat:crate_source"] != "crates.io"
+	if comp.Version != "" && !isNonCratesIOCargo && !strings.HasPrefix(comp.Name, ".") && !filepath.IsAbs(comp.Name) {
 		if !strings.HasPrefix(comp.PackageURL, "pkg:golang/") && !strings.HasPrefix(comp.PackageURL, "pkg:cargo/") {
 			return fmt.Errorf("BSI TR-03183-2 requires pkg:golang or pkg:cargo PackageURL for library %s", ref)
 		}

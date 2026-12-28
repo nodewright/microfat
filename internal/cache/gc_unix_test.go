@@ -761,3 +761,116 @@ func TestGCRealFilesystemSecurityAndErrors(t *testing.T) {
 		assert.Equal(t, format.MountExecNoExec, probeMountExec(-1))
 	})
 }
+
+func topLevelDirUnderRoot(t *testing.T) string {
+	t.Helper()
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	trimmed := strings.TrimPrefix(filepath.Clean(wd), string(filepath.Separator))
+	if trimmed == "" {
+		return "/tmp"
+	}
+	first, _, _ := strings.Cut(trimmed, string(filepath.Separator))
+	return string(filepath.Separator) + first
+}
+
+func TestStatusAndGC_RootDotAndDotDotGuards(t *testing.T) {
+	assert.True(t, SupportsGC())
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Run("dot_from_root_rejected", func(t *testing.T) {
+		require.NoError(t, os.Chdir(string(filepath.Separator)))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		_, statusErr := Status(".")
+		require.ErrorIs(t, statusErr, format.ErrInsecureCacheDir)
+
+		_, gcErr := GC(GCOptions{CacheDir: ".", MaxAgeSet: true})
+		require.ErrorIs(t, gcErr, format.ErrInsecureCacheDir)
+
+		t.Setenv(format.EnvCacheDir, ".")
+		_, envErr := Status("")
+		require.ErrorIs(t, envErr, format.ErrInsecureCacheDir)
+
+		_, _, probeErr := probeCacheDirReadOnly(".")
+		require.ErrorIs(t, probeErr, format.ErrInsecureCacheDir)
+	})
+
+	t.Run("dotdot_from_top_level_dir_rejected", func(t *testing.T) {
+		topDir := topLevelDirUnderRoot(t)
+		require.NoError(t, os.Chdir(topDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		_, statusErr := Status("..")
+		require.ErrorIs(t, statusErr, format.ErrInsecureCacheDir)
+
+		_, gcErr := GC(GCOptions{CacheDir: "..", MaxAgeSet: true})
+		require.ErrorIs(t, gcErr, format.ErrInsecureCacheDir)
+
+		t.Setenv(format.EnvCacheDir, "..")
+		_, envErr := Status("")
+		require.ErrorIs(t, envErr, format.ErrInsecureCacheDir)
+
+		_, _, probeErr := probeCacheDirReadOnly("..")
+		require.ErrorIs(t, probeErr, format.ErrInsecureCacheDir)
+	})
+
+	t.Run("abs_failure_fails_closed_and_relative_xdg_resolved", func(t *testing.T) {
+		work := t.TempDir()
+		require.NoError(t, os.Chdir(work))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		t.Setenv(format.EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "rel-xdg")
+		cands := autoDiscoveryCacheCandidates()
+		require.NotEmpty(t, cands)
+		assert.Equal(t, filepath.Join(work, "rel-xdg", "microfat"), cands[0])
+
+		origAbs := gcAbsPathFunc
+		t.Cleanup(func() { gcAbsPathFunc = origAbs })
+		simErr := errors.New("simulated getwd failure")
+		gcAbsPathFunc = func(string) (string, error) { return "", simErr }
+
+		_, statusErr := Status("rel-dir")
+		require.ErrorIs(t, statusErr, format.ErrInsecureCacheDir)
+
+		t.Setenv(format.EnvCacheDir, "rel-env")
+		_, envErr := Status("")
+		require.ErrorIs(t, envErr, format.ErrInsecureCacheDir)
+
+		t.Setenv(format.EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "rel-xdg")
+		_, xdgErr := Status("")
+		require.ErrorIs(t, xdgErr, format.ErrInsecureCacheDir)
+
+		_, _, probeErr := probeCacheDirReadOnly("rel-probe")
+		require.ErrorIs(t, probeErr, format.ErrInsecureCacheDir)
+
+		// autoDiscoveryCacheCandidates skips unresolvable relative XDG_CACHE_HOME cleanly.
+		candsOnErr := autoDiscoveryCacheCandidates()
+		assert.NotContains(t, candsOnErr, filepath.Join(work, "rel-xdg", "microfat"))
+	})
+
+	t.Run("fstatat_parent_error_and_same_dev_ino_rejected", func(t *testing.T) {
+		dir := makePrivateCacheDir(t)
+
+		origFstatat := gcFstatatFunc
+		t.Cleanup(func() { gcFstatatFunc = origFstatat })
+
+		gcFstatatFunc = func(int, string, *unix.Stat_t, int) error {
+			return unix.EACCES
+		}
+		_, err := Status(dir)
+		require.ErrorIs(t, err, format.ErrInsecureCacheDir)
+
+		gcFstatatFunc = func(dirFD int, path string, stat *unix.Stat_t, _ int) error {
+			require.Equal(t, "..", path)
+			return unix.Fstat(dirFD, stat)
+		}
+		_, err = GC(GCOptions{CacheDir: dir, MaxAgeSet: true})
+		require.ErrorIs(t, err, format.ErrInsecureCacheDir)
+	})
+}

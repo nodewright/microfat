@@ -164,8 +164,8 @@ func validateMetadataFields(spec ReleaseSpec) error {
 
 func validatePrintableSafe(name, val string) error {
 	for _, r := range val {
-		if unicode.IsControl(r) || r == '\n' || r == '\r' || r == 0 {
-			return fmt.Errorf("%s contains control or newline characters", name)
+		if !unicode.IsPrint(r) {
+			return fmt.Errorf("%s contains non-printable or control characters", name)
 		}
 	}
 	if strings.ContainsAny(val, forbiddenMetaChars) {

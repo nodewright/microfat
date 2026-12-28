@@ -43,8 +43,13 @@ func GenerateAll(opts GenerateOptions) (*GenerateResult, error) {
 		return nil, fmt.Errorf("output directory must not be empty")
 	}
 
+	nixFlake, err := renderNixFlakeValidated(spec)
+	if err != nil {
+		return nil, err
+	}
+
 	files := map[string][]byte{
-		"nix/flake.nix":     renderNixFlakeValidated(spec),
+		"nix/flake.nix":     nixFlake,
 		"aur/PKGBUILD":      renderAURPKGBUILDValidated(spec),
 		"aur/.SRCINFO":      renderAURSRCINFOValidated(spec),
 		"rpm/microfat.spec": renderRPMSpecValidated(spec),

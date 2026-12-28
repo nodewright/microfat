@@ -3,6 +3,7 @@ package eval
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -116,6 +117,7 @@ func TestComputeTimingStatsAndOverrideEnv(t *testing.T) {
 		"MICROFAT_DRY_RUN=1",
 		"MICROFAT_EXEC_MODE=cache",
 		"MICROFAT_CACHE_DIR=/tmp/bad",
+		"MICROFAT_V3_WORKERS=4",
 		"MICROFAT_LOG=json",
 		"MICROFAT_DEBUG=1",
 	}
@@ -336,9 +338,21 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.NotEmpty(t, repBaseSkip.Startup[0].SkippedReason)
+	require.NotEmpty(t, repBaseSkip.Workload)
+	for _, row := range repBaseSkip.Workload {
+		if row.SkippedReason == "" {
+			assert.Nil(t, row.SpeedupVsBaseline)
+		}
+	}
+	baseSkipJSON, err := json.Marshal(repBaseSkip)
+	require.NoError(t, err)
+	assert.NotContains(t, string(baseSkipJSON), `"speedup_vs_baseline"`)
+
 	var skipBuf bytes.Buffer
 	require.NoError(t, RenderText(&skipBuf, repBaseSkip))
 	assert.Contains(t, skipBuf.String(), "skipped (requires amd64 v3 > host v1)")
+	assert.Contains(t, skipBuf.String(), "(baseline skipped, n=1)")
+	assert.NotContains(t, skipBuf.String(), "0.00x baseline")
 
 	// Runner error propagation.
 	failRunner := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
@@ -372,11 +386,17 @@ func TestRun_SkipExecAndValidationErrors(t *testing.T) {
 		_, err := Run(t.Context(), tc.opts)
 		require.ErrorIs(t, err, tc.want, tc.name)
 	}
+	zeroFile := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.WriteFile(zeroFile, nil, 0o755))
+
 	for _, tc := range []struct {
 		name string
 		opts Options
 		sub  string
 	}{
+		{"empty_variant_file", Options{
+			TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": zeroFile}, SkipExec: true,
+		}, "must be non-empty"},
 		{"bad_startup_runs", Options{
 			TargetArch: testArchAMD64, StubPath: stubPath, Variants: map[string]string{"v1": v1Path}, StartupRuns: MaxStartupRuns + 1,
 		}, "startup-runs"},
@@ -567,4 +587,60 @@ func TestRun_ZeroCompatibleAndBaselineSkippedAndCanceledCtx(t *testing.T) {
 
 	// RenderText propagates sticky write errors.
 	require.ErrorContains(t, RenderText(&failingWriter{failAt: 2}, baseSkipRep), "write failed")
+}
+
+func TestRun_ZeroMedianAndZeroRawBytesGuards(t *testing.T) {
+	t.Parallel()
+	stubPath, v1Path, v3Path, _ := writeEvalStubAndVariants(t)
+	hostV3 := microarch.Info{OS: testOSLinux, Arch: testArchAMD64, Level: "v3"}
+
+	zeroRunner := fakeRunner{fn: func(_ string, _ []string, _ []string) (time.Duration, error) {
+		return 0, nil
+	}}
+	rep, err := Run(t.Context(), Options{
+		TargetOS:          testOSLinux,
+		TargetArch:        testArchAMD64,
+		StubPath:          stubPath,
+		Variants:          map[string]string{"v1": v1Path, "v3": v3Path},
+		StartupRuns:       1,
+		BenchCmd:          binPlaceholder,
+		BenchRuns:         1,
+		SkipELFValidation: true,
+		HostInfo:          &hostV3,
+		Runner:            zeroRunner,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, rep.Workload)
+	for _, row := range rep.Workload {
+		assert.Nil(t, row.SpeedupVsBaseline)
+	}
+	var text bytes.Buffer
+	require.NoError(t, RenderText(&text, rep))
+	assert.Contains(t, text.String(), "(baseline skipped, n=1)")
+	assert.NotContains(t, text.String(), "0.00x baseline")
+
+	// Direct packEvalContainers guard when BaselineRawBytes and SumRawBytes are 0.
+	cfg, err := validateOptions(Options{
+		TargetOS:          testOSLinux,
+		TargetArch:        testArchAMD64,
+		StubPath:          stubPath,
+		Variants:          map[string]string{"v1": v1Path},
+		SkipELFValidation: true,
+		SkipExec:          true,
+		HostInfo:          &hostV3,
+	})
+	require.NoError(t, err)
+	zeroRep := &Report{}
+	_, err = packEvalContainers(t.Context(), t.TempDir(), Options{
+		StubPath:          stubPath,
+		SkipELFValidation: true,
+	}, cfg, zeroRep)
+	require.NoError(t, err)
+	require.NotEmpty(t, zeroRep.Containers)
+	for _, c := range zeroRep.Containers {
+		assert.Zero(t, c.RatioVsBaseline)
+		assert.Zero(t, c.RatioVsSumRaw)
+	}
+	_, err = json.Marshal(zeroRep)
+	require.NoError(t, err)
 }

@@ -4,7 +4,7 @@ use microfat_stub_core::cgroup::{
     compute_gomemlimit, DEFAULT_MEMORY_RATIO_BPS, DEFAULT_MIN_HEADROOM_BYTES,
     RATIO_BPS_DENOMINATOR, UNLIMITED_CGROUP_V1_THRESHOLD,
 };
-use microfat_stub_core::policy::page_aligned_retained_bytes;
+use microfat_stub_core::policy::page_aligned_retained_bytes_with_page_size;
 
 use crate::{LauncherHints, Status};
 
@@ -23,9 +23,35 @@ pub struct CgroupBudget {
     pub cpu_quota: Option<f64>,
 }
 
+#[cfg(unix)]
+fn runtime_page_size() -> u64 {
+    // SAFETY: `libc::sysconf(libc::_SC_PAGESIZE)` queries a process-wide integer
+    // configuration constant without dereferencing any pointers.
+    let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if ps > 0 {
+        let page = ps as u64;
+        if page.is_power_of_two() {
+            return page;
+        }
+    }
+    4096
+}
+
+#[cfg(not(unix))]
+fn runtime_page_size() -> u64 {
+    4096
+}
+
 impl CgroupBudget {
-    /// Extracts finite cgroup ceilings, retained `memfd` image bytes, and CPU quota from launcher hints.
+    /// Extracts finite cgroup ceilings, retained `memfd` image bytes (using the host page size),
+    /// and CPU quota from launcher hints.
     pub fn from_launcher(launcher: &LauncherHints) -> Self {
+        Self::from_launcher_with_page_size(launcher, runtime_page_size())
+    }
+
+    /// Extracts finite cgroup ceilings, retained `memfd` image bytes aligned to `page_size`,
+    /// and CPU quota from launcher hints.
+    pub fn from_launcher_with_page_size(launcher: &LauncherHints, page_size: u64) -> Self {
         let unlimited = UNLIMITED_CGROUP_V1_THRESHOLD;
         let finite = |field: &crate::Field<i64>| match (field.status, field.value) {
             (Status::Present, Some(v)) if v >= 0 && v < unlimited => Some(v as u64),
@@ -49,7 +75,9 @@ impl CgroupBudget {
                 .selected_size_bytes
                 .value
                 .filter(|&sz| sz > 0)
-                .map(|sz| page_aligned_retained_bytes(sz as u64, true) as u64),
+                .map(|sz| {
+                    page_aligned_retained_bytes_with_page_size(sz as u64, true, page_size) as u64
+                }),
             Some("cache") => Some(0),
             _ => None,
         };
@@ -154,12 +182,17 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
-    fn budget_from(entries: &[(&str, &str)]) -> CgroupBudget {
+    fn budget_from_page_size(entries: &[(&str, &str)], page_size: u64) -> CgroupBudget {
         let map: BTreeMap<String, String> = entries
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
-        read_from(|k| map.get(k).cloned()).cgroup_budget()
+        let snap = read_from(|k| map.get(k).cloned());
+        CgroupBudget::from_launcher_with_page_size(&snap.launcher, page_size)
+    }
+
+    fn budget_from(entries: &[(&str, &str)]) -> CgroupBudget {
+        budget_from_page_size(entries, 4096)
     }
 
     #[test]
@@ -247,5 +280,65 @@ mod tests {
             cpu_quota: Some(f64::NAN),
         };
         assert_eq!(bad_quota.recommended_worker_threads(4), 4);
+    }
+
+    #[test]
+    fn aligns_memfd_retained_bytes_across_4k_16k_and_64k_page_sizes() {
+        let entries = [
+            (ENV_DISPATCH_MODE, "memfd"),
+            (ENV_SELECTED_SIZE, "5000"),
+            (ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, "268435456"),
+        ];
+
+        let b_4k = budget_from_page_size(&entries, 4096);
+        assert_eq!(b_4k.retained_memfd_bytes, Some(8192));
+        assert_eq!(b_4k.available_memory_bytes(), Some(268_435_456 - 8192));
+
+        let b_16k = budget_from_page_size(&entries, 16_384);
+        assert_eq!(b_16k.retained_memfd_bytes, Some(16_384));
+        assert_eq!(b_16k.available_memory_bytes(), Some(268_435_456 - 16_384));
+
+        let b_64k = budget_from_page_size(&entries, 65_536);
+        assert_eq!(b_64k.retained_memfd_bytes, Some(65_536));
+        assert_eq!(b_64k.available_memory_bytes(), Some(268_435_456 - 65_536));
+
+        let b_exact_64k = budget_from_page_size(
+            &[
+                (ENV_DISPATCH_MODE, "memfd"),
+                (ENV_SELECTED_SIZE, "65536"),
+                (ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, "268435456"),
+            ],
+            65_536,
+        );
+        assert_eq!(b_exact_64k.retained_memfd_bytes, Some(65_536));
+
+        let b_two_pages_64k = budget_from_page_size(
+            &[
+                (ENV_DISPATCH_MODE, "memfd"),
+                (ENV_SELECTED_SIZE, "65537"),
+                (ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, "268435456"),
+            ],
+            65_536,
+        );
+        assert_eq!(b_two_pages_64k.retained_memfd_bytes, Some(131_072));
+
+        // Invalid page size falls back safely to 4096.
+        let b_bad = budget_from_page_size(&entries, 0);
+        assert_eq!(b_bad.retained_memfd_bytes, Some(8192));
+        let b_non_pow2 = budget_from_page_size(&entries, 12_288);
+        assert_eq!(b_non_pow2.retained_memfd_bytes, Some(8192));
+
+        // Host runtime page size delegates consistently.
+        let host_ps = runtime_page_size();
+        assert!(host_ps >= 4096 && host_ps.is_power_of_two());
+        let map: BTreeMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let host_budget = read_from(|k| map.get(k).cloned()).cgroup_budget();
+        assert_eq!(
+            host_budget.retained_memfd_bytes,
+            Some(page_aligned_retained_bytes_with_page_size(5000, true, host_ps) as u64)
+        );
     }
 }

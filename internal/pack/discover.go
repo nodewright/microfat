@@ -179,7 +179,7 @@ func statExistingPaths(paths []string) []os.FileInfo {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		if fi, err := os.Stat(filepath.Clean(p)); err == nil {
+		if fi, err := os.Lstat(filepath.Clean(p)); err == nil {
 			infos = append(infos, fi)
 		}
 	}
@@ -187,6 +187,10 @@ func statExistingPaths(paths []string) []os.FileInfo {
 }
 
 func (s *discoveryState) inspectCandidate(path string) error {
+	if lfi, lerr := os.Lstat(path); lerr == nil && s.isExcluded(lfi) {
+		s.skipped = append(s.skipped, path)
+		return nil
+	}
 	preStat, err := os.Stat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -200,11 +204,11 @@ func (s *discoveryState) inspectCandidate(path string) error {
 		return nil
 	}
 	if preStat.Size() > format.MaxPayloadSize {
-		isELF, peekErr := peekHasELFMagic(path)
+		isELF, isFat, peekErr := peekOversizedCandidate(path)
 		if peekErr != nil {
 			return fmt.Errorf("opening candidate %s: %w", path, peekErr)
 		}
-		if !isELF {
+		if !isELF || isFat {
 			s.skipped = append(s.skipped, path)
 			return nil
 		}
@@ -256,16 +260,30 @@ func (s *discoveryState) inspectCandidate(path string) error {
 	return nil
 }
 
-func peekHasELFMagic(path string) (bool, error) {
+func peekOversizedCandidate(path string) (isELF, isFat bool, err error) {
 	f, err := inputfile.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	defer func() { _ = f.Close() }()
-	return hasELFMagicReader(f)
+
+	st, err := f.Stat()
+	if err != nil {
+		return false, false, err
+	}
+	isELF, err = hasELFMagicReader(f)
+	if err != nil || !isELF {
+		return isELF, false, err
+	}
+	return true, format.IsFatBinary(f, st.Size()), nil
+}
+
+func peekHasELFMagic(path string) (bool, error) {
+	isELF, _, err := peekOversizedCandidate(path)
+	return isELF, err
 }
 
 func hasELFMagicReader(r io.Reader) (bool, error) {

@@ -120,7 +120,7 @@ Verified public badge entry: [OpenSSF Best Practices Project #18488 (`Passing`, 
 
 ### 8.2 Extended Scheduled Continuous Fuzzing (NIST SSDF PW.8)
 
-In addition to `2s`-per-target PR smoke checks in `ci.yml`, [`.github/workflows/fuzz-extended.yml`](../.github/workflows/fuzz-extended.yml) runs on a weekly schedule and via `workflow_dispatch` (with `inputs.fuzztime` validated strictly against `^[1-9][0-9]*(s|m)$` and capped at `180s` / `3m` per target, defaulting to `60s`) across every parser and boundary target in [`scripts/fuzz.sh`](../scripts/fuzz.sh). On any crash or failure, `internal/**/testdata/fuzz/**` is uploaded as a retained workflow artifact (`14` days) for triage and regression testing.
+In addition to `2s`-per-target PR smoke checks in `ci.yml`, [`.github/workflows/fuzz-extended.yml`](../.github/workflows/fuzz-extended.yml) runs on a weekly schedule and via `workflow_dispatch` (with `inputs.fuzztime` validated strictly against `^[1-9][0-9]*(s|m)$` and capped at `180s` / `3m` per target, defaulting to `60s`), sharded by package (`format`, `codec`, `cgroup`, `microarch`, `pack` with `fail-fast: false` and `FUZZ_PACKAGE`) across all 24 `internal/` parser and boundary targets in [`scripts/fuzz.sh`](../scripts/fuzz.sh). On any crash or failure, `internal/**/testdata/fuzz/**` is uploaded per shard (`fuzz-crash-corpus-<package>-<run_id>-<run_attempt>`) as a retained workflow artifact (`14` days) for triage and regression testing.
 
 ### 8.3 DISA STIG & Hardened Linux Host Compatibility Matrix
 

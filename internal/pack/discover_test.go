@@ -379,3 +379,82 @@ func TestDiscoverVariants_PermissionErrorsWhenNonRoot(t *testing.T) {
 		require.ErrorContains(t, err, "opening candidate")
 	})
 }
+
+func TestDiscoverVariants_SymlinkedExcludeAndOversizedFatBinary(t *testing.T) {
+	t.Parallel()
+	const amd64V1Mod = "build\tGOOS=linux\nbuild\tGOARCH=amd64\nbuild\tGOAMD64=v1\n"
+
+	t.Run("symlinked_exclude_does_not_exclude_target_variant", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		v1Path := filepath.Join(root, "app_v1")
+		require.NoError(t, os.WriteFile(v1Path, buildGoTierELF(t, elf.EM_X86_64, amd64V1Mod), 0o755))
+
+		outLink := filepath.Join(t.TempDir(), "app-link")
+		require.NoError(t, os.Symlink(v1Path, outLink))
+
+		res, err := DiscoverVariants(DiscoverOptions{
+			Dir:          root,
+			TargetArch:   testArchAMD64,
+			ExcludePaths: []string{outLink},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"v1": v1Path}, res.Variants)
+	})
+
+	t.Run("symlinked_exclude_inside_variant_dir_skips_symlink_only", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		v1Path := filepath.Join(root, "app_v1")
+		require.NoError(t, os.WriteFile(v1Path, buildGoTierELF(t, elf.EM_X86_64, amd64V1Mod), 0o755))
+
+		// (a) Excluded symlink inside variant dir pointing to another variant in variant dir.
+		internalOut := filepath.Join(root, "app_out_internal")
+		require.NoError(t, os.Symlink(v1Path, internalOut))
+
+		// (b) Excluded symlink inside variant dir pointing to an external ELF variant outside variant dir.
+		extDir := t.TempDir()
+		extV3Path := filepath.Join(extDir, "ext_v3")
+		v3Mod := "build\tGOOS=linux\nbuild\tGOARCH=amd64\nbuild\tGOAMD64=v3\n"
+		require.NoError(t, os.WriteFile(extV3Path, buildGoTierELF(t, elf.EM_X86_64, v3Mod), 0o755))
+		externalOut := filepath.Join(root, "app_out_external")
+		require.NoError(t, os.Symlink(extV3Path, externalOut))
+
+		res, err := DiscoverVariants(DiscoverOptions{
+			Dir:          root,
+			TargetArch:   testArchAMD64,
+			ExcludePaths: []string{internalOut, externalOut},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"v1": v1Path}, res.Variants)
+		assert.Contains(t, res.Skipped, internalOut)
+		assert.Contains(t, res.Skipped, externalOut)
+	})
+
+	t.Run("oversized_fat_binary_is_skipped_cleanly", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		v1Path := filepath.Join(root, "app_v1")
+		require.NoError(t, os.WriteFile(v1Path, buildGoTierELF(t, elf.EM_X86_64, amd64V1Mod), 0o755))
+
+		// Create a sparse >MaxPayloadSize file with ELF magic at offset 0 and microfat trailer magic at EOF.
+		oversizedFat := filepath.Join(root, "oversized-fat")
+		f, err := os.OpenFile(oversizedFat, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o755)
+		require.NoError(t, err)
+		_, err = f.Write([]byte(elf.ELFMAG))
+		require.NoError(t, err)
+		totalSize := int64(format.MaxPayloadSize) + int64(format.TrailerSize)
+		require.NoError(t, f.Truncate(totalSize))
+		_, err = f.WriteAt([]byte(format.MagicString), totalSize-format.MagicLen)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		res, err := DiscoverVariants(DiscoverOptions{
+			Dir:        root,
+			TargetArch: testArchAMD64,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"v1": v1Path}, res.Variants)
+		assert.Contains(t, res.Skipped, oversizedFat)
+	})
+}

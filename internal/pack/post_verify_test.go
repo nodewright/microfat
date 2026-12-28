@@ -7,6 +7,7 @@ import (
 
 	"github.com/nodewright/microfat/internal/codec"
 	"github.com/nodewright/microfat/internal/format"
+	"github.com/nodewright/microfat/internal/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -248,5 +249,123 @@ func TestV3StreamPackerVerifyOutput_PassAndAtomicDriftFailure(t *testing.T) {
 		entries, dirErr := os.ReadDir(outDir)
 		require.NoError(t, dirErr)
 		assert.Len(t, entries, 1)
+	})
+}
+
+func TestVerifyStagedArtifact_MetadataErrorsAndAsymmetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("corrupt_rust_deps_and_fdo_metadata_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "rust-stub")
+		require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+		badDepPath := filepath.Join(work, "bad-dep")
+		require.NoError(t, os.WriteFile(badDepPath, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{
+			depV0Raw: []byte("not-zlib"),
+		}), 0o755))
+
+		badFDOPath := filepath.Join(work, "bad-fdo")
+		require.NoError(t, os.WriteFile(badFDOPath, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{
+			fdoInSection: []byte("{bad-json"),
+		}), 0o755))
+
+		for _, tc := range []struct {
+			name    string
+			varPath string
+			wantMsg string
+		}{
+			{name: "rust_deps_error", varPath: badDepPath, wantMsg: "unreadable Rust dependency metadata"},
+			{name: "fdo_package_error", varPath: badFDOPath, wantMsg: "unreadable FDO packaging metadata"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				outDir := t.TempDir()
+				outPath := filepath.Join(outDir, "app")
+				sentinel := []byte("keep-release")
+				require.NoError(t, os.WriteFile(outPath, sentinel, 0o755))
+
+				var gotReport *PostPackVerifyReport
+				opts := DefaultOptions()
+				opts.StubPath = stubPath
+				opts.OutputPath = outPath
+				opts.TargetOS = testOSLinux
+				opts.TargetArch = testArchAMD64
+				opts.Compression = codec.AlgorithmNone
+				opts.SkipELFValidation = true
+				opts.VerifyOutput = true
+				opts.VerifyReportCallback = func(rep *PostPackVerifyReport) { gotReport = rep }
+				opts.Variants = map[string]string{"v1": tc.varPath}
+
+				_, err := Pack(opts)
+				require.ErrorIs(t, err, ErrPostPackVerificationFailed)
+				assert.ErrorContains(t, err, tc.wantMsg)
+				require.NotNil(t, gotReport)
+
+				after, readErr := os.ReadFile(outPath)
+				require.NoError(t, readErr)
+				assert.Equal(t, sentinel, after)
+			})
+		}
+	})
+
+	t.Run("asymmetric_go_buildinfo_and_rust_deps_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		work := t.TempDir()
+		stubPath := filepath.Join(work, "rust-stub")
+		require.NoError(t, os.WriteFile(stubPath, buildSyntheticRustStubELF(t, "minimal"), 0o755))
+
+		goVarPath, _ := testutil.WriteTinyGoBinary(t, work, "tiny-go-elf")
+		rustVarPath := filepath.Join(work, "rust-var")
+		require.NoError(t, os.WriteFile(rustVarPath, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{
+			depV0Raw: zlibCompress(t, []byte(`{"packages":[{"name":"app","version":"1.0.0","root":true}]}`)),
+		}), 0o755))
+		plainVarPath := filepath.Join(work, "plain-var")
+		require.NoError(t, os.WriteFile(plainVarPath, buildSyntheticRustVariantELF(t, syntheticRustELFOpts{}), 0o755))
+
+		for _, tc := range []struct {
+			name    string
+			v1      string
+			v3      string
+			wantMsg string
+		}{
+			{
+				name:    "asymmetric_go_buildinfo",
+				v1:      goVarPath,
+				v3:      plainVarPath,
+				wantMsg: "asymmetric Go buildinfo across variants",
+			},
+			{
+				name:    "asymmetric_rust_deps",
+				v1:      rustVarPath,
+				v3:      plainVarPath,
+				wantMsg: "asymmetric Rust dependency metadata across variants",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				outDir := t.TempDir()
+				outPath := filepath.Join(outDir, "app")
+				var gotReport *PostPackVerifyReport
+				opts := DefaultOptions()
+				opts.StubPath = stubPath
+				opts.OutputPath = outPath
+				opts.TargetOS = testOSLinux
+				opts.TargetArch = testArchAMD64
+				opts.Compression = codec.AlgorithmNone
+				opts.SkipELFValidation = true
+				opts.VerifyOutput = true
+				opts.VerifyReportCallback = func(rep *PostPackVerifyReport) { gotReport = rep }
+				opts.Variants = map[string]string{"v1": tc.v1, "v3": tc.v3}
+
+				_, err := Pack(opts)
+				require.ErrorIs(t, err, ErrPostPackVerificationFailed)
+				assert.ErrorContains(t, err, tc.wantMsg)
+				require.NotNil(t, gotReport)
+				_, statErr := os.Stat(outPath)
+				assert.ErrorIs(t, statErr, os.ErrNotExist)
+			})
+		}
 	})
 }

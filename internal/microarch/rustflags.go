@@ -36,15 +36,32 @@ var arm64RustFeatureSpecs = []arm64RustFeatureSpec{
 	{rustName: "dit", tier: ARM64v8_5},
 	{rustName: "i8mm", tier: ARM64v8_6},
 	{rustName: "bf16", tier: ARM64v8_6},
-	{rustName: "wfxt", tier: ARM64v8_7},
-	{rustName: "mops", tier: ARM64v8_8},
-	{rustName: "hbc", tier: ARM64v8_8},
-	{rustName: "gcs", tier: ARM64v8_9},
-	{rustName: "the", tier: ARM64v8_9},
 	{rustName: "sve", tier: ARM64v9_0},
 	{rustName: "sve2", tier: ARM64v9_2},
-	{rustName: "sme", tier: ARM64v9_3},
-	{rustName: "sme2", tier: ARM64v9_5},
+}
+
+type arm64UnstableTierSpec struct {
+	unstableFeatures string
+	fallbackTier     string
+}
+
+// arm64UnstableRustTiers lists ARM64 tiers whose canonical rustc target-feature tokens are
+// unstable under rust-lang/rust#162235 (wfxt, mops, hbc, sme, sme2) or unrecognized in rustc (gcs, the).
+var arm64UnstableRustTiers = map[string]arm64UnstableTierSpec{
+	ARM64v8_7: {unstableFeatures: "+wfxt", fallbackTier: ARM64v8_6},
+	ARM64v8_8: {unstableFeatures: "+wfxt,+mops,+hbc", fallbackTier: ARM64v8_6},
+	ARM64v8_9: {unstableFeatures: "+wfxt,+mops,+hbc (plus unsupported gcs/the)", fallbackTier: ARM64v8_6},
+	ARM64v9_3: {unstableFeatures: "+sme", fallbackTier: ARM64v9_2},
+	ARM64v9_4: {unstableFeatures: "+sme", fallbackTier: ARM64v9_2},
+	ARM64v9_5: {unstableFeatures: "+sme,+sme2", fallbackTier: ARM64v9_2},
+}
+
+var arm64UnstableRustFeatures = map[string]string{
+	"wfxt": ARM64v8_7,
+	"mops": ARM64v8_8,
+	"hbc":  ARM64v8_8,
+	"sme":  ARM64v9_3,
+	"sme2": ARM64v9_5,
 }
 
 var arm64MicroarchToRustFeature = func() map[string]string {
@@ -62,9 +79,7 @@ var arm64MicroarchToRustFeature = func() map[string]string {
 }()
 
 var arm64ISAFeatureTiers = func() map[string]string {
-	presets := map[string]string{
-		"v8a": ARM64v8_0,
-	}
+	presets := make(map[string]string, len(arm64RustFeatureSpecs))
 	for _, spec := range arm64RustFeatureSpecs {
 		presets[spec.rustName] = spec.tier
 	}
@@ -80,7 +95,6 @@ var amd64CanonicalTargetCPUs = map[string]string{
 
 var amd64AllowedTargetCPUs = map[string]string{
 	"x86-64":    AMD64v1,
-	"x86-64-v1": AMD64v1,
 	"x86-64-v2": AMD64v2,
 	"x86-64-v3": AMD64v3,
 	"x86-64-v4": AMD64v4,
@@ -143,14 +157,11 @@ var amd64ISAFeatureTiers = map[string]string{
 	"sse2":       AMD64v1,
 	"fxsr":       AMD64v1,
 	"x87":        AMD64v1,
-	"cmov":       AMD64v1,
-	"cx8":        AMD64v1,
 	"sse3":       AMD64v2,
 	"ssse3":      AMD64v2,
 	"sse4.1":     AMD64v2,
 	"sse4.2":     AMD64v2,
 	"popcnt":     AMD64v2,
-	"cx16":       AMD64v2,
 	"cmpxchg16b": AMD64v2,
 	"lahfsahf":   AMD64v2,
 	"avx":        AMD64v3,
@@ -161,7 +172,6 @@ var amd64ISAFeatureTiers = map[string]string{
 	"f16c":       AMD64v3,
 	"lzcnt":      AMD64v3,
 	"movbe":      AMD64v3,
-	"osxsave":    AMD64v3,
 	"xsave":      AMD64v3,
 	"avx512f":    AMD64v4,
 	"avx512bw":   AMD64v4,
@@ -178,12 +188,16 @@ var amd64RejectedCryptoFeatures = map[string]struct{}{
 
 // ARM64RustTargetFeatures derives the canonical rustc target-feature tokens (prefixed with "+")
 // for an ARM64 microarchitecture tier from the arm64LevelRequirements DAG without enabling
-// optional non-DAG crypto or security extensions.
+// optional non-DAG crypto or security extensions. Tiers whose canonical features are unstable
+// under rust-lang/rust#162235 fail closed.
 func ARM64RustTargetFeatures(tier string) ([]string, error) {
 	if Rank(ArchARM64, tier) < 0 {
 		return nil, fmt.Errorf("unsupported arm64 microarchitecture tier %q", tier)
 	}
 	normTier := Normalize(tier)
+	if err := checkARM64RustTierSupport(normTier); err != nil {
+		return nil, err
+	}
 
 	required := make(map[string]bool)
 	if !collectARM64Requirements(normTier, required) {
@@ -283,7 +297,24 @@ func validateArchAndTier(arch, tier string) (string, string, error) {
 	if Rank(canonArch, tier) < 0 {
 		return "", "", fmt.Errorf("invalid microarchitecture tier %q for architecture %s", tier, canonArch)
 	}
-	return canonArch, Normalize(tier), nil
+	normTier := Normalize(tier)
+	if canonArch == ArchARM64 {
+		if err := checkARM64RustTierSupport(normTier); err != nil {
+			return "", "", err
+		}
+	}
+	return canonArch, normTier, nil
+}
+
+func checkARM64RustTierSupport(normTier string) error {
+	if spec, unstable := arm64UnstableRustTiers[normTier]; unstable {
+		return fmt.Errorf(
+			"arm64 tier %s cannot use canonical rustc target-feature flags because %s "+
+				"are unstable/unsupported under rust-lang/rust#162235; target %s or lower",
+			normTier, spec.unstableFeatures, spec.fallbackTier,
+		)
+	}
+	return nil
 }
 
 func validateCodegenOption(canonArch, tier, codegenArg string) error {
@@ -368,6 +399,9 @@ func validatePositiveISAFeature(canonArch, tier, feat string) error {
 	case ArchARM64:
 		if _, rejected := arm64RejectedNonDAGFeatures[feat]; rejected {
 			return fmt.Errorf("arm64 target-feature +%s is an optional non-DAG extension outside tier %s", feat, tier)
+		}
+		if reqTier, unstable := arm64UnstableRustFeatures[feat]; unstable {
+			return fmt.Errorf("arm64 target-feature +%s (tier %s) is unstable under rust-lang/rust#162235", feat, reqTier)
 		}
 		featTier, known := arm64ISAFeatureTiers[feat]
 		if !known {

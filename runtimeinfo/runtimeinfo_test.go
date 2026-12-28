@@ -1,6 +1,7 @@
 package runtimeinfo
 
 import (
+	"encoding/json"
 	"math"
 	"os/exec"
 	"runtime/metrics"
@@ -99,6 +100,7 @@ func TestConfiguredContract(t *testing.T) {
 		"MICROFAT_CPU_POLICY": "native", "MICROFAT_GC_PROFILE": "batch_etl",
 		testExecModeKey: "auto", "MICROFAT_AUTOTUNE": "false", "MICROFAT_DRY_RUN": "1",
 		"MICROFAT_MEM_RATIO": "0.85", "MICROFAT_LIVE_HEAP_ESTIMATE": "150MiB",
+		"MICROFAT_EXPORT_META": "0",
 	}
 	want := ConfiguredEnvironment{
 		GOMEMLIMIT:       presentField("512MiB", "512MiB", "GOMEMLIMIT"),
@@ -111,8 +113,16 @@ func TestConfiguredContract(t *testing.T) {
 		DryRun:           presentField("1", "1", "MICROFAT_DRY_RUN"),
 		MemoryRatio:      presentField("0.85", "0.85", "MICROFAT_MEM_RATIO"),
 		LiveHeapEstimate: presentField("150MiB", "150MiB", "MICROFAT_LIVE_HEAP_ESTIMATE"),
+		ExportMeta:       presentField("0", "0", "MICROFAT_EXPORT_META"),
 	}
-	require.Equal(t, want, readConfigured(lookupMap(values)))
+	got := readConfigured(lookupMap(values))
+	require.Equal(t, want, got)
+
+	encoded, err := json.Marshal(got)
+	require.NoError(t, err)
+	var decoded map[string]Field[string]
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	assert.Equal(t, presentField("0", "0", "MICROFAT_EXPORT_META"), decoded["export_meta"])
 }
 
 func TestMissingAndOpaqueFields(t *testing.T) {
@@ -140,6 +150,7 @@ func TestMissingAndOpaqueFields(t *testing.T) {
 	assert.Empty(t, configured.GOMEMLIMIT.Value)
 	assert.Equal(t, "future-setting", configured.CPUPolicy.Value)
 	assert.Equal(t, StatusMissing, configured.GOGC.Status)
+	assert.Equal(t, StatusMissing, configured.ExportMeta.Status)
 	launcher := readLauncher(lookupMap(nil))
 	assert.Equal(t, StatusMissing, launcher.SelectedVariant.Status)
 	assert.Equal(t, StatusMissing, launcher.HostArch.Status)
