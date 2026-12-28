@@ -104,6 +104,18 @@ func TestOpenAndValidateCacheDirFD_RootDotAndDotDotGuards(t *testing.T) {
 		require.Equal(t, filepath.Join(work, "rel-xdg", "microfat"), resolved)
 	})
 
+	t.Run("relative_xdg_cache_home_abs_to_root_rejected", func(t *testing.T) {
+		origAbs := absCacheDirFunc
+		t.Cleanup(func() { absCacheDirFunc = origAbs })
+		absCacheDirFunc = func(string) (string, error) { return string(filepath.Separator), nil }
+
+		t.Setenv(EnvCacheDir, "")
+		t.Setenv("XDG_CACHE_HOME", "rel-xdg")
+
+		_, _, xdgErr := ResolveCacheDirFD("")
+		require.ErrorIs(t, xdgErr, ErrInsecureCacheDir)
+	})
+
 	t.Run("fstatat_parent_error_and_same_dev_ino_rejected", func(t *testing.T) {
 		validDir := filepath.Join(t.TempDir(), "cache")
 		require.NoError(t, os.MkdirAll(validDir, PrivateCacheDirMode))
