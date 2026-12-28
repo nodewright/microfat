@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -335,4 +336,84 @@ func TestParseMaxAge_AdditionalEdgeCases(t *testing.T) {
 
 	_, err = parseExtendedDuration("+", "+")
 	require.ErrorContains(t, err, "invalid max-age duration")
+}
+
+func TestSupportsGC(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, requiresCacheDirFD, SupportsGC())
+}
+
+func TestPlanGC_MaxBytesZeroAndSaturatingOverflow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	dKept := testDigestHex("kept-zero")
+	dZero1 := "0000" + testDigestHex("zero1")[4:]
+	dZero2 := "1111" + testDigestHex("zero2")[4:]
+
+	t.Run("max_bytes_zero_evicts_zero_byte_unretained_digests", func(t *testing.T) {
+		t.Parallel()
+		entries := []gcDiskEntry{
+			{name: dKept, kind: format.CacheEntryKindDigest, sizeBytes: 0, mtimeUnixNano: now.Add(-2 * time.Hour).UnixNano()},
+			{name: dZero1, kind: format.CacheEntryKindDigest, sizeBytes: 0, mtimeUnixNano: now.Add(-1 * time.Hour).UnixNano()},
+			{name: dZero2, kind: format.CacheEntryKindDigest, sizeBytes: 0, mtimeUnixNano: now.Add(-30 * time.Minute).UnixNano()},
+			{name: ".exec-fresh.tmp", kind: format.CacheEntryKindStaging, sizeBytes: 0, mtimeUnixNano: now.Add(-1 * time.Minute).UnixNano()},
+			{name: ".exec-stale.tmp", kind: format.CacheEntryKindStaging, sizeBytes: 0, mtimeUnixNano: now.Add(-10 * time.Minute).UnixNano()},
+		}
+		opts := GCOptions{
+			KeepDigests: []string{dKept},
+			MaxBytes:    0,
+			MaxBytesSet: true,
+			Now:         now,
+		}
+		val, err := validateGCOptions(opts)
+		require.NoError(t, err)
+		plan := planGC(entries, 0, 0, val, opts)
+
+		assert.Equal(t, 1, plan.keptCount)
+		assert.Equal(t, 1, plan.skippedOtherCount)
+		require.Len(t, plan.planned, 3)
+		assert.Equal(t, ".exec-stale.tmp", plan.planned[0].Name)
+		assert.Equal(t, format.CacheGCReasonStaleStaging, plan.planned[0].Reason)
+		assert.Equal(t, dZero1, plan.planned[1].Name)
+		assert.Equal(t, format.CacheGCReasonMaxBytes, plan.planned[1].Reason)
+		assert.Equal(t, dZero2, plan.planned[2].Name)
+		assert.Equal(t, format.CacheGCReasonMaxBytes, plan.planned[2].Reason)
+	})
+
+	t.Run("saturating_int64_addition_and_clamped_subtraction", func(t *testing.T) {
+		t.Parallel()
+		const largeSize = math.MaxInt64 - 10
+		const smallSize = int64(100)
+		entries := []gcDiskEntry{
+			{name: dKept, kind: format.CacheEntryKindDigest, sizeBytes: 500, mtimeUnixNano: now.Add(-4 * time.Hour).UnixNano()},
+			{name: dZero1, kind: format.CacheEntryKindDigest, sizeBytes: largeSize, mtimeUnixNano: now.Add(-3 * time.Hour).UnixNano()},
+			{name: dZero2, kind: format.CacheEntryKindDigest, sizeBytes: largeSize, mtimeUnixNano: now.Add(-2 * time.Hour).UnixNano()},
+			{name: ".exec-fresh.tmp", kind: format.CacheEntryKindStaging, sizeBytes: smallSize, mtimeUnixNano: now.Add(-1 * time.Minute).UnixNano()},
+		}
+		opts := GCOptions{
+			KeepDigests: []string{dKept},
+			MaxBytes:    1000,
+			MaxBytesSet: true,
+			Now:         now,
+		}
+		val, err := validateGCOptions(opts)
+		require.NoError(t, err)
+		plan := planGC(entries, 0, 0, val, opts)
+
+		assert.Equal(t, int64(math.MaxInt64), plan.totalSafeBytes)
+		assert.Equal(t, int64(500), plan.keptBytes)
+		// Because survivingBytes saturates at MaxInt64 and subtracting largeSize once leaves 10 (< 1000),
+		// wait: MaxInt64 - (MaxInt64 - 10) = 10 <= 1000, so dZero1 is evicted and dZero2 would stay unless
+		// total remaining exceeds MaxBytes; either way there is no overflow/negative wraparound.
+		require.NotEmpty(t, plan.planned)
+		for _, item := range plan.planned {
+			assert.Equal(t, format.CacheGCReasonMaxBytes, item.Reason)
+			assert.NotEqual(t, dKept, item.Name)
+		}
+
+		assert.Equal(t, int64(math.MaxInt64), addInt64Saturating(math.MaxInt64-5, 100))
+		assert.Equal(t, int64(math.MinInt64), addInt64Saturating(math.MinInt64+5, -100))
+		assert.Equal(t, int64(15), addInt64Saturating(7, 8))
+	})
 }

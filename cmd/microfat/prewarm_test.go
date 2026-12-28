@@ -104,6 +104,21 @@ func TestCLIPrewarmPlanningAndAdmission(t *testing.T) {
 	require.ErrorContains(t, err, "none of the others")
 	_, err = execute("--plan", "--max-payload-bytes="+strconv.FormatUint(math.MaxUint64, 10))
 	require.NoError(t, err)
+
+	for _, blank := range []string{"", " ", "  ", "\t\n "} {
+		t.Run("rejects_blank_cache_dir_"+strconv.QuoteToASCII(blank), func(t *testing.T) {
+			t.Parallel()
+			for _, extra := range [][]string{{}, {"--plan"}, {"--verify"}, {"--prune"}} {
+				cmd := newPrewarmCmd()
+				cmd.SilenceErrors, cmd.SilenceUsage = true, true
+				cmd.SetOut(io.Discard)
+				cmd.SetErr(io.Discard)
+				cmd.SetArgs(append([]string{source, flagCacheDir, blank}, extra...))
+				err := cmd.Execute()
+				require.ErrorContains(t, err, "flag --cache-dir cannot be empty")
+			}
+		})
+	}
 }
 
 type prewarmErrorWriter struct{}
@@ -124,6 +139,15 @@ func TestPrintPrewarmPlan(t *testing.T) {
 	}
 	require.ErrorIs(t, printPrewarmPlan(prewarmErrorWriter{}, idx, plan, true), io.ErrClosedPipe)
 	require.ErrorIs(t, printPrewarmPlan(prewarmErrorWriter{}, idx, plan, false), io.ErrClosedPipe)
+
+	var bufferedOut bytes.Buffer
+	badIdx := &format.Index{AppName: "bad-\xff\xfe", TargetOS: testOSLinux, TargetArch: testArchAMD64}
+	badPlan := &pack.PrewarmPlan{Entries: []pack.PrewarmPlanEntry{{
+		Level: "v1", CacheStatus: cache.ObservationMissing, CachePath: "/tmp/cache-\xff\xfe", CanPrewarm: true,
+	}}}
+	err := printPrewarmPlan(&bufferedOut, badIdx, badPlan, true)
+	require.ErrorContains(t, err, "encoding prewarm plan json")
+	assert.Empty(t, bufferedOut.String(), "buffered plan JSON must emit nothing on encode error")
 }
 
 func TestCLIPrewarmDuplicateDigestAndVerify(t *testing.T) {
@@ -341,6 +365,32 @@ func TestCLIPrewarmPrune(t *testing.T) {
 
 		_, err = pack.PrewarmBinaryAtFDWithIndex(f, idx, nil, -1, "   ", pack.PrewarmOptions{})
 		require.ErrorIs(t, err, format.ErrCacheWrite)
+	})
+
+	t.Run("rejects_prune_before_materializing_when_gc_unsupported", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		payload := []byte("unsupported-gc-prewarm")
+		source, idx := makeCacheTestFatBinary(t, dir, "unsupported-gc.fat", format.FormatVersion2, map[string][]byte{
+			"v1": payload,
+		})
+		f, err := os.Open(source)
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+
+		uncreatedCache := filepath.Join(dir, "uncreated-cache")
+		var out bytes.Buffer
+		opts := &prewarmCommandOptions{
+			allVariants: true,
+			cacheDir:    uncreatedCache,
+			prune:       true,
+			supportsGC:  func() bool { return false },
+		}
+		err = opts.runMaterialize(&out, source, f, idx, idx.VariantLevels(), pack.PrewarmOptions{})
+		require.ErrorIs(t, err, cache.ErrUnsupportedPlatform)
+		require.ErrorContains(t, err, "prune:")
+		assert.NoDirExists(t, uncreatedCache, "cache directory must not be created when GC is unsupported")
+		assert.Empty(t, out.String())
 	})
 }
 

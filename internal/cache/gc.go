@@ -290,6 +290,16 @@ type gcPlan struct {
 	totalSafeBytes     int64
 }
 
+func addInt64Saturating(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 func planGC(
 	entries []gcDiskEntry,
 	untrackedCount int,
@@ -307,20 +317,20 @@ func planGC(
 	var totalSafeBytes int64
 
 	for _, e := range entries {
-		totalSafeBytes += e.sizeBytes
+		totalSafeBytes = addInt64Saturating(totalSafeBytes, e.sizeBytes)
 		age := validated.now.Sub(time.Unix(0, e.mtimeUnixNano))
 		if e.kind == format.CacheEntryKindStaging {
 			if age >= StaleStagingGrace || (opts.MaxAgeSet && (opts.MaxAge == 0 || age >= opts.MaxAge)) {
 				staleStaging = append(staleStaging, e)
 			} else {
 				freshStagingCount++
-				freshStagingBytes += e.sizeBytes
+				freshStagingBytes = addInt64Saturating(freshStagingBytes, e.sizeBytes)
 			}
 			continue
 		}
 		if _, keep := validated.keepSet[e.name]; keep {
 			keptCount++
-			keptBytes += e.sizeBytes
+			keptBytes = addInt64Saturating(keptBytes, e.sizeBytes)
 		} else {
 			nonKeptDigests = append(nonKeptDigests, e)
 		}
@@ -355,9 +365,9 @@ func planGC(
 	}
 
 	if opts.MaxBytesSet && len(nonKeptDigests) > 0 {
-		survivingBytes := keptBytes + freshStagingBytes
+		survivingBytes := addInt64Saturating(keptBytes, freshStagingBytes)
 		for _, e := range nonKeptDigests {
-			survivingBytes += e.sizeBytes
+			survivingBytes = addInt64Saturating(survivingBytes, e.sizeBytes)
 		}
 		slices.SortFunc(nonKeptDigests, func(a, b gcDiskEntry) int {
 			if c := cmp.Compare(a.mtimeUnixNano, b.mtimeUnixNano); c != 0 {
@@ -365,10 +375,10 @@ func planGC(
 			}
 			return strings.Compare(a.name, b.name)
 		})
-		for i := 0; i < len(nonKeptDigests) && survivingBytes > opts.MaxBytes; i++ {
+		for i := 0; i < len(nonKeptDigests) && (opts.MaxBytes == 0 || survivingBytes > opts.MaxBytes); i++ {
 			e := nonKeptDigests[i]
 			planned = appendGCEntry(planned, e, format.CacheGCReasonMaxBytes)
-			survivingBytes -= e.sizeBytes
+			survivingBytes = max(survivingBytes-e.sizeBytes, 0)
 		}
 	}
 
