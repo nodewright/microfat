@@ -110,15 +110,15 @@ type StartupReport struct {
 
 // WorkloadReport captures throughput and latency summary for a user-supplied --bench-cmd.
 type WorkloadReport struct {
-	Target            string  `json:"target"`
-	Mode              string  `json:"mode"`
-	Runs              int     `json:"runs"`
-	MedianMs          float64 `json:"median_ms"`
-	MinMs             float64 `json:"min_ms"`
-	MaxMs             float64 `json:"max_ms"`
-	RunsPerSec        float64 `json:"runs_per_sec"`
-	SpeedupVsBaseline float64 `json:"speedup_vs_baseline"`
-	SkippedReason     string  `json:"skipped_reason,omitempty"`
+	Target            string   `json:"target"`
+	Mode              string   `json:"mode"`
+	Runs              int      `json:"runs"`
+	MedianMs          float64  `json:"median_ms"`
+	MinMs             float64  `json:"min_ms"`
+	MaxMs             float64  `json:"max_ms"`
+	RunsPerSec        float64  `json:"runs_per_sec"`
+	SpeedupVsBaseline *float64 `json:"speedup_vs_baseline,omitempty"`
+	SkippedReason     string   `json:"skipped_reason,omitempty"`
 }
 
 // SummaryReport provides headline ROI recommendations derived from the evaluation.
@@ -323,6 +323,9 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		if statErr != nil {
 			return nil, fmt.Errorf("stat variant %s: %w", lvl, statErr)
 		}
+		if fi.Size() <= 0 {
+			return nil, fmt.Errorf("variant %s (%s) must be non-empty", lvl, cfg.variants[lvl])
+		}
 		compat := isHostCompatible(cfg.host, cfg.targetOS, cfg.targetArch, lvl)
 		skipped := ""
 		if !compat {
@@ -453,14 +456,21 @@ func packEvalContainers(
 			v2Size = fi.Size()
 		}
 		diag := idx.Diagnostics()
+		var ratioVsBaseline, ratioVsSumRaw float64
+		if rep.BaselineRawBytes > 0 {
+			ratioVsBaseline = float64(fi.Size()) / float64(rep.BaselineRawBytes)
+		}
+		if rep.SumRawBytes > 0 {
+			ratioVsSumRaw = float64(fi.Size()) / float64(rep.SumRawBytes)
+		}
 		cr := ContainerReport{
 			ID:                 spec.id,
 			Label:              spec.label,
 			FormatVersion:      spec.ver,
 			PruneRedundant:     spec.prune,
 			SizeBytes:          fi.Size(),
-			RatioVsBaseline:    float64(fi.Size()) / float64(rep.BaselineRawBytes),
-			RatioVsSumRaw:      float64(fi.Size()) / float64(rep.SumRawBytes),
+			RatioVsBaseline:    ratioVsBaseline,
+			RatioVsSumRaw:      ratioVsSumRaw,
 			DeltaVsV2Bytes:     fi.Size() - v2Size,
 			UniqueBlocks:       diag.UniqueBlockCount,
 			TotalBlocks:        diag.TotalBlockCount,
@@ -687,7 +697,7 @@ func measureWorkloadSuite(
 	if baseMedianMs > 0 {
 		for i := range rep.Workload {
 			if rep.Workload[i].MedianMs > 0 && rep.Workload[i].SkippedReason == "" {
-				rep.Workload[i].SpeedupVsBaseline = baseMedianMs / rep.Workload[i].MedianMs
+				rep.Workload[i].SpeedupVsBaseline = floatPtr(baseMedianMs / rep.Workload[i].MedianMs)
 			}
 		}
 	}
@@ -759,8 +769,8 @@ func populateSummary(rep *Report) {
 	var bestSpeedup float64
 	var bestTier string
 	for _, w := range rep.Workload {
-		if w.Mode == modeRaw && w.SkippedReason == "" && w.SpeedupVsBaseline > bestSpeedup {
-			bestSpeedup = w.SpeedupVsBaseline
+		if w.Mode == modeRaw && w.SkippedReason == "" && w.SpeedupVsBaseline != nil && *w.SpeedupVsBaseline > bestSpeedup {
+			bestSpeedup = *w.SpeedupVsBaseline
 			bestTier = w.Target
 		}
 	}
