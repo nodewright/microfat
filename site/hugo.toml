@@ -548,19 +548,193 @@ enableRobotsTXT = true
   [cascade.target]
     path = "/assurance/compliance/security-rca-template"
 
+# ADR leaf linkTitles (compact 1-line sidebar labels; never override page H1 title)
+[[cascade]]
+  weight = 2
+  linkTitle = "ADR-0002: Format v2 & v1 Removal"
+  [cascade.target]
+    path = "/assurance/adr/adr-0002-format-v2-compact-binary-index-and-v1-removal"
+
+[[cascade]]
+  weight = 3
+  linkTitle = "ADR-0003: CPU Probing & ARM64 DAG"
+  [cascade.target]
+    path = "/assurance/adr/adr-0003-dual-tier-cpu-probing-and-arm64-dag-selection"
+
+[[cascade]]
+  weight = 4
+  linkTitle = "ADR-0004: Sealed memfd & Cache-First"
+  [cascade.target]
+    path = "/assurance/adr/adr-0004-sealed-memfd-cache-first-dispatch-and-privilege-refusal"
+
+[[cascade]]
+  weight = 5
+  linkTitle = "ADR-0005: Cgroup Budgets & Tuning"
+  [cascade.target]
+    path = "/assurance/adr/adr-0005-cgroup-autotuning-and-extraction-memory-budgets"
+
+[[cascade]]
+  weight = 6
+  linkTitle = "ADR-0006: Codecs & Zstd Dictionaries"
+  [cascade.target]
+    path = "/assurance/adr/adr-0006-compression-engine-codec-policy-and-shared-dictionaries"
+
+[[cascade]]
+  weight = 7
+  linkTitle = "ADR-0007: Lifecycle & Advisory Locks"
+  [cascade.target]
+    path = "/assurance/adr/adr-0007-executable-lifecycle-operations-and-advisory-locking"
+
+[[cascade]]
+  weight = 8
+  linkTitle = "ADR-0008: Installer, Updater & Brew"
+  [cascade.target]
+    path = "/assurance/adr/adr-0008-verified-generation-installer-updater-and-homebrew-trust"
+
+[[cascade]]
+  weight = 9
+  linkTitle = "ADR-0009: Cosign & Modern SBOMs"
+  [cascade.target]
+    path = "/assurance/adr/adr-0009-release-supply-chain-trust-cosign-and-modern-sboms"
+
+[[cascade]]
+  weight = 10
+  linkTitle = "ADR-0010: Go/Task & Zero Python"
+  [cascade.target]
+    path = "/assurance/adr/adr-0010-go-task-tooling-consolidation-and-zero-python-policy"
+
+[[cascade]]
+  weight = 11
+  linkTitle = "ADR-0011: runtimeinfo & Benchmarks"
+  [cascade.target]
+    path = "/assurance/adr/adr-0011-observability-runtimeinfo-and-benchmark-methodology"
+
+[[cascade]]
+  weight = 12
+  linkTitle = "ADR-0012: Governance & Docs-as-Code"
+  [cascade.target]
+    path = "/assurance/adr/adr-0012-engineering-governance-and-docs-as-code"
+
+[[cascade]]
+  weight = 13
+  linkTitle = "ADR-0013: Native Rust Launcher Stubs"
+  [cascade.target]
+    path = "/assurance/adr/adr-0013-native-rust-launcher-stubs-and-go-stub-retirement"
+
+[[cascade]]
+  weight = 14
+  linkTitle = "ADR-0014: Format v3 Coexistence"
+  [cascade.target]
+    path = "/assurance/adr/adr-0014-format-v3-block-deduplicated-container-with-v2-coexistence"
+
+[[cascade]]
+  weight = 15
+  linkTitle = "ADR-0015: Hugo + Hextra Docs Portal"
+  [cascade.target]
+    path = "/assurance/adr/adr-0015-github-pages-hugo-documentation-portal"
+
+[[cascade]]
+  weight = 16
+  linkTitle = "ADR-0016: Diátaxis & Evidence Portal"
+  [cascade.target]
+    path = "/assurance/adr/adr-0016-diataxis-documentation-architecture-and-interactive-evidence"
+
+[[cascade]]
+  weight = 17
+  linkTitle = "ADR-0017: Rust & Generic ELF Pack"
+  [cascade.target]
+    path = "/assurance/adr/adr-0017-first-class-rust-and-exec-elf-packaging"
+
+[[cascade]]
+  weight = 18
+  linkTitle = "ADR-0018: SLSA Build L3 Evaluation"
+  [cascade.target]
+    path = "/assurance/adr/adr-0018-slsa-build-l3-isolated-builder-evaluation"
+
+# SPEC leaf linkTitles
+[[cascade]]
+  weight = 1
+  linkTitle = "SPEC-0001: Format v2 Container"
+  [cascade.target]
+    path = "/assurance/specs/spec-0001-format-v2-container-and-bounds"
+
+[[cascade]]
+  weight = 2
+  linkTitle = "SPEC-0002: CPU Microarch & Policy"
+  [cascade.target]
+    path = "/assurance/specs/spec-0002-cpu-microarchitecture-and-policy"
+
+[[cascade]]
+  weight = 3
+  linkTitle = "SPEC-0003: Launcher & Cache Verify"
+  [cascade.target]
+    path = "/assurance/specs/spec-0003-launcher-execution-and-cache-verification"
+
+[[cascade]]
+  weight = 4
+  linkTitle = "SPEC-0004: Cgroup Budgets & Tuning"
+  [cascade.target]
+    path = "/assurance/specs/spec-0004-cgroup-budgets-and-runtime-autotuning"
+
+[[cascade]]
+  weight = 5
+  linkTitle = "SPEC-0005: Packaging & Codecs"
+  [cascade.target]
+    path = "/assurance/specs/spec-0005-packaging-codecs-and-dictionaries"
+
+[[cascade]]
+  weight = 6
+  linkTitle = "SPEC-0006: Lifecycle & Locking"
+  [cascade.target]
+    path = "/assurance/specs/spec-0006-executable-lifecycle-and-locking"
+
+[[cascade]]
+  weight = 7
+  linkTitle = "SPEC-0007: Verified Install & Update"
+  [cascade.target]
+    path = "/assurance/specs/spec-0007-verified-installation-and-self-update"
+
+[[cascade]]
+  weight = 8
+  linkTitle = "SPEC-0008: Supply Chain & SBOMs"
+  [cascade.target]
+    path = "/assurance/specs/spec-0008-release-supply-chain-and-sboms"
+
+[[cascade]]
+  weight = 9
+  linkTitle = "SPEC-0009: CLI Telemetry & Doctor"
+  [cascade.target]
+    path = "/assurance/specs/spec-0009-cli-telemetry-and-diagnostics"
+
+[[cascade]]
+  weight = 10
+  linkTitle = "SPEC-0010: Format v3 Container"
+  [cascade.target]
+    path = "/assurance/specs/spec-0010-format-v3-container"
+
+[[cascade]]
+  weight = 11
+  linkTitle = "SPEC-0011: Docs Portal & Explorer"
+  [cascade.target]
+    path = "/assurance/specs/spec-0011-documentation-portal-and-benchmark-explorer"
+
 [params]
   description = "Microfat combines CPU microarchitecture-specialized Linux ELF binaries into a single self-dispatching executable with cgroup auto-tuning and SHA-256 verification."
 
   [params.navbar]
     displayTitle = true
     displayLogo = false
+    width = "wide"
 
   [params.theme]
     default = "system"
     displayToggle = true
 
   [params.page]
-    width = "normal"
+    width = "wide"
+
+  [params.footer]
+    width = "wide"
 
   [params.search]
     enable = true

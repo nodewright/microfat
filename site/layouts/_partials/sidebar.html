@@ -172,7 +172,7 @@
               </li>
             {{- else -}}
               {{- $active := eq (strings.TrimSuffix "/" $pageURL) (strings.TrimSuffix "/" $item.RelPermalink) -}}
-              {{- $sidebarOpen := true -}}
+              {{- $sidebarOpen := false -}}
               {{- with $item.Params.sidebar -}}
                 {{- if isset . "open" -}}{{- $sidebarOpen = .open -}}{{- end -}}
               {{- end -}}
@@ -221,7 +221,7 @@
             </li>
           {{- else -}}
             {{- $active := eq $pageURL .RelPermalink -}}
-            {{- $sidebarOpen := true -}}
+            {{- $sidebarOpen := false -}}
             {{- with .Params.sidebar -}}
               {{- if isset . "open" -}}{{- $sidebarOpen = .open -}}{{- end -}}
             {{- end -}}
@@ -242,7 +242,7 @@
         <ul class='hx:relative hx:flex hx:flex-col hx:gap-1 hx:before:absolute hx:before:inset-y-1 hx:before:w-px hx:before:bg-gray-200 hx:before:content-[""] hx:ltr:ml-3 hx:ltr:pl-3 hx:ltr:before:left-0 hx:rtl:mr-3 hx:rtl:pr-3 hx:rtl:before:right-0 hx:dark:before:bg-neutral-800'>
           {{- range $items.ByWeight }}
             {{- $active := eq $pageURL .RelPermalink -}}
-            {{- $sidebarOpen := true -}}
+            {{- $sidebarOpen := false -}}
             {{- with .Params.sidebar -}}
               {{- if isset . "open" -}}{{- $sidebarOpen = .open -}}{{- end -}}
             {{- end -}}

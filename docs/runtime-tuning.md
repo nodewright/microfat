@@ -61,7 +61,7 @@ flowchart TD
 
 ### A. `GOMEMLIMIT` (Memory Limit)
 
-Given an effective cgroup memory ceiling $C$ and page-rounded retained memfd storage $S$, use $M = C - S$. Cache execution uses $S = 0$; cache pages still contribute to memory pressure. If storage exhausts the ceiling, no new runtime budget is injected.
+Given an effective cgroup memory ceiling `C` and page-rounded retained memfd storage `S`, use `M = C - S`. Cache execution uses `S = 0`; cache pages still contribute to memory pressure. If storage exhausts the ceiling, no new runtime budget is injected.
 
 A kernel-valid `memory.max=0` or `memory.high=0` is a finite zero boundary. The hard ceiling and
 CPU quota remain independently available; the effective memory ceiling is zero. Cold extraction
@@ -69,13 +69,15 @@ fails its budget check, while an existing verified warm cache can execute. Memor
 `GOMEMLIMIT=0B`, preserves explicit runtime settings, and keeps periodic GC enabled for the batch
 profile. This soft Go limit cannot make a zero kernel boundary sufficient for execution.
 
-$$\text{ratioBudget} = \lfloor M \times \text{ratio} \rfloor$$
-$$\text{headroomBudget} = \max(\lfloor M / 2 \rfloor, M - \text{minHeadroom})$$
-$$\text{GOMEMLIMIT} = \min(\text{ratioBudget}, \text{headroomBudget})$$
+```text
+ratioBudget    = floor(M * ratio)
+headroomBudget = max(floor(M / 2), M - minHeadroom)
+GOMEMLIMIT     = min(ratioBudget, headroomBudget)
+```
 
 - **Default Ratio**: `0.90` (requested 90% of usable memory ceiling)
 - **Minimum Headroom**: `64 MB` (`67,108,864` bytes requested reserve for thread stacks, runtime overhead, and OS file caches)
-- **Capped Headroom Policy**: For small containers where $M < 2 \times \text{minHeadroom}$ (e.g. $< 128\text{ MB}$), headroom reservation is capped at $\lceil M / 2 \rceil$ bytes. This prevents headroom from consuming more than half the container ceiling, removes the non-monotonic 64 MiB boundary cliff, and preserves lower operator ratios (e.g. `0.25` still bounds allocation at 25%).
+- **Capped Headroom Policy**: For small containers where `M < 2 * minHeadroom` (e.g. `< 128 MB`), headroom reservation is capped at `ceil(M / 2)` bytes. This prevents headroom from consuming more than half the container ceiling, removes the non-monotonic 64 MiB boundary cliff, and preserves lower operator ratios (e.g. `0.25` still bounds allocation at 25%).
 
 `GOMEMLIMIT` excludes memory outside the Go runtime and may be exceeded to maintain progress.
 It does not bound total process or container memory. See the [Go GC guide](https://go.dev/doc/gc-guide#Memory_limit).
@@ -102,10 +104,12 @@ recomputes from the raw ceiling and does not deduct storage twice.
 
 ### B. `GOMAXPROCS` (CPU Quota)
 
-Given a CFS quota $Q$ and period $P$:
+Given a CFS quota `Q` and period `P`:
 
-$$\text{CPU Quota} = \frac{Q}{P}$$
-$$\text{GOMAXPROCS} = \max(1, \lfloor \text{CPU Quota} \rfloor)$$
+```text
+CPU Quota  = Q / P
+GOMAXPROCS = max(1, floor(CPU Quota))
+```
 
 The default `native` policy leaves `GOMAXPROCS` untouched, preserving the application's Go CPU policy
 (for Go 1.25+, container-aware defaults and periodic quota/affinity updates when enabled) while
@@ -189,9 +193,11 @@ flowchart TD
 1. **Standard GC Pacing (`GOGC`)**:
    Under unconstrained memory, Go initiates a garbage collection cycle whenever the live heap grows by `GOGC` percent since the end of the previous cycle:
 
-   $$\text{Target Heap} = \text{Live Heap} \times \left(1 + \frac{\text{GOGC}}{100}\right)$$
+   ```text
+   Target Heap = Live Heap * (1 + GOGC / 100)
+   ```
 
-   With the default `GOGC=100`, the GC triggers when heap allocations double the live heap size ($2\times$).
+   With the default `GOGC=100`, the GC triggers when heap allocations double the live heap size (`2x`).
 
 2. **Memory Limit Pacing (`GOMEMLIMIT`)**:
    When `GOMEMLIMIT` is configured, the Go runtime dynamically adjusts the next GC trigger point to target a soft budget for Go-managed memory, including live heap, stacks and runtime metadata. If the target heap calculated by `GOGC` exceeds `GOMEMLIMIT`, the runtime overrides `GOGC` and triggers GC earlier.
@@ -206,17 +212,21 @@ flowchart TD
 A common operational concern in containerized Go services occurs when steady-state live heap memory approaches the configured memory budget.
 
 #### The Proportional Target Crossover
-When live heap $L$ exceeds the ratio $\frac{\text{GOMEMLIMIT}}{1 + \text{GOGC}/100}$, the garbage collector's proportional growth target would exceed the memory limit:
+When live heap `L` exceeds the ratio `GOMEMLIMIT / (1 + GOGC / 100)`, the garbage collector's proportional growth target would exceed the memory limit:
 
-$$\text{Live Heap} > \frac{\text{GOMEMLIMIT}}{1 + \frac{\text{GOGC}}{100}}$$
+```text
+Live Heap > GOMEMLIMIT / (1 + GOGC / 100)
+```
 
 In this condition, Go paces garbage collection more aggressively to respect `GOMEMLIMIT`. A proportional growth target exceeding `GOMEMLIMIT` does not alone demonstrate sustained GC thrashing or CPU-limiter saturation; whether thrashing occurs depends on allocation rate, object lifetimes, and collector throughput. If sustained allocation pressure forces the collector to consume 50% of CPU capacity, the runtime engages its 50% CPU limiter, temporarily allowing memory to exceed the soft `GOMEMLIMIT` to prevent CPU starvation.
 
 #### Recommended `GOGC` Calculation Formula
-Given an effective container memory ceiling $M$ (in bytes) and an expected peak live heap $L$, let $\text{Budget} = \text{CalculateGOMEMLIMIT}(M, \text{ratio}, \text{minHeadroom})$. If $\text{Budget} > L$:
+Given an effective container memory ceiling `M` (in bytes) and an expected peak live heap `L`, let `Budget = CalculateGOMEMLIMIT(M, ratio, minHeadroom)`. If `Budget > L`:
 
-$$\text{Available Headroom} = \text{Budget} - L$$
-$$\text{Recommended GOGC} \le \min\left(100, \; \max\left(10, \; \left(\frac{\text{Budget}}{L} - 1\right) \times 100\right)\right)$$
+```text
+Available Headroom = Budget - L
+Recommended GOGC  <= min(100, max(10, ((Budget / L) - 1) * 100))
+```
 
 ---
 

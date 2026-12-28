@@ -72,12 +72,12 @@ Do not treat a checksum fetched beside an untrusted script as an independent tru
 
 ```mermaid
 sequenceDiagram
-    participant Op as "Operator"
-    participant Boot as "scripts/install.sh Bootstrap"
-    participant GH as "GitHub Releases (TLS 1.3)"
-    participant Cosign as "Pinned Cosign (v3.1.7)"
-    participant Helper as "microfat-install Helper"
-    participant Store as "Generation Store & Bin Links"
+    participant Op as Operator
+    participant Boot as scripts/install.sh Bootstrap
+    participant GH as GitHub Releases (TLS 1.3)
+    participant Cosign as Pinned Cosign (v3.1.7)
+    participant Helper as microfat-install Helper
+    participant Store as Generation Store & Bin Links
 
     Op->>GH: Fetch scripts/install.sh (--proto =https --tlsv1.3) or use local reviewed copy
     Op->>Boot: Invoke bootstrap

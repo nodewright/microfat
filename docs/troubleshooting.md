@@ -271,7 +271,7 @@ microfat trim app.fat --max-level v3 --policy safe_avx512 -o app_safe.fat
 ### Symptom: High p99 Latency Spikes / High GC CPU Utilization (> 25%)
 
 #### Possible Cause: Memory Pressure and GC Pacing
-When live heap exceeds $\frac{\text{GOMEMLIMIT}}{1 + \text{GOGC}/100}$, its proportional growth
+When live heap exceeds `GOMEMLIMIT / (1 + GOGC / 100)`, its proportional growth
 target exceeds the soft memory limit. Go can collect earlier, but the formula alone does not
 prove continuous GC or CPU-limiter saturation. Check allocation rates, live-heap measurements,
 and GC CPU consumption under a representative workload. Preview a profile with the measured

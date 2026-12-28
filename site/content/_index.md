@@ -4,17 +4,15 @@ type: "docs"
 layout: "hextra-home"
 ---
 
-{{< hextra/hero-headline style="margin-block: 1rem 0.75rem;" >}}
-Self-Dispatching Multi-ISA Linux Go Executables
-{{< /hextra/hero-headline >}}
-
-{{< hextra/hero-subtitle style="margin-block-end: 1.75rem;" >}}
-Package microarchitecture-specialized ELF variants (`amd64` v1–v4, `arm64` v8.0–v9.5) into one verified Linux executable with `#![no_std]` static-musl Rust launcher stubs, sealed `memfd_create` / verified cache dispatch, and automatic cgroup v1/v2 resource tuning.
-{{< /hextra/hero-subtitle >}}
-
-{{< hextra/hero-button text="Start Tutorial" link="tutorials/first-fat-binary/" style="margin-inline-end: 0.75rem; margin-block-end: 0.75rem;" >}}
-
-{{< hextra/hero-button text="Benchmark Explorer" link="explorer/" style="background-color: transparent; color: inherit; border: 1px solid currentColor; margin-block-end: 2rem;" >}}
+{{< mf-hero
+  eyebrow="v0.6.0 Latest Published · Linux amd64 & arm64 · #![no_std] Rust Stubs"
+  headline="Self-Dispatching Multi-ISA Linux Executables"
+  subtitle="Package microarchitecture-specialized ELF variants (`amd64` v1–v4, `arm64` v8.0–v9.5) into one verified Linux executable with `#![no_std]` static-musl Rust launcher stubs, sealed `memfd_create` / verified cache dispatch, and automatic cgroup v1/v2 resource tuning."
+>}}
+  {{< mf-cta text="Start Tutorial" link="tutorials/first-fat-binary/" variant="primary" >}}
+  {{< mf-cta text="Benchmark Explorer" link="explorer/" variant="secondary" >}}
+  {{< mf-cta text="Architecture & Format" link="concepts/architecture/" variant="ghost" >}}
+{{< /mf-hero >}}
 
 ## 30-Second Quick Start
 
@@ -92,10 +90,10 @@ MICROFAT_LOG=debug ./bin/myapp
 
 ```mermaid
 sequenceDiagram
-    participant K as "Linux Kernel"
-    participant S as "Launcher Stub (Same PID)"
-    participant C as "Verified Cache"
-    participant M as "Sealed memfd"
+    participant K as Linux Kernel
+    participant S as Launcher Stub (Same PID)
+    participant C as Verified Cache
+    participant M as Sealed memfd
     K->>S: execve("./myapp")
     S->>S: Verify 56B EOF trailer & index SHA-256
     S->>S: Probe CPUID / AT_HWCAP & cgroup v1/v2 limits

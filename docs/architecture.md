@@ -14,14 +14,14 @@ A Microfat fat executable is a composite single-file binary starting with the ex
 
 ```mermaid
 flowchart TB
-    subgraph F2["Format v2 Container (Default, IndexMagicV2 = 0x00 FA M2)"]
+    subgraph F2["Format v2 (Default · M2)"]
         direction TB
         F2_S["1. Launcher Stub ELF (x86_64 or aarch64)"] --> F2_D["2. Optional Zstd Dict (112 KiB)"]
         F2_D --> F2_P["3. Contiguous Compressed Variants (v1, v2, v3, ...)"]
         F2_P --> F2_I["4. Compact Binary v2 Index Table"]
         F2_I --> F2_T["5. Fixed 56-Byte EOF Trailer (IndexOffset, IndexSize, IndexSHA256, 0x00 FA 7F MICRO)"]
     end
-    subgraph F3["Format v3 Container (Opt-In, IndexMagicV3 = 0x00 FA M3)"]
+    subgraph F3["Format v3 (Opt-In · M3)"]
         direction TB
         F3_S["1. Launcher Stub ELF (x86_64 or aarch64)"] --> F3_D["2. Optional Stratified Block Dict (up to 1 MiB)"]
         F3_D --> F3_P["3. Content-Addressed Block Pool 0..N-1 (per-block none/zstd/lz4 + optional ISA filter)"]
@@ -72,15 +72,15 @@ for trusted actors, parser/resource bounds and the regression tests behind each 
 | `14..21` | `DictOffset` | `uint64` | Little Endian | Byte offset of shared dictionary (`0` if unused). |
 | `22..29` | `DictSize` | `uint64` | Little Endian | Byte length of shared dictionary (`0` if unused). |
 | `30..33` | `DictID` | `uint32` | Little Endian | Zstandard dictionary ID. |
-| `34` | `DictSHALen` | `uint8` | Byte length | Length $N_{\text{sha}}$ of dictionary SHA-256 string. |
+| `34` | `DictSHALen` | `uint8` | Byte length | Length `N_sha` of dictionary SHA-256 string. |
 | `35..` | `DictSHA` | `[N]byte` | UTF-8 | Hex-encoded dictionary SHA-256 hash. |
-| `+0` | `TargetOSLen` | `uint8` | Byte length | Length $N_{\text{os}}$ of target OS string (e.g. `"linux"`). |
+| `+0` | `TargetOSLen` | `uint8` | Byte length | Length `N_os` of target OS string (e.g. `"linux"`). |
 | `+1..` | `TargetOS` | `[N]byte` | UTF-8 | Target operating system. |
-| `+0` | `TargetArchLen`| `uint8` | Byte length | Length $N_{\text{arch}}$ of target architecture (e.g. `"amd64"`). |
+| `+0` | `TargetArchLen`| `uint8` | Byte length | Length `N_arch` of target architecture (e.g. `"amd64"`). |
 | `+1..` | `TargetArch` | `[N]byte` | UTF-8 | Target architecture string. |
-| `+0..1`| `AppNameLen` | `uint16` | Little Endian | Length $N_{\text{app}}$ of application name. |
+| `+0..1`| `AppNameLen` | `uint16` | Little Endian | Length `N_app` of application name. |
 | `+2..` | `AppName` | `[N]byte` | UTF-8 | Application name string. |
-| `+0..1`| `VariantCount` | `uint16` | Little Endian | Number of embedded variant records ($K$). |
+| `+0..1`| `VariantCount` | `uint16` | Little Endian | Number of embedded variant records (`K`). |
 
 `CreatedUnix` preserves the full signed 64-bit range; its wire layout is unchanged. New Pack operations use an explicit `pack.Options.CreatedUnix` when supplied,
 otherwise wall-clock seconds. The CLI resolves `SOURCE_DATE_EPOCH` into that option before
@@ -88,18 +88,18 @@ building/snapshotting. The epoch is informational caller-supplied metadata, not 
 signal or measured build time. See [reproducible packaging](cli-reference.md#reproducible-creation-epoch)
 for input validation and the limits of byte reproducibility.
 
-### Per-Variant Record Layout ($K$ records)
+### Per-Variant Record Layout (`K` records)
 
 | Field Name | Type | Encoding | Description |
 | :--- | :--- | :--- | :--- |
-| `LevelLen` | `uint8` | Byte length | Length $N_{\text{lvl}}$ of microarchitecture level string. |
+| `LevelLen` | `uint8` | Byte length | Length `N_lvl` of microarchitecture level string. |
 | `Level` | `[N]byte` | UTF-8 | Microarchitecture level (e.g. `"v1"`, `"v3"`, `"v8.2"`). |
 | `Offset` | `uint64` | Little Endian | Byte offset from file start where compressed payload begins. |
 | `CompressedSize` | `uint64` | Little Endian | Compressed payload size in bytes. |
 | `UncompressedSize`| `uint64` | Little Endian | Raw uncompressed ELF size in bytes. |
-| `SHALen` | `uint8` | Byte length | Length $N_{\text{hash}}$ of uncompressed payload SHA-256 string. |
+| `SHALen` | `uint8` | Byte length | Length `N_hash` of uncompressed payload SHA-256 string. |
 | `SHA256` | `[N]byte` | UTF-8 | Hex-encoded payload SHA-256 hash. |
-| `CompLen` | `uint8` | Byte length | Length $N_{\text{comp}}$ of compression codec string. |
+| `CompLen` | `uint8` | Byte length | Length `N_comp` of compression codec string. |
 | `Compression` | `[N]byte` | UTF-8 | Codec identifier (e.g. `"zstd"`, `"lz4"`, `"none"`). |
 
 Payload and dictionary SHA-256 fields accept lowercase, uppercase, or mixed-case hexadecimal.
@@ -135,10 +135,10 @@ that cannot execute uses this pipeline. It preserves process identity and signal
 
 ```mermaid
 sequenceDiagram
-    participant OS as "Linux Kernel"
-    participant Stub as "Rust Launcher Stub (PID 100)"
-    participant RAM as "Anonymous RAM (memfd)"
-    participant App as "Selected Variant (PID 100)"
+    participant OS as Linux Kernel
+    participant Stub as Rust Launcher Stub (PID 100)
+    participant RAM as Anonymous RAM (memfd)
+    participant App as Selected Variant (PID 100)
 
     OS->>Stub: execve("./myapp")
     Stub->>Stub: Read 56B trailer & verify index SHA-256
@@ -322,7 +322,7 @@ AMD64 architecture aliases `amd64`, `x86_64` and `x86-64` share compatibility an
 safe AVX-512 policy behavior; forced levels retain their explicit precedence.
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph AMD64["AMD64 Linear Chain (CPUID / XGETBV)"]
         direction LR
         X1["v1 (x86-64 baseline)"] --> X2["v2 (LAHF/SAHF, CX16, POPCNT, SSE3..4.2)"]
@@ -350,6 +350,9 @@ flowchart LR
         P2 --> P3["3. Exclude MICROFAT_DISABLE_VARIANTS"]
         P3 --> P4["4. Highest compatible remaining variant"]
     end
+
+    AMD64 ~~~ ARM64
+    ARM64 ~~~ POL
 ```
 
 Microfat provides an ARM64 compatibility model based on the Arm Architecture Reference Manual (ARM DDI 0487) ISA specifications and aligned with the Go compiler `GOARM64` level hierarchy (`v8.0` through `v9.5`):

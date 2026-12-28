@@ -27,7 +27,7 @@ Microfat provides runtime dispatch policies to automatically mitigate frequency 
    - Pin execution strictly to a specific tier: `MICROFAT_FORCE_LEVEL=v3`.
    - Fails fast with an explanatory error if the requested variant exceeds the host CPU's hardware capabilities.
 3. **Maximum Level Ceiling (`MICROFAT_MAX_LEVEL`)**:
-   - Cap selection ceiling: `MICROFAT_MAX_LEVEL=v3`. Automatically falls back to the highest compatible level $\le$ ceiling.
+   - Cap selection ceiling: `MICROFAT_MAX_LEVEL=v3`. Automatically falls back to the highest compatible level `<=` ceiling.
 4. **Denylisting Variants (`MICROFAT_DISABLE_VARIANTS`)**:
    - Exclude specific variants: `MICROFAT_DISABLE_VARIANTS=v4` or `MICROFAT_DISABLE_VARIANTS=v4,v9.2`.
 5. **CLI Trim Policy Flags**:
