@@ -3982,3 +3982,20 @@ func TestPrewarmAndVerifyFsVerityDeduplicationAndConflicts(t *testing.T) {
 	require.ErrorIs(t, err, format.ErrPayloadCorrupted)
 	assert.Contains(t, err.Error(), "fs-verity")
 }
+
+func TestDirVerityProbeCache(t *testing.T) {
+	t.Parallel()
+
+	var nilProbe *dirVerityProbeCache
+	assert.False(t, nilProbe.supportsEnable(-1))
+
+	var probe dirVerityProbeCache
+	assert.False(t, probe.checked)
+	assert.False(t, probe.supportsEnable(-1))
+	assert.True(t, probe.checked)
+	assert.False(t, probe.supported)
+
+	// Subsequent calls return the memoized result without re-probing.
+	probe.supported = true
+	assert.True(t, probe.supportsEnable(-1))
+}

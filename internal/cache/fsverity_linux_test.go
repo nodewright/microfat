@@ -6,11 +6,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/stretchr/testify/assert"
@@ -644,4 +646,126 @@ func TestDirSupportsFsVerityEnable(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Empty(t, entries)
+
+	// Closed non-negative dirFD triggers openVerityProbeRO error path in DirSupportsFsVerityEnable.
+	closedDirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	require.NoError(t, unix.Close(closedDirFD))
+	assert.False(t, DirSupportsFsVerityEnable(closedDirFD))
+}
+
+func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = unix.Close(dirFD) })
+
+	t.Run("tmpfile_openat_error", func(t *testing.T) {
+		ops := defaultVerityProbeOps()
+		ops.openat = func(int, string, int, uint32) (int, error) { return -1, unix.EOPNOTSUPP }
+		fd, ok := openTmpfileVerityProbeROWithOps(dirFD, ops)
+		assert.False(t, ok)
+		assert.Equal(t, -1, fd)
+	})
+
+	t.Run("tmpfile_finalize_write_fstat_openro_and_inode_errors", func(t *testing.T) {
+		openUnlinked := func(dFD int, _ string, _ int, mode uint32) (int, error) {
+			name := ".unlinked-probe.tmp"
+			fd, oErr := unix.Openat(dFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_TRUNC|unix.O_CLOEXEC, mode)
+			if oErr != nil {
+				return -1, oErr
+			}
+			_ = unix.Unlinkat(dFD, name, 0)
+			return fd, nil
+		}
+
+		// Happy path works even if host filesystem lacks O_TMPFILE.
+		okOps := defaultVerityProbeOps()
+		okOps.openat = openUnlinked
+		okFD, ok := openTmpfileVerityProbeROWithOps(dirFD, okOps)
+		require.True(t, ok)
+		require.GreaterOrEqual(t, okFD, 0)
+		require.NoError(t, closeFD(okFD))
+
+		for _, tc := range []struct {
+			name   string
+			mutate func(*verityProbeOps)
+		}{
+			{
+				name: "write_error",
+				mutate: func(o *verityProbeOps) {
+					o.write = func(int, []byte) (int, error) { return 0, unix.ENOSPC }
+				},
+			},
+			{
+				name: "first_fstat_error",
+				mutate: func(o *verityProbeOps) {
+					o.fstat = func(int, *unix.Stat_t) error { return unix.EIO }
+				},
+			},
+			{
+				name: "open_ro_error",
+				mutate: func(o *verityProbeOps) {
+					o.openRO = func(string) (int, error) { return -1, unix.EACCES }
+				},
+			},
+			{
+				name: "second_fstat_inode_mismatch",
+				mutate: func(o *verityProbeOps) {
+					calls := 0
+					o.fstat = func(fd int, st *unix.Stat_t) error {
+						calls++
+						if fErr := unix.Fstat(fd, st); fErr != nil {
+							return fErr
+						}
+						if calls == 2 {
+							st.Ino++
+						}
+						return nil
+					}
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ops := defaultVerityProbeOps()
+				ops.openat = openUnlinked
+				tc.mutate(&ops)
+				fd, ok := openTmpfileVerityProbeROWithOps(dirFD, ops)
+				assert.False(t, ok)
+				assert.Equal(t, -1, fd)
+			})
+		}
+	})
+
+	t.Run("named_probe_rand_eexist_openat_and_finalize_errors", func(t *testing.T) {
+		origRand := cryptoRandReader
+		t.Cleanup(func() { cryptoRandReader = origRand })
+		cryptoRandReader = iotest.ErrReader(errors.New("entropy unavailable"))
+		_, _, rErr := openNamedVerityProbeROWithOps(dirFD, defaultVerityProbeOps())
+		require.ErrorContains(t, rErr, "generating verity probe suffix")
+		cryptoRandReader = origRand
+
+		// EEXIST retry followed by exhaustion.
+		eexistOps := defaultVerityProbeOps()
+		eexistOps.openat = func(int, string, int, uint32) (int, error) { return -1, unix.EEXIST }
+		_, _, exErr := openNamedVerityProbeROWithOps(dirFD, eexistOps)
+		require.ErrorContains(t, exErr, "failed to create verity probe file")
+
+		// Non-EEXIST openat error returns immediately.
+		permOps := defaultVerityProbeOps()
+		permOps.openat = func(int, string, int, uint32) (int, error) { return -1, unix.EACCES }
+		_, _, pErr := openNamedVerityProbeROWithOps(dirFD, permOps)
+		require.ErrorIs(t, pErr, unix.EACCES)
+
+		// Finalize failure unlinks the named staging file cleanly.
+		failWriteOps := defaultVerityProbeOps()
+		failWriteOps.write = func(int, []byte) (int, error) { return 0, unix.EIO }
+		_, _, wErr := openNamedVerityProbeROWithOps(dirFD, failWriteOps)
+		require.ErrorIs(t, wErr, unix.EIO)
+
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, entries)
+	})
 }

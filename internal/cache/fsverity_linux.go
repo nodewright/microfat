@@ -189,72 +189,91 @@ func IsFsVerityMissingOnFD(fd int) bool {
 	return errors.Is(err, unix.ENODATA)
 }
 
+type verityProbeOps struct {
+	openat func(dirFD int, path string, flags int, mode uint32) (int, error)
+	write  func(fd int, p []byte) (int, error)
+	fstat  func(fd int, st *unix.Stat_t) error
+	openRO func(path string) (int, error)
+}
+
+func defaultVerityProbeOps() verityProbeOps {
+	return verityProbeOps{
+		openat: unix.Openat,
+		write:  unix.Write,
+		fstat:  unix.Fstat,
+		openRO: func(path string) (int, error) {
+			// #nosec G304 -- /proc/self/fd/<fd> targets strictly our private unlinked O_TMPFILE descriptor
+			return unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		},
+	}
+}
+
+func finalizeVerityProbeFD(tmpFD int, ops verityProbeOps, openReadOnly func() (int, error)) (int, error) {
+	var one [1]byte
+	if _, wErr := ops.write(tmpFD, one[:]); wErr != nil {
+		_ = closeFD(tmpFD)
+		return -1, wErr
+	}
+	var tmpStat unix.Stat_t
+	if fErr := ops.fstat(tmpFD, &tmpStat); fErr != nil {
+		_ = closeFD(tmpFD)
+		return -1, fErr
+	}
+	roFD, oErr := openReadOnly()
+	_ = closeFD(tmpFD)
+	if oErr != nil {
+		return -1, oErr
+	}
+	var roStat unix.Stat_t
+	if fErr := ops.fstat(roFD, &roStat); fErr != nil || roStat.Dev != tmpStat.Dev || roStat.Ino != tmpStat.Ino {
+		_ = closeFD(roFD)
+		return -1, errors.New("verity probe inode changed")
+	}
+	return roFD, nil
+}
+
 func openTmpfileVerityProbeRO(dirFD int) (int, bool) {
-	tmpFD, err := unix.Openat(dirFD, ".", unix.O_RDWR|unix.O_TMPFILE|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
+	return openTmpfileVerityProbeROWithOps(dirFD, defaultVerityProbeOps())
+}
+
+func openTmpfileVerityProbeROWithOps(dirFD int, ops verityProbeOps) (int, bool) {
+	tmpFD, err := ops.openat(dirFD, ".", unix.O_RDWR|unix.O_TMPFILE|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
 	if err != nil {
 		return -1, false
 	}
-	var one [1]byte
-	if _, wErr := unix.Write(tmpFD, one[:]); wErr != nil {
-		_ = closeFD(tmpFD)
-		return -1, false
-	}
-	var tmpStat unix.Stat_t
-	if fErr := unix.Fstat(tmpFD, &tmpStat); fErr != nil {
-		_ = closeFD(tmpFD)
-		return -1, false
-	}
-	// #nosec G304 -- /proc/self/fd/<fd> targets strictly our private unlinked O_TMPFILE descriptor
-	roFD, oErr := unix.Open("/proc/self/fd/"+strconv.Itoa(tmpFD), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-	_ = closeFD(tmpFD)
-	if oErr != nil {
-		return -1, false
-	}
-	var roStat unix.Stat_t
-	if fErr := unix.Fstat(roFD, &roStat); fErr != nil || roStat.Dev != tmpStat.Dev || roStat.Ino != tmpStat.Ino {
-		_ = closeFD(roFD)
+	roFD, err := finalizeVerityProbeFD(tmpFD, ops, func() (int, error) {
+		return ops.openRO("/proc/self/fd/" + strconv.Itoa(tmpFD))
+	})
+	if err != nil {
 		return -1, false
 	}
 	return roFD, true
 }
 
 func openNamedVerityProbeRO(dirFD int) (int, func(), error) {
+	return openNamedVerityProbeROWithOps(dirFD, defaultVerityProbeOps())
+}
+
+func openNamedVerityProbeROWithOps(dirFD int, ops verityProbeOps) (int, func(), error) {
 	var rnd [verityProbeRandBytes]byte
 	for range maxTempFileAttempts {
 		if _, err := io.ReadFull(cryptoRandReader, rnd[:]); err != nil {
 			return -1, nil, fmt.Errorf("generating verity probe suffix: %w", err)
 		}
 		name := ".verity-probe-" + hex.EncodeToString(rnd[:]) + ".tmp"
-		tmpFD, err := unix.Openat(dirFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
+		tmpFD, err := ops.openat(dirFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
 		if err != nil {
 			if errors.Is(err, unix.EEXIST) || errors.Is(err, syscall.EEXIST) {
 				continue
 			}
 			return -1, nil, err
 		}
-		var one [1]byte
-		if _, wErr := unix.Write(tmpFD, one[:]); wErr != nil {
-			_ = closeFD(tmpFD)
+		roFD, err := finalizeVerityProbeFD(tmpFD, ops, func() (int, error) {
+			return OpenFileAtFunc(dirFD, name)
+		})
+		if err != nil {
 			_ = unlinkAtFunc(dirFD, name, 0)
-			return -1, nil, wErr
-		}
-		var tmpStat unix.Stat_t
-		if fErr := unix.Fstat(tmpFD, &tmpStat); fErr != nil {
-			_ = closeFD(tmpFD)
-			_ = unlinkAtFunc(dirFD, name, 0)
-			return -1, nil, fErr
-		}
-		roFD, oErr := OpenFileAtFunc(dirFD, name)
-		_ = closeFD(tmpFD)
-		if oErr != nil {
-			_ = unlinkAtFunc(dirFD, name, 0)
-			return -1, nil, oErr
-		}
-		var roStat unix.Stat_t
-		if fErr := unix.Fstat(roFD, &roStat); fErr != nil || roStat.Dev != tmpStat.Dev || roStat.Ino != tmpStat.Ino {
-			_ = closeFD(roFD)
-			_ = unlinkAtFunc(dirFD, name, 0)
-			return -1, nil, errors.New("verity probe inode changed")
+			return -1, nil, err
 		}
 		cleanup := func() {
 			_ = closeFD(roFD)
