@@ -648,7 +648,10 @@ fn parse_v3_index_internal<'a, F: FnMut(V3SelectedVariant<'a>)>(
         }
         let level = cur.take(lvl_len)?;
         let rank = parse_level_rank(arch, level);
-        if rank != 0 && seen_ranks[..v_idx].contains(&rank) {
+        if rank == 0 {
+            return Err(V3FormatError::InvalidVariantBounds);
+        }
+        if seen_ranks[..v_idx].contains(&rank) {
             return Err(V3FormatError::DuplicateVariant);
         }
         seen_ranks[v_idx] = rank;
@@ -1232,6 +1235,107 @@ mod tests {
         assert_eq!(
             parse_v3_index_all(&trunc_idx, 1024, |_| {}),
             Err(V3FormatError::TruncatedIndex)
+        );
+    }
+
+    #[test]
+    fn v3_rejects_unrecognized_non_canonical_and_duplicate_rank_zero_levels() {
+        let blocks = [BlockSpec {
+            offset: 256,
+            compressed_size: 128,
+            raw_size: 128,
+            codec: V3BlockCodec::None.to_byte(),
+            sha256: [0x11; 32],
+        }];
+
+        for (arch, host, bad_level) in [
+            (b"amd64".as_slice(), HostCaps::Amd64(3), b"V3".as_slice()),
+            (b"amd64", HostCaps::Amd64(3), b"bogus"),
+            (b"amd64", HostCaps::Amd64(3), b"v8.0"),
+            (b"arm64", HostCaps::Arm64(1), b"v3"),
+            (b"arm64", HostCaps::Arm64(1), b"V8.0"),
+        ] {
+            let single = [VariantSpec {
+                level: bad_level,
+                flags: 0,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            }];
+            let idx = build_test_v3_index(arch, V3_MACHINE_NONE, 0, None, &blocks, &single);
+            assert_eq!(
+                parse_v3_index_all(&idx, 1024, |_| {}),
+                Err(V3FormatError::InvalidVariantBounds),
+                "expected InvalidVariantBounds for level {:?}",
+                bad_level
+            );
+            assert_eq!(
+                parse_and_select_v3_index_with_policy(
+                    &idx,
+                    1024,
+                    arch,
+                    host,
+                    &SelectionPolicy::default_none()
+                ),
+                Err(V3FormatError::InvalidVariantBounds)
+            );
+        }
+
+        // Duplicate rank == 0 variants (and mixed valid + rank == 0) must still fail closed.
+        let dup_bad = [
+            VariantSpec {
+                level: b"bogus",
+                flags: 0,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            },
+            VariantSpec {
+                level: b"bogus",
+                flags: 0,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            },
+        ];
+        let dup_bad_idx =
+            build_test_v3_index(b"amd64", V3_MACHINE_NONE, 0, None, &blocks, &dup_bad);
+        assert_eq!(
+            parse_v3_index_all(&dup_bad_idx, 1024, |_| {}),
+            Err(V3FormatError::InvalidVariantBounds)
+        );
+
+        let dup_valid = [
+            VariantSpec {
+                level: b"v1",
+                flags: 0,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            },
+            VariantSpec {
+                level: b"v1",
+                flags: 0,
+                uncompressed_size: 128,
+                orig_sha256: [0x22; 32],
+                fsverity_sha256: None,
+                exec_ranges: &[],
+                extents: &[(0, 0, 128, 0, 0)],
+            },
+        ];
+        let dup_valid_idx =
+            build_test_v3_index(b"amd64", V3_MACHINE_NONE, 0, None, &blocks, &dup_valid);
+        assert_eq!(
+            parse_v3_index_all(&dup_valid_idx, 1024, |_| {}),
+            Err(V3FormatError::DuplicateVariant)
         );
     }
 }

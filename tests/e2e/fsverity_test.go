@@ -43,6 +43,8 @@ const (
 	fsVerityPruneMinBlocksFlag        = "--prune-min-unique-blocks"
 	fsVerityPruneMinBlocksVal         = "1000000"
 	fsVerityEnvTestDir                = "MICROFAT_TEST_VERITY_DIR"
+	fsVerityEnvNonVerityDir           = "MICROFAT_TEST_NONVERITY_DIR"
+	fsVerityMountFieldsMin            = 3
 	fsVerityMetaPrewarmAll            = "--microfat:prewarm=all,json"
 	fsVerityMetaVerifyAll             = "--microfat:prewarm=all,verify,json"
 	fsVerityMetaVerify                = "--verify"
@@ -289,13 +291,31 @@ func probeNonVerityTmpfsDir(t *testing.T) (string, bool, bool) {
 
 func resignV3WithCorruptedFsVerity(t *testing.T, srcFat, dstFat string) {
 	t.Helper()
+	resignV3WithCorruptedFsVerityLevel(t, srcFat, dstFat, "")
+}
+
+func resignV3WithCorruptedFsVerityLevel(t *testing.T, srcFat, dstFat, targetLevel string) {
+	t.Helper()
 	copyFile(t, srcFat, dstFat)
 	bt, _ := readTrailerAndIndex(t, dstFat)
 	v3Idx := readV3TrailerAndIndex(t, dstFat)
 	require.NotEmpty(t, v3Idx.Variants)
-	require.True(t, v3Idx.Variants[0].HasFsVerity)
 
-	v3Idx.Variants[0].FsVeritySHA256[0] ^= fsVerityBitFlip
+	targetIdx := -1
+	if targetLevel == "" {
+		targetIdx = 0
+	} else {
+		for i := range v3Idx.Variants {
+			if v3Idx.Variants[i].Level == targetLevel {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	require.GreaterOrEqual(t, targetIdx, 0, "variant %q not found in v3 index", targetLevel)
+	require.True(t, v3Idx.Variants[targetIdx].HasFsVerity)
+
+	v3Idx.Variants[targetIdx].FsVeritySHA256[0] ^= fsVerityBitFlip
 
 	f, err := os.OpenFile(dstFat, os.O_RDWR, 0)
 	require.NoError(t, err)
@@ -306,6 +326,158 @@ func resignV3WithCorruptedFsVerity(t *testing.T, srcFat, dstFat string) {
 	_, err = format.WriteV3IndexAndTrailer(f, v3Idx, bt.IndexOffset)
 	require.NoError(t, err)
 	require.NoError(t, f.Sync())
+}
+
+type nonVerityProbeResult struct {
+	sub        string
+	fsType     string
+	isTmpfs    bool
+	measureErr error
+	enableErr  error
+}
+
+func filesystemTypeFromProcMounts(path string) string {
+	raw, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return ""
+	}
+	clean := filepath.Clean(path)
+	if resolved, rErr := filepath.EvalSymlinks(clean); rErr == nil {
+		clean = resolved
+	}
+	var bestMount, bestFS string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < fsVerityMountFieldsMin {
+			continue
+		}
+		mnt := fields[1]
+		if clean == mnt || mnt == "/" || strings.HasPrefix(clean, mnt+"/") {
+			if len(mnt) >= len(bestMount) {
+				bestMount = mnt
+				bestFS = fields[2]
+			}
+		}
+	}
+	return bestFS
+}
+
+func isNonVerityEnableErr(err error) bool {
+	return errors.Is(err, unix.ENOTTY) ||
+		errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.ENOSYS) ||
+		errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.EPERM) ||
+		errors.Is(err, unix.EACCES) ||
+		errors.Is(err, unix.EROFS)
+}
+
+func probeNonVerityDirectory(root string) (nonVerityProbeResult, bool) {
+	if root == "" {
+		return nonVerityProbeResult{}, false
+	}
+	sub, err := os.MkdirTemp(root, "microfat-e2e-nonverity-*")
+	if err != nil {
+		return nonVerityProbeResult{}, false
+	}
+	if err := os.Chmod(sub, fsVerityPrivatePerm); err != nil {
+		_ = os.RemoveAll(sub)
+		return nonVerityProbeResult{}, false
+	}
+	probeFile := filepath.Join(sub, "probe.bin")
+	payload := bytes.Repeat([]byte("microfat-nonverity-probe"), fsVerityProbeSize/len("microfat-nonverity-probe")+1)
+	if err := os.WriteFile(probeFile, payload, fsVerityPrivatePerm); err != nil {
+		_ = os.RemoveAll(sub)
+		return nonVerityProbeResult{}, false
+	}
+	fd, openErr := unix.Open(probeFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if openErr != nil {
+		_ = os.RemoveAll(sub)
+		return nonVerityProbeResult{}, false
+	}
+	_, _, _, measErr := ioctlMeasureFsVerity(fd)
+	enErr := ioctlEnableFsVerity(fd)
+	var st unix.Statfs_t
+	isTmpfs := unix.Fstatfs(fd, &st) == nil && uint64(st.Type) == fsVerityTmpfsMagic
+	_ = unix.Close(fd)
+	_ = os.Remove(probeFile)
+
+	if enErr == nil || !isNonVerityEnableErr(enErr) {
+		_ = os.RemoveAll(sub)
+		return nonVerityProbeResult{}, false
+	}
+	fsType := filesystemTypeFromProcMounts(sub)
+	if fsType == "" && isTmpfs {
+		fsType = "tmpfs"
+	}
+	return nonVerityProbeResult{
+		sub:        sub,
+		fsType:     fsType,
+		isTmpfs:    isTmpfs,
+		measureErr: measErr,
+		enableErr:  enErr,
+	}, true
+}
+
+func probeNonVerityPrewarmDir(t *testing.T) (nonVerityProbeResult, bool) {
+	t.Helper()
+	candidates := make([]string, 0, 5)
+	if envDir := strings.TrimSpace(os.Getenv(fsVerityEnvNonVerityDir)); envDir != "" {
+		candidates = append(candidates, envDir)
+	}
+	candidates = append(candidates, t.TempDir())
+	workDir := filepath.Join(e2eRepoRoot, ".work")
+	if fi, err := os.Stat(workDir); err == nil && fi.IsDir() {
+		candidates = append(candidates, workDir)
+	}
+	if userCache, err := os.UserCacheDir(); err == nil && userCache != "" {
+		candidates = append(candidates, userCache)
+	}
+	candidates = append(candidates, "/var/tmp", "/tmp")
+
+	var bestDisk, bestTmpfs *nonVerityProbeResult
+	for _, root := range candidates {
+		res, ok := probeNonVerityDirectory(root)
+		if !ok {
+			continue
+		}
+		if errors.Is(res.measureErr, unix.ENODATA) {
+			if bestDisk != nil {
+				_ = os.RemoveAll(bestDisk.sub)
+			}
+			if bestTmpfs != nil {
+				_ = os.RemoveAll(bestTmpfs.sub)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(res.sub) })
+			return res, true
+		}
+		if !res.isTmpfs && bestDisk == nil {
+			resCopy := res
+			bestDisk = &resCopy
+			continue
+		}
+		if res.isTmpfs && bestTmpfs == nil {
+			resCopy := res
+			bestTmpfs = &resCopy
+			continue
+		}
+		_ = os.RemoveAll(res.sub)
+	}
+
+	if bestDisk != nil {
+		if bestTmpfs != nil {
+			_ = os.RemoveAll(bestTmpfs.sub)
+		}
+		res := *bestDisk
+		t.Cleanup(func() { _ = os.RemoveAll(res.sub) })
+		return res, true
+	}
+	if bestTmpfs != nil {
+		res := *bestTmpfs
+		t.Cleanup(func() { _ = os.RemoveAll(res.sub) })
+		return res, true
+	}
+	return nonVerityProbeResult{}, false
 }
 
 func TestFsVerityCLIPackInspectVerifyTrimAndManifest(t *testing.T) {
@@ -809,6 +981,243 @@ func TestFsVerityTmpfsFallback(t *testing.T) {
 			require.NoError(t, err, "tmpfs cache repair failed (code=%d): %s", repairCode, repairErr)
 			assertSelectedMatchesExecuted(t, repairOut, repairErr, currentHostLevel)
 			require.Contains(t, repairErr, "exec_mode="+execModeCache)
+		})
+	}
+}
+
+func TestFsVerityCorruptedDigestVerifyAndTrimFailClosed(t *testing.T) {
+	t.Parallel()
+	fullStub := fsVerityFullStubPath()
+	dir := t.TempDir()
+	baseLevel := baselineHostLevel()
+	aliasLevel := fsVerityAliasLevel()
+	variants := map[string]string{
+		baseLevel:        goldenVariantBins[baseLevel],
+		aliasLevel:       goldenVariantBins[aliasLevel],
+		currentHostLevel: goldenVariantBins[currentHostLevel],
+	}
+
+	verityFat := packFsVerityBinary(
+		t, fullStub, dir, "corrupt-verity-source.fat",
+		format.FormatVersion3, []string{fsVerityFlag}, variants,
+	)
+	corruptHostFat := filepath.Join(dir, "corrupt-host-fsverity.fat")
+	resignV3WithCorruptedFsVerityLevel(t, verityFat, corruptHostFat, currentHostLevel)
+
+	t.Run("RustFullStubVerifyFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		env := stubInfoProcessEnvironment(t.TempDir())
+
+		selOut, selErr, selCode, execErr := executeFatBinary(t, corruptHostFat, env, rustFullFlagVerify)
+		require.Error(t, execErr, "expected --microfat:verify to fail on corrupted FsVeritySHA256: %s", selErr)
+		require.NotEqual(t, defaultExitCode, selCode)
+		require.Contains(t, selOut, "[FAIL] Variant "+currentHostLevel)
+		require.Contains(t, selOut, "fs-verity")
+
+		allOut, allErr, allCode, allExecErr := executeFatBinary(t, corruptHostFat, env, rustFullFlagVerify, "--all")
+		require.Error(t, allExecErr, "expected --microfat:verify --all to fail on corrupted FsVeritySHA256: %s", allErr)
+		require.NotEqual(t, defaultExitCode, allCode)
+		require.Contains(t, allOut, "[FAIL] Variant "+currentHostLevel)
+		require.Contains(t, allOut, "fs-verity")
+
+		jsonOut, jsonErr, jsonCode, jsonExecErr := executeFatBinary(
+			t, corruptHostFat, env, rustFullFlagVerify, fsVerityJSONFlag,
+		)
+		require.Error(t, jsonExecErr, "expected --microfat:verify --json to fail on corrupted FsVeritySHA256: %s", jsonErr)
+		require.NotEqual(t, defaultExitCode, jsonCode)
+		rep := unmarshalVerifyJSON(t, jsonOut)
+		require.False(t, rep.Valid)
+		require.Len(t, rep.Variants, rustFullSingleVariantLen)
+		require.Equal(t, currentHostLevel, rep.Variants[0].Level)
+		require.False(t, rep.Variants[0].Valid)
+		require.Contains(t, rep.Variants[0].Error, "fs-verity")
+
+		allJSONOut, allJSONErr, allJSONCode, allJSONExecErr := executeFatBinary(
+			t, corruptHostFat, env, rustFullFlagVerify, "--all", fsVerityJSONFlag,
+		)
+		require.Error(t, allJSONExecErr,
+			"expected --microfat:verify --all --json to fail on corrupted FsVeritySHA256: %s", allJSONErr)
+		require.NotEqual(t, defaultExitCode, allJSONCode)
+		allRep := unmarshalVerifyJSON(t, allJSONOut)
+		require.False(t, allRep.Valid)
+		var failedHost int
+		for _, v := range allRep.Variants {
+			if v.Level == currentHostLevel {
+				require.False(t, v.Valid)
+				require.Contains(t, v.Error, "fs-verity")
+				failedHost++
+			} else {
+				require.True(t, v.Valid, "uncorrupted sibling variant %s should remain valid", v.Level)
+			}
+		}
+		require.Equal(t, rustFullSingleVariantLen, failedHost)
+
+		if baseLevel != currentHostLevel {
+			corruptBaseFat := filepath.Join(t.TempDir(), "corrupt-base-fsverity.fat")
+			resignV3WithCorruptedFsVerityLevel(t, verityFat, corruptBaseFat, baseLevel)
+			baseAllOut, baseAllErr, baseAllCode, baseAllExecErr := executeFatBinary(
+				t, corruptBaseFat, env, rustFullFlagVerify, "--all", fsVerityJSONFlag,
+			)
+			require.Error(t, baseAllExecErr,
+				"expected --microfat:verify --all --json to catch non-selected variant corruption: %s", baseAllErr)
+			require.NotEqual(t, defaultExitCode, baseAllCode)
+			baseRep := unmarshalVerifyJSON(t, baseAllOut)
+			require.False(t, baseRep.Valid)
+		}
+	})
+
+	t.Run("GoCLITrimFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		defaultOut := filepath.Join(workDir, "cli-trimmed-default.fat")
+		_, trimErr, trimCode, execErr := runCLICommand(t, "trim", corruptHostFat, "-o", defaultOut)
+		require.Error(t, execErr, "expected microfat trim to fail on corrupted FsVeritySHA256: %s", trimErr)
+		require.NotEqual(t, defaultExitCode, trimCode)
+		require.Contains(t, trimErr, "fs-verity")
+		_, statErr := os.Stat(defaultOut)
+		require.True(t, os.IsNotExist(statErr), "failed microfat trim must not publish output %s", defaultOut)
+
+		levelOut := filepath.Join(workDir, "cli-trimmed-level.fat")
+		_, lvlErr, lvlCode, lvlExecErr := runCLICommand(
+			t, "trim", corruptHostFat, "-o", levelOut, "--level", currentHostLevel,
+		)
+		require.Error(t, lvlExecErr, "expected microfat trim --level to fail on corrupted FsVeritySHA256: %s", lvlErr)
+		require.NotEqual(t, defaultExitCode, lvlCode)
+		require.Contains(t, lvlErr, "fs-verity")
+		_, lvlStatErr := os.Stat(levelOut)
+		require.True(t, os.IsNotExist(lvlStatErr), "failed microfat trim must not publish output %s", levelOut)
+
+		inPlaceCopy := filepath.Join(workDir, "cli-inplace-corrupt.fat")
+		copyFile(t, corruptHostFat, inPlaceCopy)
+		rawBefore, err := os.ReadFile(inPlaceCopy)
+		require.NoError(t, err)
+		hashBefore := sha256.Sum256(rawBefore)
+
+		_, ipErr, ipCode, ipExecErr := runCLICommand(t, "trim", inPlaceCopy)
+		require.Error(t, ipExecErr, "expected in-place microfat trim to fail on corrupted FsVeritySHA256: %s", ipErr)
+		require.NotEqual(t, defaultExitCode, ipCode)
+		require.Contains(t, ipErr, "fs-verity")
+		rawAfter, err := os.ReadFile(inPlaceCopy)
+		require.NoError(t, err)
+		require.Equal(t, hashBefore, sha256.Sum256(rawAfter), "failed in-place trim must leave source untouched")
+	})
+
+	t.Run("RustStubTrimFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		rustTrimCopy := filepath.Join(workDir, "rust-trim-corrupt.fat")
+		copyFile(t, corruptHostFat, rustTrimCopy)
+		rawBefore, err := os.ReadFile(rustTrimCopy)
+		require.NoError(t, err)
+		hashBefore := sha256.Sum256(rawBefore)
+
+		trimEnv := stubInfoProcessEnvironment(t.TempDir(), rustFullEnvEpoch+"="+fsVerityPinnedEpoch)
+		_, trimErr, trimCode, execErr := executeFatBinary(t, rustTrimCopy, trimEnv, rustStubTrimFlag)
+		require.Error(t, execErr, "expected --microfat:trim to fail on corrupted FsVeritySHA256: %s", trimErr)
+		require.NotEqual(t, defaultExitCode, trimCode)
+		require.Contains(t, trimErr, "fs-verity")
+
+		rawAfter, err := os.ReadFile(rustTrimCopy)
+		require.NoError(t, err)
+		require.Equal(t, hashBefore, sha256.Sum256(rawAfter), "failed --microfat:trim must not modify source binary")
+	})
+}
+
+func TestFsVerityPrewarmIdempotencyOnNonVerityMount(t *testing.T) {
+	t.Parallel()
+	probe, ok := probeNonVerityPrewarmDir(t)
+	if !ok {
+		t.Skip("no non-verity cache directory available on this host")
+	}
+	t.Logf("using non-verity directory %s (fstype=%s, measure=%v, enable=%v)",
+		probe.sub, probe.fsType, probe.measureErr, probe.enableErr)
+
+	fullStub := fsVerityFullStubPath()
+	baseLevel := baselineHostLevel()
+	aliasLevel := fsVerityAliasLevel()
+	variants := map[string]string{
+		baseLevel:  goldenVariantBins[baseLevel],
+		aliasLevel: goldenVariantBins[aliasLevel],
+	}
+	fatBin := packFsVerityBinary(
+		t, fullStub, t.TempDir(), "nonverity-prewarm-idempotent.fat",
+		format.FormatVersion3, []string{fsVerityFlag}, variants,
+	)
+
+	type prewarmEntryState struct {
+		path string
+		stat unix.Stat_t
+	}
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, cacheDir string) format.PrewarmTelemetry
+	}{
+		{
+			name: "GoCLI",
+			run: func(t *testing.T, cacheDir string) format.PrewarmTelemetry {
+				t.Helper()
+				out, errOut, code, err := runCLICommand(
+					t, "prewarm", fatBin, "--all", "--cache-dir", cacheDir, fsVerityJSONFlag,
+				)
+				require.NoError(t, err, "cli prewarm --all --json failed (code=%d): %s", code, errOut)
+				return unmarshalPrewarmJSON(t, out)
+			},
+		},
+		{
+			name: "RustFullStub",
+			run: func(t *testing.T, cacheDir string) format.PrewarmTelemetry {
+				t.Helper()
+				env := stubInfoProcessEnvironment(cacheDir)
+				out, errOut, code, err := executeFatBinary(t, fatBin, env, fsVerityMetaPrewarmAll)
+				require.NoError(t, err, "stub prewarm=all,json failed (code=%d): %s", code, errOut)
+				return unmarshalPrewarmJSON(t, out)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cacheDir := filepath.Join(probe.sub, "prewarm-"+tc.name)
+
+			first := tc.run(t, cacheDir)
+			require.Len(t, first.Results, len(variants))
+			recorded := make(map[string]prewarmEntryState, len(variants))
+			for _, r := range first.Results {
+				require.True(t, r.Valid, "run 1 variant %s invalid: %s", r.Level, r.Error)
+				require.False(t, r.AlreadyCached, "run 1 variant %s should extract into empty cache", r.Level)
+				require.Equal(t, format.PrewarmStatusExtracted, r.Status)
+				require.FileExists(t, r.CachedPath)
+
+				_, _, _, measErr := measureFsVerityOnPath(t, r.CachedPath)
+				require.Error(t, measErr, "non-verity cache entry must not have fs-verity enabled")
+				if errors.Is(probe.measureErr, unix.ENODATA) {
+					require.ErrorIs(t, measErr, unix.ENODATA)
+				}
+
+				var st unix.Stat_t
+				require.NoError(t, unix.Stat(r.CachedPath, &st))
+				recorded[r.Level] = prewarmEntryState{path: r.CachedPath, stat: st}
+			}
+
+			second := tc.run(t, cacheDir)
+			require.Len(t, second.Results, len(variants))
+			for _, r := range second.Results {
+				require.True(t, r.Valid, "run 2 variant %s invalid: %s", r.Level, r.Error)
+				require.True(t, r.AlreadyCached,
+					"run 2 variant %s must report already_cached=true on non-verity mount (fstype=%s, measure=%v)",
+					r.Level, probe.fsType, probe.measureErr)
+				require.Equal(t, format.PrewarmStatusAlreadyCached, r.Status)
+
+				prev, exists := recorded[r.Level]
+				require.True(t, exists, "unexpected variant %s in run 2", r.Level)
+				require.Equal(t, prev.path, r.CachedPath)
+
+				var stAfter unix.Stat_t
+				require.NoError(t, unix.Stat(r.CachedPath, &stAfter))
+				require.Equal(t, prev.stat.Dev, stAfter.Dev, "variant %s device changed on 2nd prewarm", r.Level)
+				require.Equal(t, prev.stat.Ino, stAfter.Ino, "variant %s inode changed on 2nd prewarm", r.Level)
+				require.Equal(t, prev.stat.Mtim, stAfter.Mtim, "variant %s mtime changed on 2nd prewarm", r.Level)
+			}
 		})
 	}
 }

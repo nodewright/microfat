@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
@@ -52,6 +53,11 @@ type TierValidationOptions struct {
 	EmitAbsentNoteWarning bool
 	Warn                  WarnFunc
 }
+
+var (
+	errMicrofatNoteInvalid = errors.New("invalid MICROFAT stub provenance note")
+	errGNUPropNoteInvalid  = errors.New("invalid GNU property note")
+)
 
 var validARM64BuildTiers = map[string]struct{}{
 	"v8.0": {}, "v8.1": {}, "v8.2": {}, "v8.3": {}, "v8.4": {},
@@ -398,7 +404,13 @@ func extractMicrofatStubNoteReaderAt(r readAtSizer, fileSize uint64, f *elf.File
 		if err != nil {
 			return nil, false, err
 		}
-		kv, found, err := parseMicrofatNoteSegment(data, f.ByteOrder, p.Align)
+		kv, found, err := parseELFNoteWithAlignFallback(
+			p.Align,
+			errMicrofatNoteInvalid,
+			func(align uint64) (map[string]string, bool, error) {
+				return parseMicrofatNoteSegment(data, f.ByteOrder, align)
+			},
+		)
 		if err != nil || found {
 			return kv, found, err
 		}
@@ -429,7 +441,13 @@ func extractX86ISA1NeededReaderAt(r readAtSizer, fileSize uint64, f *elf.File) (
 		if err != nil {
 			return 0, false, err
 		}
-		segMask, segFound, err := parseNoteSegmentX86ISA1Needed(data, f.ByteOrder, p.Align)
+		segMask, segFound, err := parseELFNoteWithAlignFallback(
+			p.Align,
+			errGNUPropNoteInvalid,
+			func(align uint64) (uint32, bool, error) {
+				return parseNoteSegmentX86ISA1Needed(data, f.ByteOrder, align)
+			},
+		)
 		if err != nil {
 			return 0, false, err
 		}
@@ -451,6 +469,21 @@ func alignUp4(n uint64) uint64 {
 
 func alignUp8(n uint64) uint64 {
 	return (n + elfNoteAlign8 - 1) &^ (elfNoteAlign8 - 1)
+}
+
+func parseELFNoteWithAlignFallback[T any](
+	pAlign uint64,
+	invalidErr error,
+	parse func(align uint64) (T, bool, error),
+) (T, bool, error) {
+	val, found, err := parse(pAlign)
+	if (err != nil || !found) && !errors.Is(err, invalidErr) && pAlign == elfNoteAlign8 {
+		fbVal, fbFound, fbErr := parse(elfNoteAlign)
+		if (fbErr == nil && (fbFound || err != nil)) || errors.Is(fbErr, invalidErr) {
+			return fbVal, fbFound, fbErr
+		}
+	}
+	return val, found, err
 }
 
 func iterateELFNotes(
@@ -486,11 +519,19 @@ func iterateELFNotes(
 		nameBytes := data[pos : pos+uint64(namesz)]
 		pos += nameStep
 
-		if uint64(descsz) > total-pos || descStep > total-pos {
+		if uint64(descsz) > total-pos {
 			return fmt.Errorf("truncated ELF note descriptor (%d bytes)", descsz)
 		}
 		descBytes := data[pos : pos+uint64(descsz)]
-		pos += descStep
+		switch {
+		case descStep <= total-pos:
+			pos += descStep
+		case uint64(descsz) == total-pos:
+			// Final note descriptor in a section or segment may omit trailing alignment padding at EOF.
+			pos = total
+		default:
+			return fmt.Errorf("truncated ELF note descriptor (%d bytes)", descsz)
+		}
 
 		trimmedName := string(bytes.TrimRight(nameBytes, "\x00"))
 		stop, err := visit(trimmedName, noteType, descBytes)
@@ -511,7 +552,7 @@ func parseNoteSegmentX86ISA1Needed(data []byte, order binary.ByteOrder, pAlign u
 		if owner == gnuNoteOwner && noteType == ntGNUPropertyType0 {
 			noteMask, noteFound, err := parseGNUPropertyX86ISA1Needed(desc, order)
 			if err != nil {
-				return false, err
+				return false, fmt.Errorf("%w: %w", errGNUPropNoteInvalid, err)
 			}
 			if noteFound {
 				mask |= noteMask
@@ -576,7 +617,7 @@ func parseMicrofatNoteSegment(data []byte, order binary.ByteOrder, pAlign uint64
 		if owner == microfatStubNoteName && noteType == microfatStubNoteType {
 			parsed, err := parseMicrofatStubNoteDesc(desc)
 			if err != nil {
-				return false, err
+				return false, fmt.Errorf("%w: %w", errMicrofatNoteInvalid, err)
 			}
 			kv = parsed
 			found = true

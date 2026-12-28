@@ -1,6 +1,11 @@
 package microarch
 
 import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,15 +27,9 @@ func TestARM64RustTargetFeatures(t *testing.T) {
 		{tier: ARM64v8_4, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod"},
 		{tier: ARM64v8_5, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit"},
 		{tier: ARM64v8_6, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16"},
-		{tier: ARM64v8_7, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+wfxt"},
-		{tier: ARM64v8_8, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+wfxt,+mops,+hbc"},
-		{tier: ARM64v8_9, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+wfxt,+mops,+hbc,+gcs,+the"},
 		{tier: ARM64v9_0, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+sve"},
 		{tier: ARM64v9_1, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve"},
 		{tier: ARM64v9_2, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2"},
-		{tier: ARM64v9_3, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2,+sme"},
-		{tier: ARM64v9_4, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2,+sme"},
-		{tier: ARM64v9_5, expected: "+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2,+sme,+sme2"},
 	}
 
 	for _, tc := range tests {
@@ -47,6 +46,26 @@ func TestARM64RustTargetFeatures(t *testing.T) {
 			assert.Equal(t, tc.expected, strings.Join(again, ","))
 		})
 	}
+
+	t.Run("unstable rust #162235 tiers fail closed", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			tier         string
+			wantFallback string
+		}{
+			{tier: ARM64v8_7, wantFallback: ARM64v8_6},
+			{tier: ARM64v8_8, wantFallback: ARM64v8_6},
+			{tier: ARM64v8_9, wantFallback: ARM64v8_6},
+			{tier: ARM64v9_3, wantFallback: ARM64v9_2},
+			{tier: ARM64v9_4, wantFallback: ARM64v9_2},
+			{tier: ARM64v9_5, wantFallback: ARM64v9_2},
+		} {
+			_, err := ARM64RustTargetFeatures(tc.tier)
+			require.Error(t, err, "expected unstable tier %s to fail closed", tc.tier)
+			assert.Contains(t, err.Error(), "rust-lang/rust#162235")
+			assert.Contains(t, err.Error(), tc.wantFallback)
+		}
+	})
 
 	t.Run("prefixed and invalid tiers", func(t *testing.T) {
 		t.Parallel()
@@ -82,12 +101,12 @@ func TestCanonicalRustflagsForTier(t *testing.T) {
 			expected: []string{"-C", "target-feature=+neon,+lse,+crc,+fp16"},
 		},
 		{
-			name: "arm64 v9.5",
+			name: "arm64 v9.2",
 			arch: ArchARM64,
-			tier: ARM64v9_5,
+			tier: ARM64v9_2,
 			expected: []string{
 				"-C",
-				"target-feature=+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2,+sme,+sme2",
+				"target-feature=+neon,+lse,+crc,+fp16,+jsconv,+fcma,+rcpc,+dpb,+dotprod,+dit,+i8mm,+bf16,+sve,+sve2",
 			},
 		},
 	}
@@ -102,7 +121,7 @@ func TestCanonicalRustflagsForTier(t *testing.T) {
 		})
 	}
 
-	t.Run("all supported tiers round-trip validation", func(t *testing.T) {
+	t.Run("all supported tiers round-trip validation and unstable tiers fail closed", func(t *testing.T) {
 		t.Parallel()
 		for _, tier := range []string{AMD64v1, AMD64v2, AMD64v3, AMD64v4} {
 			flags, err := CanonicalRustflagsForTier(ArchAMD64, tier)
@@ -111,6 +130,11 @@ func TestCanonicalRustflagsForTier(t *testing.T) {
 		}
 		for _, req := range arm64LevelRequirements {
 			flags, err := CanonicalRustflagsForTier(ArchARM64, req.Level)
+			if _, gated := arm64UnstableRustTiers[req.Level]; gated {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "rust-lang/rust#162235")
+				continue
+			}
 			require.NoError(t, err)
 			require.NoError(t, ValidateRustflagsForTier(ArchARM64, req.Level, flags))
 		}
@@ -273,7 +297,8 @@ func TestValidateRustflagsForTier_AMD64(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "v1 accepts x86-64", tier: AMD64v1, flags: []string{"-C", "target-cpu=x86-64"}},
-		{name: "v1 accepts x86-64-v1", tier: AMD64v1, flags: []string{"-Ctarget-cpu=x86-64-v1"}},
+		{name: "v1 rejects x86-64-v1", tier: AMD64v1, flags: []string{"-Ctarget-cpu=x86-64-v1"}, wantErr: true},
+		{name: "v3 rejects x86-64-v1", tier: AMD64v3, flags: []string{"-C", "target-cpu=x86-64-v1"}, wantErr: true},
 		{name: "v3 accepts x86-64-v2", tier: AMD64v3, flags: []string{"-C", "target-cpu=x86-64-v2"}},
 		{name: "v2 rejects x86-64-v3", tier: AMD64v2, flags: []string{"-C", "target-cpu=x86-64-v3"}, wantErr: true},
 		{name: "v4 rejects native", tier: AMD64v4, flags: []string{"-C", "target-cpu=native"}, wantErr: true},
@@ -283,18 +308,22 @@ func TestValidateRustflagsForTier_AMD64(t *testing.T) {
 		{name: "v1 accepts +crt-static", tier: AMD64v1, flags: []string{"-Ctarget-feature=+crt-static"}},
 		{name: "v1 accepts negated avx2", tier: AMD64v1, flags: []string{"-C", "target-feature=-avx2"}},
 		{name: "v1 accepts +sse2", tier: AMD64v1, flags: []string{"-C", "target-feature=+sse,+sse2"}},
+		{name: "v1 rejects pruned +cmov", tier: AMD64v1, flags: []string{"-C", "target-feature=+cmov"}, wantErr: true},
+		{name: "v1 rejects pruned +cx8", tier: AMD64v1, flags: []string{"-C", "target-feature=+cx8"}, wantErr: true},
 		{name: "v1 rejects +sse4.2", tier: AMD64v1, flags: []string{"-C", "target-feature=+sse4.2"}, wantErr: true},
 		{
 			name:  "v2 accepts all v2 features",
 			tier:  AMD64v2,
-			flags: []string{"-C", "target-feature=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+cmpxchg16b,+lahfsahf"},
+			flags: []string{"-C", "target-feature=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cmpxchg16b,+lahfsahf"},
 		},
+		{name: "v2 rejects pruned +cx16", tier: AMD64v2, flags: []string{"-C", "target-feature=+cx16"}, wantErr: true},
 		{name: "v2 rejects +avx2", tier: AMD64v2, flags: []string{"-Ctarget-feature=+avx2"}, wantErr: true},
 		{
 			name:  "v3 accepts all v3 features",
 			tier:  AMD64v3,
-			flags: []string{"-C", "target-feature=+avx,+avx2,+bmi1,+bmi2,+fma,+f16c,+lzcnt,+movbe"},
+			flags: []string{"-C", "target-feature=+avx,+avx2,+bmi1,+bmi2,+fma,+f16c,+lzcnt,+movbe,+xsave"},
 		},
+		{name: "v3 rejects pruned +osxsave", tier: AMD64v3, flags: []string{"-C", "target-feature=+osxsave"}, wantErr: true},
 		{name: "v3 rejects +avx512f", tier: AMD64v3, flags: []string{"-C", "target-feature=+avx512f"}, wantErr: true},
 		{
 			name:  "v4 accepts all v4 features",
@@ -330,12 +359,13 @@ func TestValidateRustflagsForTier_ARM64(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "accepts generic cpu", tier: ARM64v8_0, flags: []string{"-C", "target-cpu=generic"}},
-		{name: "rejects native cpu", tier: ARM64v9_5, flags: []string{"-C", "target-cpu=native"}, wantErr: true},
+		{name: "rejects native cpu", tier: ARM64v9_2, flags: []string{"-C", "target-cpu=native"}, wantErr: true},
 		{name: "rejects neoverse-n1", tier: ARM64v8_2, flags: []string{"-Ctarget-cpu=neoverse-n1"}, wantErr: true},
 		{name: "rejects cortex-a72", tier: ARM64v8_0, flags: []string{"-C", "target-cpu=cortex-a72"}, wantErr: true},
 		{name: "rejects apple-m1", tier: ARM64v8_5, flags: []string{"-C", "target-cpu=apple-m1"}, wantErr: true},
 		{name: "allows -crt-static and +crt-static", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+crt-static,-crt-static,-neon"}},
-		{name: "v8.0 accepts +neon and +v8a", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+neon,+v8a"}},
+		{name: "v8.0 accepts +neon", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+neon"}},
+		{name: "v8.0 rejects pruned +v8a", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+v8a"}, wantErr: true},
 		{name: "v8.0 rejects +v8.0a", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+v8.0a"}, wantErr: true},
 		{name: "v8.0 rejects +lse", tier: ARM64v8_0, flags: []string{"-C", "target-feature=+lse"}, wantErr: true},
 		{name: "v8.1 accepts +lse,+crc", tier: ARM64v8_1, flags: []string{"-C", "target-feature=+lse,+crc"}},
@@ -348,24 +378,29 @@ func TestValidateRustflagsForTier_ARM64(t *testing.T) {
 		{name: "v8.4 accepts +dpb,+dotprod", tier: ARM64v8_4, flags: []string{"-C", "target-feature=+dpb,+dotprod"}},
 		{name: "v8.5 accepts +dit", tier: ARM64v8_5, flags: []string{"-C", "target-feature=+dit"}},
 		{name: "v8.6 accepts +i8mm,+bf16", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+i8mm,+bf16"}},
-		{name: "v8.7 accepts +wfxt", tier: ARM64v8_7, flags: []string{"-C", "target-feature=+wfxt"}},
-		{name: "v8.8 accepts +mops,+hbc", tier: ARM64v8_8, flags: []string{"-C", "target-feature=+mops,+hbc"}},
-		{name: "v8.9 accepts +gcs,+the", tier: ARM64v8_9, flags: []string{"-C", "target-feature=+gcs,+the"}},
-		{name: "v8.9 rejects +v8.9a meta-feature", tier: ARM64v8_9, flags: []string{"-C", "target-feature=+v8.9a"}, wantErr: true},
+		{name: "v8.6 rejects unstable +wfxt", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+wfxt"}, wantErr: true},
+		{name: "v8.6 rejects unstable +mops", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+mops"}, wantErr: true},
+		{name: "v8.6 rejects unstable +hbc", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+hbc"}, wantErr: true},
+		{name: "v8.6 rejects pruned +gcs", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+gcs"}, wantErr: true},
+		{name: "v8.6 rejects pruned +the", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+the"}, wantErr: true},
+		{name: "v8.7 fails closed under #162235", tier: ARM64v8_7, flags: nil, wantErr: true},
+		{name: "v8.8 fails closed under #162235", tier: ARM64v8_8, flags: nil, wantErr: true},
+		{name: "v8.9 fails closed under #162235", tier: ARM64v8_9, flags: nil, wantErr: true},
 		{name: "v9.0 accepts +sve", tier: ARM64v9_0, flags: []string{"-C", "target-feature=+sve"}},
 		{name: "v9.0 rejects +v9a meta-feature", tier: ARM64v9_0, flags: []string{"-C", "target-feature=+v9a"}, wantErr: true},
 		{name: "v9.0 rejects +i8mm (DAG incomparable with v8.6)", tier: ARM64v9_0, flags: []string{"-C", "target-feature=+i8mm"}, wantErr: true},
 		{name: "v8.6 rejects +sve (DAG incomparable with v9.0)", tier: ARM64v8_6, flags: []string{"-C", "target-feature=+sve"}, wantErr: true},
-		{name: "v8.9 rejects +sve", tier: ARM64v8_9, flags: []string{"-C", "target-feature=+sve"}, wantErr: true},
-		{name: "v9.2 accepts +sve2 and rejects +wfxt", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+sve2"}},
-		{name: "v9.2 rejects +wfxt (v8.7 branch)", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+wfxt"}, wantErr: true},
-		{name: "v9.3 accepts +sme", tier: ARM64v9_3, flags: []string{"-C", "target-feature=+sme"}},
-		{name: "v9.5 rejects +v9.4a meta-feature", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+v9.4a"}, wantErr: true},
-		{name: "v9.5 accepts +sme2", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+sme2"}},
-		{name: "v9.5 rejects +v9.5a meta-feature", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+v9.5a"}, wantErr: true},
-		{name: "rejects v9.6a", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+v9.6a"}, wantErr: true},
-		{name: "rejects v9.7a", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+v9.7a"}, wantErr: true},
-		{name: "rejects unrecognized feature", tier: ARM64v9_5, flags: []string{"-C", "target-feature=+rcpc3"}, wantErr: true},
+		{name: "v9.2 accepts +sve2", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+sve2"}},
+		{name: "v9.2 rejects unstable +wfxt", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+wfxt"}, wantErr: true},
+		{name: "v9.2 rejects unstable +sme", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+sme"}, wantErr: true},
+		{name: "v9.2 rejects unstable +sme2", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+sme2"}, wantErr: true},
+		{name: "v9.2 rejects +v9.2a meta-feature", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+v9.2a"}, wantErr: true},
+		{name: "v9.3 fails closed under #162235", tier: ARM64v9_3, flags: nil, wantErr: true},
+		{name: "v9.4 fails closed under #162235", tier: ARM64v9_4, flags: nil, wantErr: true},
+		{name: "v9.5 fails closed under #162235", tier: ARM64v9_5, flags: nil, wantErr: true},
+		{name: "rejects v9.6a", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+v9.6a"}, wantErr: true},
+		{name: "rejects v9.7a", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+v9.7a"}, wantErr: true},
+		{name: "rejects unrecognized feature", tier: ARM64v9_2, flags: []string{"-C", "target-feature=+rcpc3"}, wantErr: true},
 	}
 
 	for _, tc := range tests {
@@ -392,8 +427,22 @@ func TestValidateRustflagsForTier_ARM64(t *testing.T) {
 			"ssve-fp8fma", "ssve-fp8dot2", "ssve-fp8dot4",
 		}
 		for _, feat := range rejected {
-			err := ValidateRustflagsForTier(ArchARM64, ARM64v9_5, []string{"-C", "target-feature=+" + feat})
+			err := ValidateRustflagsForTier(ArchARM64, ARM64v9_2, []string{"-C", "target-feature=+" + feat})
 			require.Error(t, err, "expected optional extension +%s to be rejected", feat)
+		}
+	})
+
+	t.Run("unstable #162235 tiers and features cite issue in ValidateRustflagsForTier", func(t *testing.T) {
+		t.Parallel()
+		for _, tier := range []string{ARM64v8_7, ARM64v8_8, ARM64v8_9, ARM64v9_3, ARM64v9_4, ARM64v9_5} {
+			err := ValidateRustflagsForTier(ArchARM64, tier, []string{"-C", "opt-level=3"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "rust-lang/rust#162235")
+		}
+		for _, feat := range []string{"wfxt", "mops", "hbc", "sme", "sme2"} {
+			err := ValidateRustflagsForTier(ArchARM64, ARM64v9_2, []string{"-C", "target-feature=+" + feat})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "rust-lang/rust#162235")
 		}
 	})
 }
@@ -483,4 +532,124 @@ func TestValidateRustflagsForTier_CodegenAliasAndUnderscores(t *testing.T) {
 		require.Error(t, validateTargetCPUForTier("riscv64", "v1", "generic"))
 		require.Error(t, validatePositiveISAFeature("riscv64", "v1", "avx2"))
 	})
+}
+
+func resolveInstalledRustTarget(t *testing.T, rustcBin string, candidates []string) string {
+	t.Helper()
+	for _, triple := range candidates {
+		// #nosec G204 -- controlled rustc target probe in test fixture
+		out, err := exec.CommandContext(context.Background(), rustcBin, "--print", "target-libdir", "--target", triple).Output()
+		if err != nil {
+			continue
+		}
+		libdir := strings.TrimSpace(string(out))
+		if libdir == "" {
+			continue
+		}
+		if st, statErr := os.Stat(libdir); statErr == nil && st.IsDir() {
+			return triple
+		}
+	}
+	return ""
+}
+
+func runRustcMetadataCompile(t *testing.T, rustcBin, triple, srcPath, outPath string, flags []string) (string, error) {
+	t.Helper()
+	args := make([]string, 0, len(flags)+8)
+	args = append(args, "--crate-type", "lib", "--emit=metadata", "-D", "warnings", "--target", triple)
+	args = append(args, flags...)
+	args = append(args, "-o", outPath, srcPath)
+
+	// #nosec G204 -- controlled rustc metadata validation in unit test
+	cmd := exec.CommandContext(context.Background(), rustcBin, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(stderr.String()), err
+}
+
+func TestCanonicalRustflags_LiveRustc(t *testing.T) {
+	t.Parallel()
+
+	rustcBin, err := exec.LookPath("rustc")
+	if err != nil {
+		t.Skip("rustc not found in PATH")
+	}
+
+	amd64Triple := resolveInstalledRustTarget(t, rustcBin, []string{"x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"})
+	arm64Triple := resolveInstalledRustTarget(t, rustcBin, []string{"aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"})
+	if amd64Triple == "" && arm64Triple == "" {
+		t.Skip("no Linux amd64 or arm64 rustc target libdir installed")
+	}
+
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "lib.rs")
+	require.NoError(t, os.WriteFile(srcPath, []byte("pub fn probe(v: u64) -> u64 { v.wrapping_add(1) }\n"), 0o600))
+
+	if amd64Triple != "" {
+		t.Run("amd64 canonical tiers compile warning-free", func(t *testing.T) {
+			t.Parallel()
+			for _, tier := range []string{AMD64v1, AMD64v2, AMD64v3, AMD64v4} {
+				flags, flagErr := CanonicalRustflagsForTier(ArchAMD64, tier)
+				require.NoError(t, flagErr)
+				outPath := filepath.Join(tmpDir, "amd64_"+tier+".rmeta")
+				stderr, compileErr := runRustcMetadataCompile(t, rustcBin, amd64Triple, srcPath, outPath, flags)
+				require.NoErrorf(t, compileErr, "rustc failed for amd64 %s (%v): %s", tier, flags, stderr)
+				assert.Emptyf(t, stderr, "expected zero rustc warnings for amd64 %s (%v)", tier, flags)
+			}
+		})
+
+		t.Run("amd64 pruned and rejected flags emit rustc diagnostics", func(t *testing.T) {
+			t.Parallel()
+			for idx, badFlags := range [][]string{
+				{"-C", "target-cpu=x86-64-v1"},
+				{"-C", "target-feature=+cx16"},
+				{"-C", "target-feature=+osxsave"},
+				{"-C", "target-feature=+cmov"},
+				{"-C", "target-feature=+cx8"},
+			} {
+				outPath := filepath.Join(tmpDir, "amd64_bad_"+string(rune('a'+idx))+".rmeta")
+				stderr, compileErr := runRustcMetadataCompile(t, rustcBin, amd64Triple, srcPath, outPath, badFlags)
+				assert.Truef(t, compileErr != nil || stderr != "",
+					"expected rustc error or warning for rejected amd64 flags %v", badFlags)
+			}
+		})
+	}
+
+	if arm64Triple != "" {
+		t.Run("arm64 supported canonical tiers compile warning-free", func(t *testing.T) {
+			t.Parallel()
+			supportedARM64 := []string{
+				ARM64v8_0, ARM64v8_1, ARM64v8_2, ARM64v8_3, ARM64v8_4, ARM64v8_5, ARM64v8_6,
+				ARM64v9_0, ARM64v9_1, ARM64v9_2,
+			}
+			for _, tier := range supportedARM64 {
+				flags, flagErr := CanonicalRustflagsForTier(ArchARM64, tier)
+				require.NoError(t, flagErr)
+				outPath := filepath.Join(tmpDir, "arm64_"+tier+".rmeta")
+				stderr, compileErr := runRustcMetadataCompile(t, rustcBin, arm64Triple, srcPath, outPath, flags)
+				require.NoErrorf(t, compileErr, "rustc failed for arm64 %s (%v): %s", tier, flags, stderr)
+				assert.Emptyf(t, stderr, "expected zero rustc warnings for arm64 %s (%v)", tier, flags)
+			}
+		})
+
+		t.Run("arm64 pruned and #162235 unstable flags emit rustc diagnostics", func(t *testing.T) {
+			t.Parallel()
+			for idx, badFlags := range [][]string{
+				{"-C", "target-feature=+gcs"},
+				{"-C", "target-feature=+the"},
+				{"-C", "target-feature=+v8a"},
+				{"-C", "target-feature=+wfxt"},
+				{"-C", "target-feature=+mops"},
+				{"-C", "target-feature=+hbc"},
+				{"-C", "target-feature=+sme"},
+				{"-C", "target-feature=+sme2"},
+			} {
+				outPath := filepath.Join(tmpDir, "arm64_bad_"+string(rune('a'+idx))+".rmeta")
+				stderr, compileErr := runRustcMetadataCompile(t, rustcBin, arm64Triple, srcPath, outPath, badFlags)
+				assert.Truef(t, compileErr != nil || stderr != "",
+					"expected rustc error or warning for gated/pruned arm64 flags %v", badFlags)
+			}
+		})
+	}
 }

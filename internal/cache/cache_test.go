@@ -1,3 +1,5 @@
+//go:build unix || linux || darwin || freebsd || openbsd || netbsd
+
 package cache
 
 import (

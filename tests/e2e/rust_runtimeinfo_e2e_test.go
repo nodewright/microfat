@@ -4,6 +4,7 @@ package e2e_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,19 +18,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const rustRTInfoProbeCrate = "rust_rtinfo_probe"
+const (
+	rustRTInfoProbeCrate    = "rust_rtinfo_probe"
+	rustRTInfoStatusInvalid = "invalid"
+	rustRTInfoStatusMissing = "missing"
+	rustRTInfoNonUTF8Suffix = "-\xff\xfe"
+)
 
 type rustRTInfoReport struct {
 	DispatchMode       string `json:"dispatch_mode"`
 	DispatchStatus     string `json:"dispatch_status"`
+	ExecModeStatus     string `json:"exec_mode_status"`
 	SelectedVariant    string `json:"selected_variant"`
 	SelectedSHA256     string `json:"selected_sha256"`
+	SelectedSHAStatus  string `json:"selected_sha256_status"`
 	SelectedSizeBytes  int64  `json:"selected_size_bytes"`
+	SelectedSizeStatus string `json:"selected_size_status"`
 	OriginalExe        string `json:"original_executable"`
 	OriginalStatus     string `json:"original_status"`
+	CgroupCPUsStatus   string `json:"cgroup_cpus_status"`
+	CgroupGOGCStatus   string `json:"cgroup_gogc_status"`
+	GoMemLimitStatus   string `json:"gomemlimit_status"`
 	ResolvedOK         bool   `json:"resolved_ok"`
 	ResolvedOrigin     string `json:"resolved_origin"`
 	ResolvedPath       string `json:"resolved_path"`
+	ResolvedPathHex    string `json:"resolved_path_hex"`
 	ResolvedErr        string `json:"resolved_error"`
 	ResolvedErrKind    string `json:"resolved_error_kind"`
 	HasGoMemLimit      bool   `json:"has_gomemlimit"`
@@ -76,13 +89,35 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn path_hex(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    hex_encode(path.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_hex(path: &std::path::Path) -> String {
+    hex_encode(path.to_string_lossy().as_bytes())
+}
+
 fn main() {
     let snap = read();
-    let (ok, origin, path, err_msg, err_kind) = match resolve_verified_executable() {
+    let (ok, origin, path, path_hex_str, err_msg, err_kind) = match resolve_verified_executable() {
         Ok(v) => (
             true,
             v.origin.as_str().to_string(),
             v.path.to_string_lossy().into_owned(),
+            path_hex(&v.path),
             String::new(),
             String::new(),
         ),
@@ -93,7 +128,7 @@ fn main() {
                 ExecutableError::InvalidContainer(_) => "invalid_container",
                 ExecutableError::Io(_) => "io",
             };
-            (false, String::new(), String::new(), e.to_string(), kind.to_string())
+            (false, String::new(), String::new(), String::new(), e.to_string(), kind.to_string())
         }
     };
 
@@ -123,22 +158,31 @@ fn main() {
     let cleaned_has_go_custom = cleaned.iter().any(|e| e == "GOMAXPROCS=4");
 
     println!(
-        "{{\"dispatch_mode\":\"{}\",\"dispatch_status\":\"{}\",\"selected_variant\":\"{}\",\
-\"selected_sha256\":\"{}\",\"selected_size_bytes\":{},\"original_executable\":\"{}\",\
-\"original_status\":\"{}\",\"resolved_ok\":{},\"resolved_origin\":\"{}\",\"resolved_path\":\"{}\",\
-\"resolved_error\":\"{}\",\"resolved_error_kind\":\"{}\",\"has_gomemlimit\":{},\"has_gomaxprocs\":{},\
-\"has_gogc\":{},\"cleaned_has_internal\":{},\"cleaned_has_exec_mode\":{},\
-\"cleaned_has_go_match\":{},\"cleaned_has_go_custom\":{}}}",
+        "{{\"dispatch_mode\":\"{}\",\"dispatch_status\":\"{}\",\"exec_mode_status\":\"{}\",\
+\"selected_variant\":\"{}\",\"selected_sha256\":\"{}\",\"selected_sha256_status\":\"{}\",\
+\"selected_size_bytes\":{},\"selected_size_status\":\"{}\",\"original_executable\":\"{}\",\
+\"original_status\":\"{}\",\"cgroup_cpus_status\":\"{}\",\"cgroup_gogc_status\":\"{}\",\
+\"gomemlimit_status\":\"{}\",\"resolved_ok\":{},\"resolved_origin\":\"{}\",\"resolved_path\":\"{}\",\
+\"resolved_path_hex\":\"{}\",\"resolved_error\":\"{}\",\"resolved_error_kind\":\"{}\",\
+\"has_gomemlimit\":{},\"has_gomaxprocs\":{},\"has_gogc\":{},\"cleaned_has_internal\":{},\
+\"cleaned_has_exec_mode\":{},\"cleaned_has_go_match\":{},\"cleaned_has_go_custom\":{}}}",
         json_escape(snap.launcher.dispatch_mode.value.as_deref().unwrap_or("")),
         snap.launcher.dispatch_mode.status.as_str(),
+        snap.launcher.exec_mode.status.as_str(),
         json_escape(snap.launcher.selected_variant.value.as_deref().unwrap_or("")),
         json_escape(snap.launcher.selected_sha256.value.as_deref().unwrap_or("")),
+        snap.launcher.selected_sha256.status.as_str(),
         snap.launcher.selected_size_bytes.value.unwrap_or(0),
+        snap.launcher.selected_size_bytes.status.as_str(),
         json_escape(snap.launcher.original_executable.value.as_deref().unwrap_or("")),
         snap.launcher.original_executable.status.as_str(),
+        snap.launcher.cgroup.cpu_quota.status.as_str(),
+        snap.launcher.cgroup.recommended_gogc.status.as_str(),
+        snap.configured.gomemlimit.status.as_str(),
         ok,
         json_escape(&origin),
         json_escape(&path),
+        json_escape(&path_hex_str),
         json_escape(&err_msg),
         json_escape(&err_kind),
         snap.configured.gomemlimit.is_present(),
@@ -222,6 +266,31 @@ func TestRustRuntimeInfo_E2E(t *testing.T) {
 		assert.True(t, rep.CleanedHasExecMode)
 		assert.False(t, rep.CleanedHasGoMatch)
 		assert.True(t, rep.CleanedHasGoCustom)
+	})
+
+	t.Run("non_utf8_env_vars_report_invalid", func(t *testing.T) {
+		nonUTF8Val := "bad" + rustRTInfoNonUTF8Suffix
+		env := []string{
+			"MICROFAT_ORIGINAL_EXE=" + nonUTF8Val,
+			"MICROFAT_EXEC_MODE=" + nonUTF8Val,
+			"MICROFAT_SELECTED_SHA256=" + nonUTF8Val,
+			"MICROFAT_SELECTED_SIZE=" + nonUTF8Val,
+			"MICROFAT_CGROUP_CPUS=" + nonUTF8Val,
+			"MICROFAT_CGROUP_GOGC=" + nonUTF8Val,
+			"GOMEMLIMIT=" + nonUTF8Val,
+		}
+		stdout, stderr, exitCode, runErr := executeFatBinary(t, lowBin, env)
+		require.NoError(t, runErr, "exit=%d stderr=%s", exitCode, stderr)
+		rep := parseRTInfoReport(t, stdout, stderr)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.OriginalStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.ExecModeStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.SelectedSHAStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.SelectedSizeStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.CgroupCPUsStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.CgroupGOGCStatus)
+		assert.Equal(t, rustRTInfoStatusInvalid, rep.GoMemLimitStatus)
+		assert.True(t, rep.ResolvedOK, "err=%s", rep.ResolvedErr)
+		assert.Equal(t, execModeNative, rep.ResolvedOrigin)
 	})
 
 	for _, fmtVer := range []int{rustFormatV2, rustFormatV3} {
@@ -316,10 +385,52 @@ func TestRustRuntimeInfo_E2E(t *testing.T) {
 				stdout, runStderr, exitCode, runErr := executeFatBinary(t, fatPath, env)
 				require.NoError(t, runErr, "exit=%d stderr=%s", exitCode, runStderr)
 				rep := parseRTInfoReport(t, stdout, runStderr)
-				assert.Equal(t, "missing", rep.DispatchStatus)
-				assert.Equal(t, "missing", rep.OriginalStatus)
+				assert.Equal(t, rustRTInfoStatusMissing, rep.DispatchStatus)
+				assert.Equal(t, rustRTInfoStatusMissing, rep.OriginalStatus)
 				assert.False(t, rep.ResolvedOK)
 				assert.Equal(t, "invalid_hint", rep.ResolvedErrKind)
+			})
+
+			t.Run("non_utf8_cache_dir", func(t *testing.T) {
+				nonUTF8CacheDir := filepath.Join(t.TempDir(), "cache"+rustRTInfoNonUTF8Suffix)
+				require.NoError(t, os.MkdirAll(nonUTF8CacheDir, privateDirPerm))
+
+				coldEnv := stubInfoProcessEnvironment(nonUTF8CacheDir, rustForceLevelPrefix+lowTier, envExecCache)
+				stdoutCold, stderrCold, coldCode, coldErr := executeFatBinary(t, fatPath, coldEnv)
+				require.NoError(t, coldErr, "exit=%d stderr=%s", coldCode, stderrCold)
+				repCold := parseRTInfoReport(t, stdoutCold, stderrCold)
+				assert.Equal(t, execModeCache, repCold.DispatchMode)
+				assert.True(t, repCold.ResolvedOK, "err=%s", repCold.ResolvedErr)
+				assert.Equal(t, execModeCache, repCold.ResolvedOrigin)
+				assert.Equal(t, fatReal, repCold.ResolvedPath)
+				assert.Equal(t, hex.EncodeToString([]byte(fatReal)), repCold.ResolvedPathHex)
+
+				warmEnv := stubInfoProcessEnvironment(nonUTF8CacheDir, rustForceLevelPrefix+lowTier, rustExecModeAuto)
+				stdoutWarm, stderrWarm, warmCode, warmErr := executeFatBinary(t, fatPath, warmEnv)
+				require.NoError(t, warmErr, "exit=%d stderr=%s", warmCode, stderrWarm)
+				repWarm := parseRTInfoReport(t, stdoutWarm, stderrWarm)
+				assert.Equal(t, execModeCache, repWarm.DispatchMode)
+				assert.True(t, repWarm.ResolvedOK, "err=%s", repWarm.ResolvedErr)
+				assert.Equal(t, execModeCache, repWarm.ResolvedOrigin)
+				assert.Equal(t, fatReal, repWarm.ResolvedPath)
+			})
+
+			t.Run("non_utf8_original_exe_memfd", func(t *testing.T) {
+				nonUTF8FatPath := filepath.Join(t.TempDir(), "probe"+rustRTInfoNonUTF8Suffix+".fat")
+				_ = copyFile(t, fatPath, nonUTF8FatPath)
+				nonUTF8FatReal, realErr := filepath.EvalSymlinks(nonUTF8FatPath)
+				require.NoError(t, realErr)
+
+				cacheDir := filepath.Join(t.TempDir(), "cache")
+				env := stubInfoProcessEnvironment(cacheDir, rustForceLevelPrefix+lowTier, rustExecModeMemfd)
+				stdout, runStderr, exitCode, runErr := executeFatBinary(t, nonUTF8FatPath, env)
+				require.NoError(t, runErr, "exit=%d stderr=%s", exitCode, runStderr)
+				rep := parseRTInfoReport(t, stdout, runStderr)
+				assert.Equal(t, execModeMemfd, rep.DispatchMode)
+				assert.Equal(t, rustRTInfoStatusInvalid, rep.OriginalStatus)
+				assert.True(t, rep.ResolvedOK, "err=%s", rep.ResolvedErr)
+				assert.Equal(t, execModeMemfd, rep.ResolvedOrigin)
+				assert.Equal(t, hex.EncodeToString([]byte(nonUTF8FatReal)), rep.ResolvedPathHex)
 			})
 		})
 	}

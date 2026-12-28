@@ -154,14 +154,25 @@ func VerifyVariantAtFD(_ int, cleanDir string, entry *format.VariantEntry) forma
 		res.Error = fmt.Sprintf("invalid checksum format %q", entry.SHA256)
 		return res
 	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = fmt.Sprintf("invalid fs-verity checksum format %q", entry.FsVeritySHA256)
+		return res
+	}
 
 	cachedBinary := filepath.Join(filepath.Clean(cleanDir), filepath.Clean(entry.SHA256))
 	res.CachedPath = cachedBinary
 
-	stat, err := os.Stat(cachedBinary)
+	stat, err := os.Lstat(cachedBinary)
 	if err != nil {
-		res.Status = format.PrewarmStatusMissing
-		res.Error = fmt.Sprintf("cached binary not found: %v", err)
+		if isNotExistErr(err) {
+			res.Status = format.PrewarmStatusMissing
+			res.Error = fmt.Sprintf("cached binary not found: %v", err)
+			return res
+		}
+		res.AlreadyCached = true
+		res.Status = format.PrewarmStatusCorrupted
+		res.Error = fmt.Sprintf("stat cached binary: %v", err)
 		return res
 	}
 
@@ -248,6 +259,9 @@ func MaterializeVariantAtFD(
 	}
 	if entry.SHA256 == "" || !format.ValidateChecksum(entry.SHA256) {
 		return "", fmt.Errorf("%w: invalid variant checksum %q", format.ErrInvalidChecksum, entry.SHA256)
+	}
+	if !format.ValidateChecksum(entry.FsVeritySHA256) {
+		return "", fmt.Errorf("%w: invalid fs-verity checksum %q", format.ErrInvalidChecksum, entry.FsVeritySHA256)
 	}
 	if entry.UncompressedSize <= 0 || entry.UncompressedSize > format.MaxPayloadSize {
 		return "", fmt.Errorf("%w: invalid variant uncompressed size %d", format.ErrPayloadTooLarge, entry.UncompressedSize)
