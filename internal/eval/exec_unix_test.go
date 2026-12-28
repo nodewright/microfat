@@ -128,4 +128,20 @@ func main() {
 		err = cmd.Wait()
 		require.Error(t, err)
 	})
+
+	t.Run("fallback_kill_process_done_and_esrch", func(t *testing.T) {
+		t.Parallel()
+		proc := &os.Process{Pid: 424242}
+		noopProbe := func(*os.Process) error { return nil }
+		esrchGroup := func(int) error { return syscall.ESRCH }
+
+		err := cancelProcessGroup(proc, noopProbe, esrchGroup, func(*os.Process) error { return syscall.ESRCH })
+		require.ErrorIs(t, err, os.ErrProcessDone)
+
+		err = cancelProcessGroup(proc, noopProbe, esrchGroup, func(*os.Process) error { return os.ErrProcessDone })
+		require.ErrorIs(t, err, os.ErrProcessDone)
+
+		err = cancelProcessGroup(proc, noopProbe, esrchGroup, func(*os.Process) error { return syscall.EPERM })
+		require.ErrorIs(t, err, syscall.EPERM)
+	})
 }
