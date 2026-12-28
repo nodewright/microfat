@@ -128,17 +128,24 @@ func parseCargoAuditableDepV0(compressed []byte) (rootName, rootVersion string, 
 	return decodeDepV0Packages(raw)
 }
 
+func expectJSONDelim(dec *json.Decoder, want json.Delim, label string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("decoding .dep-v0 JSON: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != want {
+		return fmt.Errorf("decoding .dep-v0 JSON: expected %s, got %T", label, tok)
+	}
+	return nil
+}
+
 func decodeDepV0Packages(raw []byte) (rootName, rootVersion string, deps []CrateDep, err error) {
 	if !utf8.Valid(raw) {
 		return "", "", nil, errors.New("decoding .dep-v0 JSON: metadata payload is not valid UTF-8")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: expected object, got %T", tok)
+	if err := expectJSONDelim(dec, '{', "object"); err != nil {
+		return "", "", nil, err
 	}
 
 	sawPackagesKey := false
@@ -170,12 +177,8 @@ func decodeDepV0Packages(raw []byte) (rootName, rootVersion string, deps []Crate
 		}
 	}
 
-	endTok, err := dec.Token()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
-		return "", "", nil, fmt.Errorf("decoding .dep-v0 JSON: expected closing object brace, got %T", endTok)
+	if err := expectJSONDelim(dec, '}', "closing object brace"); err != nil {
+		return "", "", nil, err
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
@@ -230,12 +233,8 @@ func decodeDepV0PackageArray(dec *json.Decoder) (rootName, rootVersion string, d
 		deps = append(deps, dep)
 	}
 
-	endTok, err := dec.Token()
-	if err != nil {
-		return "", "", nil, false, fmt.Errorf("decoding .dep-v0 JSON: %w", err)
-	}
-	if delim, ok := endTok.(json.Delim); !ok || delim != ']' {
-		return "", "", nil, false, fmt.Errorf("decoding .dep-v0 JSON: expected closing array bracket, got %T", endTok)
+	if err := expectJSONDelim(dec, ']', "closing array bracket"); err != nil {
+		return "", "", nil, false, err
 	}
 	slices.SortFunc(deps, compareCrateDep)
 	return rootName, rootVersion, deps, true, nil

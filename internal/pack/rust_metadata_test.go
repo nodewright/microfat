@@ -721,16 +721,24 @@ func TestParseCargoAuditableDepV0_StreamingLimitAndStrictness(t *testing.T) {
 		_, _, _, err := parseCargoAuditableDepV0(buildPayload(maxDepV0Packages, `,{"name":12345}`))
 		require.ErrorContains(t, err, "package count")
 
+		const wantDepV0DecodeErr = "decoding .dep-v0 JSON"
 		for _, tc := range []struct {
 			name    string
 			payload string
 			wantErr string
 		}{
+			{"empty_json", ``, wantDepV0DecodeErr},
 			{"not_an_object", `[]`, "expected object"},
+			{"mismatched_object_close", `{]`, wantDepV0DecodeErr},
+			{"bad_object_key", `{123:[]}`, wantDepV0DecodeErr},
 			{"duplicate_packages", `{"packages":[],"packages":[]}`, "duplicate packages"},
+			{"truncated_packages_value", `{"packages":`, wantDepV0DecodeErr},
 			{"non_array_packages", `{"packages":{}}`, "expected packages array"},
-			{"bad_unknown_field_value", `{"packages":[],"extra":{bad}}`, "decoding .dep-v0 JSON"},
-			{"missing_closing_brace", `{"packages":[]`, "decoding .dep-v0 JSON"},
+			{"non_object_package_element", `{"packages":[123]}`, wantDepV0DecodeErr},
+			{"missing_closing_bracket", `{"packages":[`, wantDepV0DecodeErr},
+			{"mismatched_array_close", `{"packages":[}`, wantDepV0DecodeErr},
+			{"bad_unknown_field_value", `{"packages":[],"extra":{bad}}`, wantDepV0DecodeErr},
+			{"missing_closing_brace", `{"packages":[]`, wantDepV0DecodeErr},
 			{"trailing_token", `{"packages":[]} 123`, "trailing"},
 		} {
 			_, _, _, err := parseCargoAuditableDepV0(zlibCompress(t, []byte(tc.payload)))
