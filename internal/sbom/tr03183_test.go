@@ -223,4 +223,55 @@ func TestValidateTR03183ComplianceAndRejections(t *testing.T) {
 		c.Components["stub"] = stub
 		require.ErrorContains(t, ValidateTR03183(c, false), "valid SHA-256 hash")
 	})
+
+	t.Run("cargo_non_crates_io_sources_exempt_from_pkg_cargo_purl", func(t *testing.T) {
+		t.Parallel()
+		const (
+			gitSource      = "git"
+			cratesIOSource = "crates.io"
+		)
+		for _, source := range []string{"local", gitSource, "registry", "https://private.example/index"} {
+			c := validTR03183Catalog(t)
+			lib := c.Components["crate-libc"]
+			lib.PackageURL = ""
+			lib.Supplier = &cdx.OrganizationalEntity{Name: "cargo-source:" + source}
+			props := []cdx.Property{
+				{Name: "microfat:ecosystem", Value: "cargo"},
+				{Name: "microfat:crate_source", Value: source},
+				{Name: "microfat:license_status", Value: "not available in Rust stub provenance"},
+			}
+			lib.Properties = &props
+			c.Components["crate-libc"] = lib
+			require.NoError(t, ValidateTR03183(c, true), "source=%s", source)
+			require.NoError(t, ValidateTR03183(c, false), "source=%s", source)
+		}
+
+		for _, source := range []string{"", cratesIOSource} {
+			c := validTR03183Catalog(t)
+			lib := c.Components["crate-libc"]
+			lib.PackageURL = ""
+			props := []cdx.Property{
+				{Name: "microfat:ecosystem", Value: "cargo"},
+				{Name: "microfat:license_status", Value: "not available in Rust stub provenance"},
+			}
+			if source != "" {
+				props = append(props, cdx.Property{Name: "microfat:crate_source", Value: source})
+			}
+			lib.Properties = &props
+			c.Components["crate-libc"] = lib
+			require.ErrorContains(t, ValidateTR03183(c, true), "pkg:golang or pkg:cargo PackageURL", "source=%s", source)
+		}
+
+		// Non-cargo ecosystem must not be exempted even if crate_source is set.
+		c := validTR03183Catalog(t)
+		goLib := c.Components["module-cobra"]
+		goLib.PackageURL = ""
+		props := append(*goLib.Properties,
+			cdx.Property{Name: "microfat:ecosystem", Value: "golang"},
+			cdx.Property{Name: "microfat:crate_source", Value: gitSource},
+		)
+		goLib.Properties = &props
+		c.Components["module-cobra"] = goLib
+		require.ErrorContains(t, ValidateTR03183(c, true), "pkg:golang or pkg:cargo PackageURL")
+	})
 }

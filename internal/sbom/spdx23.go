@@ -169,13 +169,11 @@ func ReadSPDX23(data []byte) (*SPDX23Document, error) {
 	}
 
 	knownIDs := map[string]struct{}{spdx23DocID: {}}
-	packageIDs := make(map[string]struct{}, len(doc.Packages))
 	for _, pkg := range doc.Packages {
 		if _, exists := knownIDs[pkg.SPDXID]; exists {
 			return nil, fmt.Errorf("duplicate SPDX 2.3 identifier %q", pkg.SPDXID)
 		}
 		knownIDs[pkg.SPDXID] = struct{}{}
-		packageIDs[pkg.SPDXID] = struct{}{}
 	}
 	if err := registerSPDX23Elements(knownIDs, doc.Files); err != nil {
 		return nil, err
@@ -184,8 +182,8 @@ func ReadSPDX23(data []byte) (*SPDX23Document, error) {
 		return nil, err
 	}
 	for _, described := range doc.DocumentDescribes {
-		if _, exists := packageIDs[described]; !exists {
-			return nil, fmt.Errorf("SPDX 2.3 documentDescribes references unknown package %q", described)
+		if _, exists := knownIDs[described]; !exists || described == spdx23DocID {
+			return nil, fmt.Errorf("SPDX 2.3 documentDescribes references unknown element %q", described)
 		}
 	}
 	seenEdges := make(map[SPDX23Relationship]struct{}, len(doc.Relationships))
@@ -394,12 +392,40 @@ func spdx23DeclaredLicense(licenses *cdx.Licenses) string {
 	if len(exprs) == 1 {
 		return exprs[0]
 	}
+	for _, expr := range exprs {
+		if expr == spdx23NoAssertion || expr == spdx23None {
+			return spdx23NoAssertion
+		}
+	}
 	for i, expr := range exprs {
-		if strings.ContainsAny(expr, " \t") && !(strings.HasPrefix(expr, "(") && strings.HasSuffix(expr, ")")) {
+		if strings.ContainsAny(expr, " \t") && !hasSingleOuterParens(expr) {
 			exprs[i] = "(" + expr + ")"
 		}
 	}
 	return strings.Join(exprs, " AND ")
+}
+
+func hasSingleOuterParens(expr string) bool {
+	const minWrappedExprLen = 2
+	if len(expr) < minWrappedExprLen || expr[0] != '(' || expr[len(expr)-1] != ')' {
+		return false
+	}
+	depth := 0
+	for i := 0; i < len(expr); i++ {
+		switch expr[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+			if depth == 0 && i < len(expr)-1 {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }
 
 func spdx23PropertiesComment(props *[]cdx.Property) string {
