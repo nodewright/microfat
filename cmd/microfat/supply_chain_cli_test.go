@@ -290,6 +290,239 @@ func TestInspectBuildInfoCLI(t *testing.T) {
 	assert.Equal(t, "rustsvc", converted[0].FDOPackageName)
 }
 
+func TestInspectBuildInfo_SanitizationAndRustMetadata(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ansi_and_control_escaping", func(t *testing.T) {
+		t.Parallel()
+
+		inj := func(label string) string {
+			return label + "\x1b[31m\r\nINJECTED\t\x7f\u0085\xff"
+		}
+
+		v1Level := inj("v1-lvl")
+		v2Level := inj("v2-lvl")
+		bi := &pack.BinaryBuildInfo{
+			BinarySHA256: inj("binsha"),
+			Stub: pack.StubBuildInfo{
+				Engine:       inj("stub-eng"),
+				SHA256:       inj("stubsha"),
+				Toolchain:    inj("rustc"),
+				TargetTriple: inj("triple"),
+				BaselineTier: inj("tier"),
+				CrateVersion: inj("stubver"),
+				Commit:       inj("commit"),
+				MainModule:   inj("stubmod"),
+				MainPath:     inj("stubpath"),
+				RustDeps: []pack.CrateDep{
+					{
+						Name:    inj("stubcrate"),
+						Version: inj("0.1.0"),
+						Source:  inj("crates.io"),
+						Kind:    inj("runtime"),
+					},
+				},
+				GoDeps: []pack.ModuleDep{
+					{
+						Path:        inj("stubgomod"),
+						Version:     inj("v1.0.0"),
+						ReplacePath: inj("stubrep"),
+						ReplaceVer:  inj("v1.0.1"),
+					},
+				},
+			},
+			Variants: []pack.VariantBuildInfo{
+				{
+					Level:        v1Level,
+					HasBuildInfo: true,
+					GoVersion:    inj("go1.27"),
+					MainModule:   inj("appmod"),
+					MainVersion:  inj("v2.0.0"),
+					MainPath:     inj("apppath"),
+					GOOS:         inj("linux"),
+					GOARCH:       inj("amd64"),
+					GOAMD64:      inj("v3"),
+					GOARM64:      inj("v8.2"),
+					Deps: []pack.ModuleDep{
+						{Path: inj("vdep"), Version: inj("v0.2.0")},
+					},
+					FDOPackage: &pack.FDOPackageMetadata{
+						Type:    inj("rpm"),
+						Name:    inj("fdoname"),
+						Version: inj("3.0.0"),
+					},
+					HasRustDeps: true,
+					RustDeps: []pack.CrateDep{
+						{
+							Name:    inj("vcrate"),
+							Version: inj("1.2.3"),
+							Source:  inj("git+https://example.com"),
+							Kind:    inj("build"),
+						},
+					},
+				},
+				{
+					Level:           v2Level,
+					HasBuildInfo:    false,
+					MainModule:      inj("rustroot"),
+					MainVersion:     inj("0.9.1"),
+					BuildInfoError:  inj("bierr"),
+					FDOPackageError: inj("fdoerr"),
+					RustDepsError:   inj("rusterr"),
+				},
+			},
+			HasDrift: true,
+			DependencyDrift: []pack.DependencyDrift{
+				{
+					Path: inj("pkg:cargo/driftcrate"),
+					Variants: map[string]string{
+						v1Level: inj("coord1"),
+						v2Level: inj("coord2"),
+					},
+				},
+			},
+		}
+
+		var out bytes.Buffer
+		printInspectBuildInfo(&out, bi)
+		rendered := out.String()
+
+		for _, forbidden := range []string{"\x1b", "\r", "\t", "\x7f", "\u0085", "\xff", "\nINJECTED"} {
+			assert.NotContains(t, rendered, forbidden)
+		}
+
+		expectedEscaped := []string{
+			pack.EscapeMetadata(bi.BinarySHA256),
+			pack.EscapeMetadata(bi.Stub.SHA256),
+			pack.EscapeMetadata(bi.Stub.Engine),
+			pack.EscapeMetadata(bi.Stub.Toolchain),
+			pack.EscapeMetadata(bi.Stub.TargetTriple),
+			pack.EscapeMetadata(bi.Stub.BaselineTier),
+			pack.EscapeMetadata(bi.Stub.CrateVersion),
+			pack.EscapeMetadata(bi.Stub.Commit),
+			pack.EscapeMetadata(bi.Stub.MainModule),
+			pack.EscapeMetadata(bi.Stub.MainPath),
+			pack.EscapeMetadata(bi.Stub.RustDeps[0].Name) + "@" + pack.EscapeMetadata(bi.Stub.RustDeps[0].Version) +
+				" (source=" + pack.EscapeMetadata(bi.Stub.RustDeps[0].Source) +
+				", kind=" + pack.EscapeMetadata(bi.Stub.RustDeps[0].Kind) + ")",
+			pack.EscapeMetadata(bi.Stub.GoDeps[0].Path) + "@" + pack.EscapeMetadata(bi.Stub.GoDeps[0].Version) +
+				" => " + pack.EscapeMetadata(bi.Stub.GoDeps[0].ReplacePath) + "@" + pack.EscapeMetadata(bi.Stub.GoDeps[0].ReplaceVer),
+			pack.EscapeMetadata(v1Level),
+			pack.EscapeMetadata(bi.Variants[0].GoVersion),
+			pack.EscapeMetadata(bi.Variants[0].MainModule) + "@" + pack.EscapeMetadata(bi.Variants[0].MainVersion),
+			pack.EscapeMetadata(bi.Variants[0].MainPath),
+			pack.EscapeMetadata(bi.Variants[0].GOOS) + "/" + pack.EscapeMetadata(bi.Variants[0].GOARCH),
+			"GOAMD64=" + pack.EscapeMetadata(bi.Variants[0].GOAMD64),
+			"GOARM64=" + pack.EscapeMetadata(bi.Variants[0].GOARM64),
+			pack.EscapeMetadata(bi.Variants[0].Deps[0].Path) + "@" + pack.EscapeMetadata(bi.Variants[0].Deps[0].Version),
+			"FDO package: " + pack.EscapeMetadata(bi.Variants[0].FDOPackage.Type) + " " +
+				pack.EscapeMetadata(bi.Variants[0].FDOPackage.Name) + " " +
+				pack.EscapeMetadata(bi.Variants[0].FDOPackage.Version),
+			pack.EscapeMetadata(bi.Variants[0].RustDeps[0].Name) + "@" + pack.EscapeMetadata(bi.Variants[0].RustDeps[0].Version) +
+				" (source=" + pack.EscapeMetadata(bi.Variants[0].RustDeps[0].Source) +
+				", kind=" + pack.EscapeMetadata(bi.Variants[0].RustDeps[0].Kind) + ")",
+			pack.EscapeMetadata(v2Level),
+			pack.EscapeMetadata(bi.Variants[1].MainModule) + "@" + pack.EscapeMetadata(bi.Variants[1].MainVersion),
+			pack.EscapeMetadata(bi.Variants[1].BuildInfoError),
+			pack.EscapeMetadata(bi.Variants[1].FDOPackageError),
+			pack.EscapeMetadata(bi.Variants[1].RustDepsError),
+			"! " + pack.EscapeMetadata(bi.DependencyDrift[0].Path),
+			pack.EscapeMetadata(v1Level) + ": " + pack.EscapeMetadata(bi.DependencyDrift[0].Variants[v1Level]),
+			pack.EscapeMetadata(v2Level) + ": " + pack.EscapeMetadata(bi.DependencyDrift[0].Variants[v2Level]),
+		}
+		for _, want := range expectedEscaped {
+			assert.Contains(t, rendered, want)
+		}
+	})
+
+	t.Run("non_go_rust_root_identity", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name    string
+			variant pack.VariantBuildInfo
+			want    string
+		}{
+			{
+				name: "root_module_version_and_error",
+				variant: pack.VariantBuildInfo{
+					Level:          "v1",
+					MainModule:     "rust-svc",
+					MainVersion:    "0.8.2",
+					BuildInfoError: "missing Go buildinfo",
+				},
+				want: "    • v1     rust-svc@0.8.2 | Go buildinfo: unavailable (missing Go buildinfo)\n",
+			},
+			{
+				name: "root_module_without_version_or_error",
+				variant: pack.VariantBuildInfo{
+					Level:      "v2",
+					MainModule: "rust-svc",
+				},
+				want: "    • v2     rust-svc | Go buildinfo: unavailable\n",
+			},
+			{
+				name: "no_root_module_with_error",
+				variant: pack.VariantBuildInfo{
+					Level:          "v3",
+					BuildInfoError: "unreadable",
+				},
+				want: "    • v3     Go buildinfo: unavailable (unreadable)\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var out bytes.Buffer
+				printVariantBuildInfo(&out, tc.variant)
+				assert.Equal(t, tc.want, out.String())
+			})
+		}
+	})
+
+	t.Run("rust_dep_source_and_kind_printing", func(t *testing.T) {
+		t.Parallel()
+
+		deps := []pack.CrateDep{
+			{Name: "serde", Version: "1.0.219", Source: "crates.io", Kind: "runtime"},
+			{Name: "local-pkg", Version: "0.1.0", Source: "local"},
+			{Name: "cc", Version: "1.1.0", Kind: "build"},
+			{Name: "libc", Version: "0.2.183"},
+		}
+
+		var out bytes.Buffer
+		printInspectBuildInfo(&out, &pack.BinaryBuildInfo{
+			BinarySHA256: "bhash",
+			Stub: pack.StubBuildInfo{
+				Engine:   format.StubEngineRustMinimal,
+				SHA256:   "shash",
+				RustDeps: deps,
+			},
+			Variants: []pack.VariantBuildInfo{
+				{
+					Level:          "v1",
+					BuildInfoError: "no go buildinfo",
+					MainModule:     "demo-rust",
+					MainVersion:    "0.1.0",
+					HasRustDeps:    true,
+					RustDeps:       deps,
+				},
+			},
+		})
+		rendered := out.String()
+
+		assert.Contains(t, rendered, "    - serde@1.0.219 (source=crates.io, kind=runtime)\n")
+		assert.Contains(t, rendered, "    - local-pkg@0.1.0 (source=local)\n")
+		assert.Contains(t, rendered, "    - cc@1.1.0 (kind=build)\n")
+		assert.Contains(t, rendered, "    - libc@0.2.183\n")
+		assert.Contains(t, rendered, "          - serde@1.0.219 (source=crates.io, kind=runtime)\n")
+		assert.Contains(t, rendered, "          - local-pkg@0.1.0 (source=local)\n")
+		assert.Contains(t, rendered, "          - cc@1.1.0 (kind=build)\n")
+		assert.Contains(t, rendered, "          - libc@0.2.183\n")
+	})
+}
+
 func TestExtractCLIWorkflowsAndErrors(t *testing.T) {
 	t.Parallel()
 
