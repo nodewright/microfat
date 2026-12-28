@@ -824,6 +824,25 @@ func parseCPIOHex32(t *testing.T, b []byte) uint32 {
 	return uint32(v)
 }
 
+func expectedRPMBuildLicenseDir(t *testing.T, rpmBin, version string) string {
+	t.Helper()
+	expr := "%{_defaultlicensedir}/%{expand:%{?_docdir_fmt:%{_docdir_fmt}}%{!?_docdir_fmt:%{NAME}-%{VERSION}}}"
+	out, err := exec.CommandContext(
+		t.Context(),
+		rpmBin,
+		"--define", "NAME microfat",
+		"--define", "name microfat",
+		"--define", "VERSION "+version,
+		"--define", "version "+version,
+		"--eval", expr,
+	).CombinedOutput()
+	require.NoError(t, err, "rpm --eval license dir failed:\n%s", out)
+	licDir := strings.TrimSpace(string(out))
+	allowed := []string{rpmLicenseDirPath, rpmLicenseDirPath + "-" + version}
+	require.Contains(t, allowed, licDir, "unexpected host rpm license directory macro expansion")
+	return licDir
+}
+
 func assertRPMQLPVDirEntry(t *testing.T, qlpvOut, dirPath string) {
 	t.Helper()
 	for line := range strings.SplitSeq(qlpvOut, "\n") {
@@ -948,10 +967,11 @@ func TestRenderRPMSpec_RPMBuild(t *testing.T) {
 	verifyOut, vErr := exec.CommandContext(t.Context(), rpmBin, "-Kv", "--nosignature", builtRPM).CombinedOutput()
 	require.NoError(t, vErr, "rpm -Kv failed on rpmbuild output:\n%s", verifyOut)
 
+	expectedLicDir := expectedRPMBuildLicenseDir(t, rpmBin, testVersion)
 	qlpvOut, lErr := exec.CommandContext(t.Context(), rpmBin, "-qlpv", builtRPM).CombinedOutput()
 	require.NoError(t, lErr, "rpm -qlpv failed on rpmbuild output:\n%s", qlpvOut)
-	assertRPMQLPVDirEntry(t, string(qlpvOut), rpmLicenseDirPath)
-	assert.Contains(t, string(qlpvOut), rpmLicenseDir+licenseFileName)
+	assertRPMQLPVDirEntry(t, string(qlpvOut), expectedLicDir)
+	assert.Contains(t, string(qlpvOut), expectedLicDir+"/"+licenseFileName)
 	assert.Contains(t, string(qlpvOut), "/usr/bin/microfat")
 
 	if rpm2cpioBin, cErr := exec.LookPath("rpm2cpio"); cErr == nil {
