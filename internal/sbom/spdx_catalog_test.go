@@ -392,6 +392,99 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 		require.False(t, used[textID2])
 	})
 
+	t.Run("attribution_helper_error_branches", func(t *testing.T) {
+		t.Parallel()
+
+		// componentCustomLicenseTexts: duplicate extension property fails closed.
+		dupExtNode := Object{
+			"extension": []any{
+				Object{
+					spdxKeyType: "extension_CdxPropertiesExtension",
+					"extension_cdxProperty": []any{
+						Object{cdxPropNameKey: "licenses", cdxPropValueKey: "[]"},
+						Object{cdxPropNameKey: "licenses", cdxPropValueKey: "[]"},
+					},
+				},
+			},
+		}
+		_, err := componentCustomLicenseTexts(dupExtNode)
+		require.ErrorContains(t, err, "duplicate SPDX extension property")
+
+		// componentCustomLicenseTexts: absent licenses extension returns nil without error.
+		texts, err := componentCustomLicenseTexts(Object{})
+		require.NoError(t, err)
+		require.Nil(t, texts)
+
+		// markCustomLicenseTargets: malformed preserved licenses JSON propagates error.
+		v, creationID, baseURI, _ := setupCustomLicenseGraph(t)
+		doc := nodeOfType(t, v, "SpdxDocument")
+		textID := baseURI + "#SimpleLicensingText-CorruptExt"
+		fileNode := nodeOfType(t, v, "software_File")
+		replaceExtension(t, fileNode, "licenses", `{bad-json`)
+		v["@graph"] = append(array(v["@graph"]), Object{
+			spdxKeyType: spdxTypeSimpleLicensingText, spdxKeySPDXID: textID,
+			spdxKeyCreationInfo: creationID, spdxKeyName: "Corrupt", spdxKeyLicenseText: "terms",
+		})
+		doc["element"] = append(array(doc["element"]), textID)
+		exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
+		exprNode[spdxKeyLicenseExpr] = licenseRefCustom
+		exprNode[spdxKeyCustomIDToURI] = []any{
+			Object{spdxKeyType: spdxDictEntryTy, dictKeyField: licenseRefCustom, dictValueField: textID},
+		}
+		graph, err := ReadSPDX(jsonBytes(t, v))
+		require.NoError(t, err)
+		err = graph.markCustomLicenseTargets(
+			graph.Nodes[text(fileNode[spdxKeySPDXID])],
+			graph.Nodes[text(exprNode[spdxKeySPDXID])],
+			map[string]bool{},
+		)
+		require.Error(t, err)
+
+		// checkComponentAgents: malformed preserved component extension fails closed.
+		badAgentGraph := &SPDXGraph{
+			Components: map[string]Object{
+				"pkg-bad": {
+					spdxKeyType:  spdxPackage,
+					"suppliedBy": "https://example.org/supplier",
+					"extension": []any{
+						Object{
+							spdxKeyType: "extension_CdxPropertiesExtension",
+							"extension_cdxProperty": []any{
+								Object{cdxPropNameKey: "properties.microfat:component_type", cdxPropValueKey: "application"},
+								Object{cdxPropNameKey: "supplier", cdxPropValueKey: "{not-json"},
+							},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{},
+		}
+		require.Error(t, badAgentGraph.checkComponentAgents("", map[string]bool{}))
+
+		// checkComponentAgents: non-array originatedBy fails closed.
+		nonArrayOriginatorGraph := &SPDXGraph{
+			Components: map[string]Object{
+				"pkg-non-array": {
+					spdxKeyType:    spdxPackage,
+					"originatedBy": "https://example.org/alice",
+					"extension": []any{
+						Object{
+							spdxKeyType: "extension_CdxPropertiesExtension",
+							"extension_cdxProperty": []any{
+								Object{cdxPropNameKey: "properties.microfat:component_type", cdxPropValueKey: "application"},
+							},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{},
+		}
+		require.ErrorContains(t, nonArrayOriginatorGraph.checkComponentAgents("", map[string]bool{}), "must be an array")
+
+		// matchEntityAgent: nil entity returns false.
+		require.False(t, matchEntityAgent(nil, "https://example.org/org", nil))
+	})
+
 	for name, mutate := range map[string]func(Object, string, string, string){
 		"suppliedBy_non_agent": func(v Object, _, _, toolID string) {
 			nodeOfType(t, v, "software_Package")["suppliedBy"] = toolID
@@ -447,6 +540,11 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 		"suppliedBy_external_uri_mismatch": func(v Object, _, _, _ string) {
 			pkg := nodeOfType(t, v, "software_Package")
 			appendCDXProp(pkg, "supplier", `{"name":"RealCorp","url":["https://real.example"]}`)
+			pkg["suppliedBy"] = "https://attacker.example/org"
+		},
+		"suppliedBy_external_uri_without_supplier_url": func(v Object, _, _, _ string) {
+			pkg := nodeOfType(t, v, "software_Package")
+			appendCDXProp(pkg, "supplier", `{"name":"RealCorp"}`)
 			pkg["suppliedBy"] = "https://attacker.example/org"
 		},
 		"originatedBy_non_agent": func(v Object, _, _, toolID string) {
@@ -532,6 +630,10 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 		"customIdToUri_empty_entries": func(v Object, _, _, _ string) {
 			exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
 			exprNode[spdxKeyCustomIDToURI] = []any{}
+		},
+		"customIdToUri_non_object_entry": func(v Object, _, _, _ string) {
+			exprNode := nodeOfType(t, v, spdxTypeLicenseExpression)
+			exprNode[spdxKeyCustomIDToURI] = []any{"_:blank-entry"}
 		},
 		"customIdToUri_multiple_entries_smuggled_text": func(v Object, creationID, baseURI, _ string) {
 			doc := nodeOfType(t, v, "SpdxDocument")

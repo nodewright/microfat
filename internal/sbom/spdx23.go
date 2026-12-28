@@ -417,9 +417,6 @@ func hasSingleOuterParens(expr string) bool {
 			depth++
 		case ')':
 			depth--
-			if depth < 0 {
-				return false
-			}
 			if depth == 0 && i < len(expr)-1 {
 				return false
 			}
