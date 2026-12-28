@@ -3,9 +3,13 @@
 package cache
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
+	"syscall"
 	"unsafe"
 
 	"github.com/nodewright/microfat/internal/format"
@@ -19,8 +23,10 @@ const (
 	fsVerityDigestMaxBytes        = 64
 	fsVerityDigestLen      uint16 = 32
 	fsVerityReservedWords         = 11
-	fsVerityIoctlEnable    uint   = 0x40806685
-	fsVerityIoctlMeasure   uint   = 0xC0046686
+	fsVerityIoctlEnable    uint   = unix.FS_IOC_ENABLE_VERITY
+	fsVerityIoctlMeasure   uint   = unix.FS_IOC_MEASURE_VERITY
+	verityProbeFileMode           = 0o600
+	verityProbeRandBytes          = 8
 	hexNibbleShift                = 4
 	hexDecimalBase                = 10
 	hexByteChars                  = 2
@@ -45,8 +51,9 @@ type fsverityDigest struct {
 }
 
 var (
-	fsVerityMeasureHookFunc func(fd int) (alg uint16, size uint16, digest [format.HashLen]byte, handled bool, err error)
-	fsVerityEnableHookFunc  func(fd int, arg *fsverityEnableArg) (handled bool, err error)
+	fsVerityMeasureHookFunc    func(fd int) (alg uint16, size uint16, digest [format.HashLen]byte, handled bool, err error)
+	fsVerityEnableHookFunc     func(fd int, arg *fsverityEnableArg) (handled bool, err error)
+	openVerityProbeTmpfileFunc = openTmpfileVerityProbeRO
 )
 
 func ioctlFsVerityEnable(fd int, arg *fsverityEnableArg) error {
@@ -180,6 +187,132 @@ func IsFsVerityMissingOnFD(fd int) bool {
 	}
 	_, _, _, err := measureFsVerityFD(fd)
 	return errors.Is(err, unix.ENODATA)
+}
+
+type verityProbeOps struct {
+	openat func(dirFD int, path string, flags int, mode uint32) (int, error)
+	write  func(fd int, p []byte) (int, error)
+	fstat  func(fd int, st *unix.Stat_t) error
+	openRO func(path string) (int, error)
+}
+
+func defaultVerityProbeOps() verityProbeOps {
+	return verityProbeOps{
+		openat: unix.Openat,
+		write:  unix.Write,
+		fstat:  unix.Fstat,
+		openRO: func(path string) (int, error) {
+			// #nosec G304 -- /proc/self/fd/<fd> targets strictly our private unlinked O_TMPFILE descriptor
+			return unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+		},
+	}
+}
+
+func finalizeVerityProbeFD(tmpFD int, ops verityProbeOps, openReadOnly func() (int, error)) (int, error) {
+	var one [1]byte
+	if n, wErr := ops.write(tmpFD, one[:]); wErr != nil || n != len(one) {
+		_ = closeFD(tmpFD)
+		if wErr != nil {
+			return -1, wErr
+		}
+		return -1, io.ErrShortWrite
+	}
+	var tmpStat unix.Stat_t
+	if fErr := ops.fstat(tmpFD, &tmpStat); fErr != nil {
+		_ = closeFD(tmpFD)
+		return -1, fErr
+	}
+	roFD, oErr := openReadOnly()
+	_ = closeFD(tmpFD)
+	if oErr != nil {
+		return -1, oErr
+	}
+	var roStat unix.Stat_t
+	if fErr := ops.fstat(roFD, &roStat); fErr != nil || roStat.Dev != tmpStat.Dev || roStat.Ino != tmpStat.Ino {
+		_ = closeFD(roFD)
+		return -1, errors.New("verity probe inode changed")
+	}
+	return roFD, nil
+}
+
+func openTmpfileVerityProbeRO(dirFD int) (int, bool) {
+	return openTmpfileVerityProbeROWithOps(dirFD, defaultVerityProbeOps())
+}
+
+func openTmpfileVerityProbeROWithOps(dirFD int, ops verityProbeOps) (int, bool) {
+	tmpFD, err := ops.openat(dirFD, ".", unix.O_RDWR|unix.O_TMPFILE|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
+	if err != nil {
+		return -1, false
+	}
+	roFD, err := finalizeVerityProbeFD(tmpFD, ops, func() (int, error) {
+		return ops.openRO("/proc/self/fd/" + strconv.Itoa(tmpFD))
+	})
+	if err != nil {
+		return -1, false
+	}
+	return roFD, true
+}
+
+func openNamedVerityProbeRO(dirFD int) (int, func(), error) {
+	return openNamedVerityProbeROWithOps(dirFD, defaultVerityProbeOps())
+}
+
+func openNamedVerityProbeROWithOps(dirFD int, ops verityProbeOps) (int, func(), error) {
+	var rnd [verityProbeRandBytes]byte
+	for range maxTempFileAttempts {
+		if _, err := io.ReadFull(cryptoRandReader, rnd[:]); err != nil {
+			return -1, nil, fmt.Errorf("generating verity probe suffix: %w", err)
+		}
+		name := ".verity-probe-" + hex.EncodeToString(rnd[:]) + ".tmp"
+		tmpFD, err := ops.openat(dirFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
+		if err != nil {
+			if errors.Is(err, unix.EEXIST) || errors.Is(err, syscall.EEXIST) {
+				continue
+			}
+			return -1, nil, err
+		}
+		roFD, err := finalizeVerityProbeFD(tmpFD, ops, func() (int, error) {
+			return OpenFileAtFunc(dirFD, name)
+		})
+		if err != nil {
+			_ = unlinkAtFunc(dirFD, name, 0)
+			return -1, nil, err
+		}
+		cleanup := func() {
+			_ = closeFD(roFD)
+			_ = unlinkAtFunc(dirFD, name, 0)
+		}
+		return roFD, cleanup, nil
+	}
+	return -1, nil, errors.New("failed to create verity probe file")
+}
+
+func openVerityProbeRO(dirFD int) (int, func(), error) {
+	if openVerityProbeTmpfileFunc != nil {
+		if roFD, ok := openVerityProbeTmpfileFunc(dirFD); ok {
+			return roFD, func() { _ = closeFD(roFD) }, nil
+		}
+	}
+	return openNamedVerityProbeRO(dirFD)
+}
+
+// DirSupportsFsVerityEnable probes whether dirFD resides on a mount where FS_IOC_ENABLE_VERITY succeeds.
+func DirSupportsFsVerityEnable(dirFD int) bool {
+	if dirFD < 0 {
+		return false
+	}
+	roFD, cleanup, err := openVerityProbeRO(dirFD)
+	if err != nil {
+		return false
+	}
+	defer cleanup()
+
+	arg := fsverityEnableArg{
+		Version:       fsVerityVersion,
+		HashAlgorithm: fsVerityHashAlgSHA256,
+		BlockSize:     fsVerityBlockSize,
+	}
+	return enableFsVerityFD(roFD, &arg) == nil
 }
 
 func enableFsVerityBeforePublish(

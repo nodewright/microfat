@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
 
 //! Lightweight runtime metadata, verified outer executable resolution, cgroup
 //! budget helpers, and child environment hygiene for `microfat`-packaged Rust
@@ -24,7 +25,11 @@ pub use executable::{
     resolve_verified_executable, ExecutableError, ExecutionOrigin, VerifiedExecutable,
 };
 
-use parse::{digest_field, enum_field, gc_field, integer_field, quota_field, text_field};
+use std::ffi::OsString;
+
+use parse::{
+    digest_field_os, enum_field_os, gc_field_os, integer_field_os, quota_field_os, text_field_os,
+};
 
 // Authoritative launcher telemetry keys (19 keys, matching Go `runtimeinfo` and
 // `microfat_stub_core::policy::is_microfat_internal_env`).
@@ -168,13 +173,21 @@ pub struct ConfiguredEnvironment {
 
 /// Reads current launcher hints and configuration from the process environment.
 pub fn read() -> Snapshot {
-    read_from(|key| std::env::var(key).ok())
+    read_from_os(|key| std::env::var_os(key))
 }
 
 /// Reads launcher hints and configuration using a caller-supplied environment lookup.
 pub fn read_from<F>(lookup: F) -> Snapshot
 where
     F: Fn(&str) -> Option<String>,
+{
+    read_from_os(|key| lookup(key).map(OsString::from))
+}
+
+/// Reads launcher hints and configuration using an OS-string environment lookup.
+pub fn read_from_os<F>(lookup: F) -> Snapshot
+where
+    F: Fn(&str) -> Option<OsString>,
 {
     Snapshot {
         launcher: read_launcher(&lookup),
@@ -184,28 +197,28 @@ where
 
 fn read_launcher<F>(lookup: &F) -> LauncherHints
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<OsString>,
 {
     LauncherHints {
-        selected_variant: text_field(lookup, ENV_SELECTED_VARIANT),
-        host_arch: enum_field(lookup, ENV_HOST_ARCH, &["amd64", "arm64"]),
-        host_level: text_field(lookup, ENV_HOST_LEVEL),
-        exec_mode: enum_field(lookup, ENV_EXEC_MODE, &["auto", "memfd", "cache"]),
-        dispatch_mode: enum_field(lookup, ENV_DISPATCH_MODE, &["memfd", "cache"]),
-        selected_sha256: digest_field(lookup, ENV_SELECTED_SHA256),
-        selected_size_bytes: integer_field(lookup, ENV_SELECTED_SIZE, 1),
-        original_executable: text_field(lookup, ENV_ORIGINAL_EXE),
-        policy_applied: text_field(lookup, ENV_POLICY_APPLIED),
-        override_reason: text_field(lookup, ENV_OVERRIDE_REASON),
+        selected_variant: text_field_os(lookup, ENV_SELECTED_VARIANT),
+        host_arch: enum_field_os(lookup, ENV_HOST_ARCH, &["amd64", "arm64"]),
+        host_level: text_field_os(lookup, ENV_HOST_LEVEL),
+        exec_mode: enum_field_os(lookup, ENV_EXEC_MODE, &["auto", "memfd", "cache"]),
+        dispatch_mode: enum_field_os(lookup, ENV_DISPATCH_MODE, &["memfd", "cache"]),
+        selected_sha256: digest_field_os(lookup, ENV_SELECTED_SHA256),
+        selected_size_bytes: integer_field_os(lookup, ENV_SELECTED_SIZE, 1),
+        original_executable: text_field_os(lookup, ENV_ORIGINAL_EXE),
+        policy_applied: text_field_os(lookup, ENV_POLICY_APPLIED),
+        override_reason: text_field_os(lookup, ENV_OVERRIDE_REASON),
         cgroup: read_cgroup(lookup),
     }
 }
 
 fn read_cgroup<F>(lookup: &F) -> CgroupHints
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<OsString>,
 {
-    let mut version = integer_field(lookup, ENV_CGROUP_VERSION, 0);
+    let mut version = integer_field_os(lookup, ENV_CGROUP_VERSION, 0);
     if let Some(v) = version.value {
         if v != 1 && v != 2 {
             version.value = None;
@@ -214,14 +227,14 @@ where
     }
     CgroupHints {
         version,
-        memory_limit_bytes: integer_field(lookup, ENV_CGROUP_LIMIT_BYTES, 0),
-        memory_high_bytes: integer_field(lookup, ENV_CGROUP_HIGH_BYTES, 0),
-        effective_memory_limit_bytes: integer_field(lookup, ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, 0),
-        cpu_quota: quota_field(lookup, ENV_CGROUP_CPUS),
-        recommended_gomemlimit: text_field(lookup, ENV_CGROUP_GOMEMLIMIT),
-        recommended_gomaxprocs: integer_field(lookup, ENV_CGROUP_GOMAXPROCS, 1),
-        recommended_gogc: gc_field(lookup, ENV_CGROUP_GOGC),
-        gc_profile: enum_field(
+        memory_limit_bytes: integer_field_os(lookup, ENV_CGROUP_LIMIT_BYTES, 0),
+        memory_high_bytes: integer_field_os(lookup, ENV_CGROUP_HIGH_BYTES, 0),
+        effective_memory_limit_bytes: integer_field_os(lookup, ENV_CGROUP_EFFECTIVE_LIMIT_BYTES, 0),
+        cpu_quota: quota_field_os(lookup, ENV_CGROUP_CPUS),
+        recommended_gomemlimit: text_field_os(lookup, ENV_CGROUP_GOMEMLIMIT),
+        recommended_gomaxprocs: integer_field_os(lookup, ENV_CGROUP_GOMAXPROCS, 1),
+        recommended_gogc: gc_field_os(lookup, ENV_CGROUP_GOGC),
+        gc_profile: enum_field_os(
             lookup,
             ENV_CGROUP_GC_PROFILE,
             &[
@@ -232,26 +245,26 @@ where
                 "adaptive",
             ],
         ),
-        gogc_skipped_reason: text_field(lookup, ENV_CGROUP_GOGC_SKIPPED_REASON),
+        gogc_skipped_reason: text_field_os(lookup, ENV_CGROUP_GOGC_SKIPPED_REASON),
     }
 }
 
 fn read_configured<F>(lookup: &F) -> ConfiguredEnvironment
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Option<OsString>,
 {
     ConfiguredEnvironment {
-        gomemlimit: text_field(lookup, ENV_GOMEMLIMIT),
-        gomaxprocs: text_field(lookup, ENV_GOMAXPROCS),
-        gogc: text_field(lookup, ENV_GOGC),
-        cpu_policy: text_field(lookup, ENV_CPU_POLICY),
-        gc_profile: text_field(lookup, ENV_GC_PROFILE),
-        exec_mode: text_field(lookup, ENV_EXEC_MODE),
-        autotune: text_field(lookup, ENV_AUTOTUNE),
-        dry_run: text_field(lookup, ENV_DRY_RUN),
-        memory_ratio: text_field(lookup, ENV_MEM_RATIO),
-        live_heap_estimate: text_field(lookup, ENV_LIVE_HEAP_ESTIMATE),
-        export_meta: text_field(lookup, ENV_EXPORT_META),
+        gomemlimit: text_field_os(lookup, ENV_GOMEMLIMIT),
+        gomaxprocs: text_field_os(lookup, ENV_GOMAXPROCS),
+        gogc: text_field_os(lookup, ENV_GOGC),
+        cpu_policy: text_field_os(lookup, ENV_CPU_POLICY),
+        gc_profile: text_field_os(lookup, ENV_GC_PROFILE),
+        exec_mode: text_field_os(lookup, ENV_EXEC_MODE),
+        autotune: text_field_os(lookup, ENV_AUTOTUNE),
+        dry_run: text_field_os(lookup, ENV_DRY_RUN),
+        memory_ratio: text_field_os(lookup, ENV_MEM_RATIO),
+        live_heap_estimate: text_field_os(lookup, ENV_LIVE_HEAP_ESTIMATE),
+        export_meta: text_field_os(lookup, ENV_EXPORT_META),
     }
 }
 
@@ -357,5 +370,30 @@ mod tests {
     fn read_from_process_env_returns_snapshot() {
         let snap = read();
         assert_eq!(snap.launcher.selected_variant.source, ENV_SELECTED_VARIANT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_from_os_marks_non_utf8_env_vars_invalid() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+        let snap = read_from_os(|key| match key {
+            ENV_ORIGINAL_EXE | ENV_HOST_ARCH | ENV_SELECTED_SHA256 | ENV_SELECTED_SIZE
+            | ENV_CGROUP_CPUS | ENV_CGROUP_GOGC | ENV_EXPORT_META => Some(bad.clone()),
+            _ => None,
+        });
+        assert_eq!(snap.launcher.original_executable.status, Status::Invalid);
+        assert_eq!(snap.launcher.original_executable.value, None);
+        assert_eq!(snap.launcher.original_executable.raw, None);
+        assert_eq!(snap.launcher.host_arch.status, Status::Invalid);
+        assert_eq!(snap.launcher.selected_sha256.status, Status::Invalid);
+        assert_eq!(snap.launcher.selected_size_bytes.status, Status::Invalid);
+        assert_eq!(snap.launcher.cgroup.cpu_quota.status, Status::Invalid);
+        assert_eq!(
+            snap.launcher.cgroup.recommended_gogc.status,
+            Status::Invalid
+        );
+        assert_eq!(snap.configured.export_meta.status, Status::Invalid);
+        assert_eq!(snap.launcher.selected_variant.status, Status::Missing);
     }
 }

@@ -10,11 +10,14 @@ use microfat_stub_core::policy::{encode_hex_sha256, format_u64_decimal};
 use microfat_stub_runtime::cache::{
     inspect_cache_entry_at_fd, materialize_nonexec_in_dir_fd, prune_cache_dir_at_fd,
     resolve_existing_cache_dir_for_verify, resolve_or_create_cache_dir_with_path_checked,
-    validate_cache_entry_at_fd_detailed, CachePruneReport, CacheVerifyStatus,
+    supports_fsverity_enable_at_dir_fd, validate_cache_entry_at_fd_detailed, CachePruneReport,
+    CacheVerifyStatus,
 };
 use microfat_stub_runtime::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use microfat_stub_runtime::extract::DispatchVariant;
-use microfat_stub_runtime::io::{getenv_bytes, write_stdout, ByteCow, MappedFile};
+use microfat_stub_runtime::io::{
+    getenv_bytes, write_stdout, ByteCow, CacheError, MappedFile, OwnedFd,
+};
 use microfat_stub_runtime::launcher::{
     as_extraction_source, try_prepare_extraction, PreparedBudget, SelectedIndex,
 };
@@ -544,6 +547,32 @@ fn materialize_targets_in_dir_fd<'a>(
     index: &'a ParsedFullIndex<'a>,
     targets: &[usize],
 ) -> Result<Vec<PrewarmResultItem<'a>>, String> {
+    materialize_targets_in_dir_fd_with_hooks(
+        ctx,
+        index,
+        targets,
+        validate_cache_entry_at_fd_detailed,
+        supports_fsverity_enable_at_dir_fd,
+    )
+}
+
+fn materialize_targets_in_dir_fd_with_hooks<'a, V, P>(
+    ctx: &MaterializeTargetsCtx<'_>,
+    index: &'a ParsedFullIndex<'a>,
+    targets: &[usize],
+    mut validate_entry: V,
+    mut probe_verity_enable: P,
+) -> Result<Vec<PrewarmResultItem<'a>>, String>
+where
+    V: FnMut(
+        libc::c_int,
+        &[u8; 32],
+        Option<&[u8; 32]>,
+        u64,
+        libc::uid_t,
+    ) -> Result<Option<(OwnedFd, bool)>, CacheError>,
+    P: FnMut(libc::c_int, libc::uid_t) -> bool,
+{
     let dir_fd = ctx.dir_fd;
     let cache_dir = ctx.cache_dir;
     let src_fd = ctx.src_fd;
@@ -553,6 +582,7 @@ fn materialize_targets_in_dir_fd<'a>(
     let mut results = Vec::with_capacity(targets.len());
     let mut seen_digests: Vec<([u8; 32], u64, Option<[u8; 32]>)> =
         Vec::with_capacity(targets.len());
+    let mut dir_supports_verity_enable: Option<bool> = None;
     for &idx in targets {
         let s = index.variant_summary(idx);
         let sha_hex = encode_hex_sha256(&s.sha256);
@@ -579,7 +609,7 @@ fn materialize_targets_in_dir_fd<'a>(
             });
             continue;
         }
-        let already = validate_cache_entry_at_fd_detailed(
+        let already = validate_entry(
             dir_fd,
             &s.sha256,
             s.fsverity_sha256.as_ref(),
@@ -594,8 +624,14 @@ fn materialize_targets_in_dir_fd<'a>(
                 err.msg(),
             ])
         })?;
-        if let Some((_, needs_verity_upgrade)) = already {
-            if !needs_verity_upgrade {
+        if let Some((entry_fd, needs_verity_upgrade)) = already {
+            drop(entry_fd);
+            let should_upgrade = if needs_verity_upgrade {
+                *dir_supports_verity_enable.get_or_insert_with(|| probe_verity_enable(dir_fd, euid))
+            } else {
+                false
+            };
+            if !should_upgrade {
                 seen_digests.push((s.sha256, s.uncompressed_size, s.fsverity_sha256));
                 results.push(PrewarmResultItem {
                     level: s.level,
@@ -1542,6 +1578,181 @@ mod tests {
             .expect("second prewarm on non-verity mount");
         assert_eq!(m2[0].status, "already_cached");
         assert!(m2[0].already_cached);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_enodata_probes_dir_fd_once_and_preserves_inode_when_unsupported() {
+        use microfat_stub_core::format_v3::{
+            parse_v3_index_all, V3BlockCodec, V3_VARIANT_FLAG_FSVERITY,
+        };
+        use microfat_stub_runtime::fsverity::compute_fsverity_sha256;
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use microfat_stub_runtime::sha256_hw::FastSha256;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let p0 = b"#!/bin/sh\necho prewarm-enodata-variant-zero\n";
+        let p1 = b"#!/bin/sh\necho prewarm-enodata-variant-one!\n";
+        let sha0 = FastSha256::digest(p0);
+        let sha1 = FastSha256::digest(p1);
+        let verity0 = compute_fsverity_sha256(p0);
+        let verity1 = compute_fsverity_sha256(p1);
+
+        let mut src_bytes = Vec::new();
+        src_bytes.extend_from_slice(p0);
+        src_bytes.extend_from_slice(p1);
+
+        let mut raw = Vec::new();
+        crate::test_fixtures::push_v3_index_header(&mut raw, b"demo", None);
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        crate::test_fixtures::push_v3_block(
+            &mut raw,
+            0,
+            p0.len() as u32,
+            p0.len() as u32,
+            V3BlockCodec::None,
+            sha0,
+        );
+        crate::test_fixtures::push_v3_block(
+            &mut raw,
+            p0.len() as u64,
+            p1.len() as u32,
+            p1.len() as u32,
+            V3BlockCodec::None,
+            sha1,
+        );
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        for (blk_idx, lvl, sz, sha, verity) in [
+            (0u32, b"v1".as_slice(), p0.len(), sha0, verity0),
+            (1u32, b"v2".as_slice(), p1.len(), sha1, verity1),
+        ] {
+            raw.push(lvl.len() as u8);
+            raw.extend_from_slice(lvl);
+            raw.push(V3_VARIANT_FLAG_FSVERITY);
+            raw.extend_from_slice(&(sz as u64).to_le_bytes());
+            raw.extend_from_slice(&sha);
+            raw.extend_from_slice(&verity);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            raw.extend_from_slice(&blk_idx.to_le_bytes());
+            raw.extend_from_slice(&0u64.to_le_bytes());
+            raw.extend_from_slice(&(sz as u32).to_le_bytes());
+            raw.push(0);
+        }
+
+        let mut vars = Vec::new();
+        let parsed = parse_v3_index_all(&raw, src_bytes.len() as u64, |v| vars.push(v)).unwrap();
+        let idx = ParsedFullIndex::V3 {
+            parsed,
+            variants: vars,
+        };
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-prewarm-enodata-{}-{nanos}",
+            std::process::id()
+        ));
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let src_path = dir.join("src.bin");
+        std::fs::write(&src_path, &src_bytes).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+        let cache_c = bytes_to_cstr(cache_dir.as_os_str().as_bytes()).unwrap();
+        let dir_raw = unsafe {
+            libc::open(
+                cache_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(dir_raw >= 0);
+        let dir_fd = OwnedFd::from_raw(dir_raw);
+        let euid = unsafe { libc::geteuid() };
+
+        let mat_ctx = MaterializeTargetsCtx {
+            dir_fd: dir_fd.as_raw_fd(),
+            cache_dir: cache_dir.as_os_str().as_bytes(),
+            src_fd: src_fd.as_raw_fd(),
+            mapped: None,
+            euid,
+            cgroup_limits: None,
+        };
+
+        let initial = materialize_targets_in_dir_fd(&mat_ctx, &idx, &[0, 1]).unwrap();
+        assert_eq!(initial[0].status, "extracted");
+        assert_eq!(initial[1].status, "extracted");
+        let path0 = std::path::Path::new(core::str::from_utf8(&initial[0].cached_path).unwrap());
+        let path1 = std::path::Path::new(core::str::from_utf8(&initial[1].cached_path).unwrap());
+        let id0 = (
+            std::fs::metadata(path0).unwrap().dev(),
+            std::fs::metadata(path0).unwrap().ino(),
+        );
+        let id1 = (
+            std::fs::metadata(path1).unwrap().dev(),
+            std::fs::metadata(path1).unwrap().ino(),
+        );
+
+        // Simulate ENODATA (`needs_verity_upgrade = true`) on an unsupported mount: probe runs ONCE.
+        let mut unsupported_probes = 0usize;
+        let idempotent = materialize_targets_in_dir_fd_with_hooks(
+            &mat_ctx,
+            &idx,
+            &[0, 1],
+            |d_fd, sha, verity, sz, uid| {
+                validate_cache_entry_at_fd_detailed(d_fd, sha, verity, sz, uid)
+                    .map(|opt| opt.map(|(fd, _)| (fd, true)))
+            },
+            |_, _| {
+                unsupported_probes += 1;
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(unsupported_probes, 1);
+        assert!(idempotent
+            .iter()
+            .all(|r| r.already_cached && r.status == "already_cached"));
+        assert_eq!(
+            (
+                std::fs::metadata(path0).unwrap().dev(),
+                std::fs::metadata(path0).unwrap().ino()
+            ),
+            id0
+        );
+        assert_eq!(
+            (
+                std::fs::metadata(path1).unwrap().dev(),
+                std::fs::metadata(path1).unwrap().ino()
+            ),
+            id1
+        );
+
+        // Simulate ENODATA (`needs_verity_upgrade = true`) when dir_fd supports enable: probe runs ONCE and upgrades both.
+        let mut supported_probes = 0usize;
+        let upgraded = materialize_targets_in_dir_fd_with_hooks(
+            &mat_ctx,
+            &idx,
+            &[0, 1],
+            |d_fd, sha, verity, sz, uid| {
+                validate_cache_entry_at_fd_detailed(d_fd, sha, verity, sz, uid)
+                    .map(|opt| opt.map(|(fd, _)| (fd, true)))
+            },
+            |_, _| {
+                supported_probes += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(supported_probes, 1);
+        assert!(upgraded
+            .iter()
+            .all(|r| !r.already_cached && r.status == "extracted"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

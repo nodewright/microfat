@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 
@@ -284,7 +285,12 @@ func ReconstructV3Variant(
 	var blockBuf bytes.Buffer
 	blockBuf.Grow(int(maxRaw))
 	origHasher := sha256.New()
+	var verityHasher *FsVerityHasher
 	out := io.MultiWriter(w, origHasher)
+	if variant.HasFsVerity {
+		verityHasher = NewFsVerityHasher()
+		out = io.MultiWriter(w, origHasher, verityHasher)
+	}
 
 	var emitted uint64
 	for ei, ext := range variant.Extents {
@@ -307,6 +313,10 @@ func ReconstructV3Variant(
 	if emitted != variant.UncompressedSize {
 		return fmt.Errorf("%w: emitted %d bytes, expected %d", ErrV3CoverageMismatch, emitted, variant.UncompressedSize)
 	}
+	return verifyV3VariantDigests(variant, origHasher, verityHasher)
+}
+
+func verifyV3VariantDigests(variant *V3VariantMeta, origHasher hash.Hash, verityHasher *FsVerityHasher) error {
 	var sum [HashLen]byte
 	origSum := origHasher.Sum(sum[:0])
 	if !bytes.Equal(origSum, variant.OrigSHA256[:]) {
@@ -315,6 +325,16 @@ func ReconstructV3Variant(
 			variant.Level,
 			hex.EncodeToString(variant.OrigSHA256[:]),
 			hex.EncodeToString(origSum))
+	}
+	if verityHasher != nil {
+		veritySum := verityHasher.Sum()
+		if !bytes.Equal(veritySum[:], variant.FsVeritySHA256[:]) {
+			return fmt.Errorf("%w: variant %s fs-verity expected %s, got %s",
+				ErrPayloadCorrupted,
+				variant.Level,
+				hex.EncodeToString(variant.FsVeritySHA256[:]),
+				hex.EncodeToString(veritySum[:]))
+		}
 	}
 	return nil
 }
@@ -421,7 +441,12 @@ func (c *V3VariantCache) ReconstructVariant(level string, w io.Writer) error {
 	c.scratchBuf.Reset()
 	c.scratchBuf.Grow(int(maxRaw))
 	origHasher := sha256.New()
+	var verityHasher *FsVerityHasher
 	out := io.MultiWriter(w, origHasher)
+	if variant.HasFsVerity {
+		verityHasher = NewFsVerityHasher()
+		out = io.MultiWriter(w, origHasher, verityHasher)
+	}
 
 	var emitted uint64
 	nextExtent := 0
@@ -457,16 +482,7 @@ func (c *V3VariantCache) ReconstructVariant(level string, w io.Writer) error {
 	if emitted != variant.UncompressedSize {
 		return fmt.Errorf("%w: emitted %d bytes, expected %d", ErrV3CoverageMismatch, emitted, variant.UncompressedSize)
 	}
-	var sum [HashLen]byte
-	origSum := origHasher.Sum(sum[:0])
-	if !bytes.Equal(origSum, variant.OrigSHA256[:]) {
-		return fmt.Errorf("%w: variant %s expected %s, got %s",
-			ErrPayloadCorrupted,
-			variant.Level,
-			hex.EncodeToString(variant.OrigSHA256[:]),
-			hex.EncodeToString(origSum))
-	}
-	return nil
+	return verifyV3VariantDigests(variant, origHasher, verityHasher)
 }
 
 func (c *V3VariantCache) preflightVariant(variant *V3VariantMeta) (uint32, error) {
