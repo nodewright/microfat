@@ -253,7 +253,7 @@ func lexRustSingleQuote(src []byte, start int, line *int) int {
 		return lexQuoted(src, start+1, '\'', line)
 	}
 	r, size := utf8.DecodeRune(src[start+1:])
-	if r != utf8.RuneError && start+1+size < len(src) && src[start+1+size] == '\'' {
+	if !(r == utf8.RuneError && size == 1) && start+1+size < len(src) && src[start+1+size] == '\'' {
 		return start + 1 + size + 1
 	}
 	if isIdentStart(src[start+1]) {
@@ -308,24 +308,82 @@ func lexIdent(src []byte, start int) int {
 
 func lexNumber(src []byte, start int) int {
 	pos := start + 1
+	isHex := false
+	isBin := false
+	isOct := false
+	if src[start] == '0' && pos < len(src) {
+		switch src[pos] {
+		case 'x', 'X':
+			isHex = true
+			pos++
+		case 'b', 'B':
+			isBin = true
+			pos++
+		case 'o', 'O':
+			isOct = true
+			pos++
+		}
+	}
+	seenExp := false
+	seenSuffix := false
 	for pos < len(src) {
 		b := src[pos]
 		if isIdentPart(b) {
-			if (b == 'e' || b == 'E' || b == 'p' || b == 'P') && pos+1 < len(src) &&
-				(src[pos+1] == '+' || src[pos+1] == '-') {
-				pos += twoBytes
+			if !seenExp && !seenSuffix && isNumberExponent(b, isHex, isBin, isOct) {
+				seenExp = true
+				if pos+1 < len(src) && (src[pos+1] == '+' || src[pos+1] == '-') {
+					pos += twoBytes
+					continue
+				}
+				pos++
 				continue
+			}
+			if !isNumberDigitOrSep(b, isHex, isBin, isOct, seenExp, seenSuffix) {
+				seenSuffix = true
 			}
 			pos++
 			continue
 		}
-		if b == '.' && pos+1 < len(src) && isDigit(src[pos+1]) {
+		if b == '.' && !seenExp && !seenSuffix && pos+1 < len(src) && isDigit(src[pos+1]) {
 			pos++
 			continue
 		}
 		break
 	}
 	return pos
+}
+
+func isNumberExponent(b byte, isHex, isBin, isOct bool) bool {
+	if isHex {
+		return b == 'p' || b == 'P'
+	}
+	if !isBin && !isOct {
+		return b == 'e' || b == 'E'
+	}
+	return false
+}
+
+func isNumberDigitOrSep(b byte, isHex, isBin, isOct, seenExp, seenSuffix bool) bool {
+	if seenSuffix {
+		return false
+	}
+	if b == '_' {
+		return true
+	}
+	if isBin && !seenExp {
+		return b == '0' || b == '1'
+	}
+	if isOct && !seenExp {
+		return b >= '0' && b <= '7'
+	}
+	if isHex && !seenExp {
+		return isHexDigit(b)
+	}
+	return isDigit(b)
+}
+
+func isHexDigit(b byte) bool {
+	return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func lexOperatorOrPunct(src []byte, start int) int {

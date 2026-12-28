@@ -6,12 +6,18 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
-const testFileMode = 0o644
+const (
+	testFileMode     = 0o644
+	testFIFOArgsMode = 0o600
+	fifoCheckTimeout = 2 * time.Second
+)
 
 func rustDuplicateBlock(fnName, comment string) string {
 	var b strings.Builder
@@ -335,5 +341,451 @@ func TestCheckDetectsClonesAndRespectsFilters(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(unreadableFile, testFileMode) })
 		_, err = Check(Config{RootDir: fileRoot})
 		require.Error(t, err)
+	})
+}
+
+func tokenLexemes(lang Language, src []byte) []string {
+	intern := newTokenInterner()
+	toks := tokenize(lang, src, intern)
+	byID := make(map[uint32]string, len(intern.ids))
+	for lexeme, id := range intern.ids {
+		byID[id] = lexeme
+	}
+	out := make([]string, len(toks))
+	for idx, tok := range toks {
+		out[idx] = byID[tok.id]
+	}
+	return out
+}
+
+func TestLexNumberSuffixesAndExponents(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		lang       Language
+		src        string
+		wantTokens []string
+	}{
+		{
+			name:       "rust_usize_subtraction",
+			lang:       LangRust,
+			src:        "1usize-1",
+			wantTokens: []string{"1usize", "-", "1"},
+		},
+		{
+			name:       "rust_usize_addition",
+			lang:       LangRust,
+			src:        "0usize+len",
+			wantTokens: []string{"0usize", "+", "len"},
+		},
+		{
+			name:       "rust_isize_subtraction",
+			lang:       LangRust,
+			src:        "1isize-x",
+			wantTokens: []string{"1isize", "-", "x"},
+		},
+		{
+			name:       "rust_hex_e_subtraction",
+			lang:       LangRust,
+			src:        "0x1e-1",
+			wantTokens: []string{"0x1e", "-", "1"},
+		},
+		{
+			name:       "rust_binary_e_subtraction",
+			lang:       LangRust,
+			src:        "0b10_1e-1",
+			wantTokens: []string{"0b10_1e", "-", "1"},
+		},
+		{
+			name:       "rust_octal_e_subtraction",
+			lang:       LangRust,
+			src:        "0o7_7e-1",
+			wantTokens: []string{"0o7_7e", "-", "1"},
+		},
+		{
+			name:       "rust_decimal_exponent_unsigned",
+			lang:       LangRust,
+			src:        "1_000e2",
+			wantTokens: []string{"1_000e2"},
+		},
+		{
+			name:       "rust_suffix_followed_by_method_call",
+			lang:       LangRust,
+			src:        "1u32.min(2)",
+			wantTokens: []string{"1u32", ".", "min", "(", "2", ")"},
+		},
+		{
+			name:       "rust_decimal_exponent_minus",
+			lang:       LangRust,
+			src:        "1e-5",
+			wantTokens: []string{"1e-5"},
+		},
+		{
+			name:       "rust_decimal_exponent_plus",
+			lang:       LangRust,
+			src:        "1.5E+2",
+			wantTokens: []string{"1.5E+2"},
+		},
+		{
+			name:       "rust_hex_float_exponent_minus",
+			lang:       LangRust,
+			src:        "0x1p-2",
+			wantTokens: []string{"0x1p-2"},
+		},
+		{
+			name:       "rust_hex_float_exponent_plus",
+			lang:       LangRust,
+			src:        "0x1.8p+3",
+			wantTokens: []string{"0x1.8p+3"},
+		},
+		{
+			name:       "go_hex_float_exponent_plus",
+			lang:       LangGo,
+			src:        "0x1.8p+3",
+			wantTokens: []string{"0x1.8p+3"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tokenLexemes(tc.lang, []byte(tc.src))
+			assert.Equal(t, tc.wantTokens, got)
+			assert.Equal(t, len(tc.wantTokens[0]), lexNumber([]byte(tc.src), 0))
+		})
+	}
+}
+
+func TestLexRustSingleQuoteUTF8(t *testing.T) {
+	t.Parallel()
+	const replacementCharLiteral = "'\uFFFD'"
+	cases := []struct {
+		name       string
+		src        []byte
+		wantFirst  int
+		wantTokens []string
+	}{
+		{
+			name:       "replacement_char_literal_keeps_subsequent_tokens_synced",
+			src:        []byte(replacementCharLiteral + "; let x = 'a';"),
+			wantFirst:  len(replacementCharLiteral),
+			wantTokens: []string{replacementCharLiteral, ";", "let", "x", "=", "'a'", ";"},
+		},
+		{
+			name:       "replacement_char_literal_before_ident",
+			src:        []byte(replacementCharLiteral + "foo"),
+			wantFirst:  len(replacementCharLiteral),
+			wantTokens: []string{replacementCharLiteral, "foo"},
+		},
+		{
+			name:       "invalid_raw_utf8_falls_back_cleanly",
+			src:        []byte{'\'', 0xff, '\'', ';', ' ', 'x'},
+			wantFirst:  1,
+			wantTokens: []string{"'", "\xff", "'", ";", "x"},
+		},
+		{
+			name:       "invalid_raw_utf8_before_ident_falls_back_cleanly",
+			src:        []byte{'\'', 0xff, 'a'},
+			wantFirst:  1,
+			wantTokens: []string{"'", "\xff", "a"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			line := 1
+			assert.Equal(t, tc.wantFirst, lexRustSingleQuote(tc.src, 0, &line))
+			assert.Equal(t, tc.wantTokens, tokenLexemes(LangRust, tc.src))
+		})
+	}
+}
+
+func TestCheckSkipsNonRegularEntries(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, root string)
+		wantFiles int
+		wantRel   []string
+	}{
+		{
+			name: "escaping_file_symlink",
+			setup: func(t *testing.T, root string) {
+				outside := t.TempDir()
+				outsideFile := filepath.Join(outside, "outside.rs")
+				require.NoError(t, os.WriteFile(outsideFile, []byte(rustDuplicateBlock("outside", "escape")), testFileMode))
+				writeSource(t, root, "src/real.rs", rustDuplicateBlock("real", "local"))
+				require.NoError(t, os.Symlink(outsideFile, filepath.Join(root, "src", "escape.rs")))
+			},
+			wantFiles: 1,
+			wantRel:   []string{"src/real.rs"},
+		},
+		{
+			name: "escaping_dir_symlink",
+			setup: func(t *testing.T, root string) {
+				outside := t.TempDir()
+				writeSource(t, outside, "a.rs", rustDuplicateBlock("a", "one"))
+				writeSource(t, outside, "b.rs", rustDuplicateBlock("b", "two"))
+				require.NoError(t, os.Symlink(outside, filepath.Join(root, "linked_dir")))
+			},
+			wantFiles: 0,
+		},
+		{
+			name: "in_repo_file_symlink",
+			setup: func(t *testing.T, root string) {
+				writeSource(t, root, "src/real.rs", rustDuplicateBlock("real", "local"))
+				require.NoError(t, os.Symlink("real.rs", filepath.Join(root, "src", "alias.rs")))
+			},
+			wantFiles: 1,
+			wantRel:   []string{"src/real.rs"},
+		},
+		{
+			name: "dangling_symlink",
+			setup: func(t *testing.T, root string) {
+				writeSource(t, root, "src/real.rs", "fn real() {}\n")
+				require.NoError(t, os.Symlink("missing.rs", filepath.Join(root, "src", "dangling.rs")))
+			},
+			wantFiles: 1,
+			wantRel:   []string{"src/real.rs"},
+		},
+		{
+			name: "fifo_named_pipe",
+			setup: func(t *testing.T, root string) {
+				writeSource(t, root, "src/real.rs", "fn real() {}\n")
+				require.NoError(t, unix.Mkfifo(filepath.Join(root, "src", "pipe.rs"), testFIFOArgsMode))
+			},
+			wantFiles: 1,
+			wantRel:   []string{"src/real.rs"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			tc.setup(t, root)
+
+			discovered, err := discoverFiles(root, []Language{LangRust, LangGo}, false)
+			require.NoError(t, err)
+			var gotRel []string
+			for _, sf := range discovered[LangRust] {
+				gotRel = append(gotRel, sf.relPath)
+			}
+			assert.Equal(t, tc.wantRel, gotRel)
+
+			type checkResult struct {
+				report Report
+				err    error
+			}
+			done := make(chan checkResult, 1)
+			go func() {
+				rep, checkErr := Check(Config{RootDir: root})
+				done <- checkResult{report: rep, err: checkErr}
+			}()
+
+			timer := time.NewTimer(fifoCheckTimeout)
+			defer timer.Stop()
+			select {
+			case res := <-done:
+				require.NoError(t, res.err)
+				assert.Equal(t, tc.wantFiles, res.report.FilesScanned)
+				assert.True(t, res.report.OK())
+			case <-timer.C:
+				t.Fatalf("Check timed out after %v on non-regular entry %s", fifoCheckTimeout, tc.name)
+			}
+		})
+	}
+}
+
+func TestAdjacentOverlapTruncatedCloneAndDeterministicTokens(t *testing.T) {
+	t.Parallel()
+
+	t.Run("evaluate_pair_adjacent_overlap_truncation", func(t *testing.T) {
+		t.Parallel()
+		const (
+			pairFile      = "adj.rs"
+			minLinesThree = 3
+			minLinesFour  = 4
+			idxFour       = 4
+			idxFive       = 5
+			idxSix        = 6
+		)
+		files := []sourceFile{{relPath: pairFile, absPath: pairFile}}
+		cases := []struct {
+			name      string
+			tokens    []flatToken
+			i, j      int
+			minLines  int
+			minTokens int
+			wantOK    bool
+			wantStart int
+			wantEnd   int
+			wantToks  int
+		}{
+			{
+				name: "overlap_truncated_predecessor_allows_exact_min_lines_adjacent_clone",
+				tokens: []flatToken{
+					{id: 1, fileIdx: 0, line: 1},
+					{id: 2, fileIdx: 0, line: 1},
+					{id: idxFour, fileIdx: 0, line: 2},
+					{id: idxFive, fileIdx: 0, line: minLinesThree},
+					{id: 1, fileIdx: 0, line: minLinesFour},
+					{id: 2, fileIdx: 0, line: idxFive},
+					{id: idxFour, fileIdx: 0, line: idxSix},
+					{id: idxFive, fileIdx: 0, line: idxSix + 1},
+					{id: 1, fileIdx: 0, line: idxSix + 2},
+				},
+				i:         1,
+				j:         idxFive,
+				minLines:  minLinesFour,
+				minTokens: minLinesFour,
+				wantOK:    true,
+				wantStart: 1,
+				wantEnd:   minLinesFour,
+				wantToks:  minLinesFour,
+			},
+			{
+				name: "non_truncated_predecessor_still_suppresses_suffix",
+				tokens: []flatToken{
+					{id: 1, fileIdx: 0, line: 1},
+					{id: 2, fileIdx: 0, line: 2},
+					{id: minLinesThree, fileIdx: 0, line: minLinesThree},
+					{id: idxFour, fileIdx: 0, line: minLinesFour},
+					{id: idxFive, fileIdx: 0, line: idxFive},
+					{id: 1, fileIdx: 0, line: idxSix},
+					{id: 2, fileIdx: 0, line: idxSix + 1},
+					{id: minLinesThree, fileIdx: 0, line: idxSix + 2},
+					{id: idxFour, fileIdx: 0, line: idxSix + minLinesThree},
+				},
+				i:         1,
+				j:         idxSix,
+				minLines:  minLinesThree,
+				minTokens: minLinesThree,
+				wantOK:    false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got, ok := evaluatePair(LangRust, files, tc.tokens, tc.i, tc.j, tc.minLines, tc.minTokens)
+				require.Equal(t, tc.wantOK, ok)
+				if !tc.wantOK {
+					return
+				}
+				assert.Equal(t, tc.wantStart, got.StartLineA)
+				assert.Equal(t, tc.wantEnd, got.EndLineA)
+				assert.Equal(t, tc.wantToks, got.Tokens)
+				assert.Equal(t, tc.minLines, got.CodeLines)
+			})
+		}
+	})
+
+	t.Run("check_reports_exact_min_lines_adjacent_clone", func(t *testing.T) {
+		t.Parallel()
+		const (
+			threshold = 4
+			endLineB  = 8
+		)
+		root := t.TempDir()
+		writeSource(t, root, "adjacent.rs", "x =\n1\n;\nx\n=\n1\n;\nx\n")
+
+		report, err := Check(Config{
+			RootDir:   root,
+			MinLines:  threshold,
+			MinTokens: threshold,
+			Languages: []Language{LangRust},
+		})
+		require.NoError(t, err)
+		require.Len(t, report.Findings, 1)
+		f := report.Findings[0]
+		assert.Equal(t, "adjacent.rs", f.FileA)
+		assert.Equal(t, 1, f.StartLineA)
+		assert.Equal(t, threshold, f.EndLineA)
+		assert.Equal(t, "adjacent.rs", f.FileB)
+		assert.Equal(t, threshold+1, f.StartLineB)
+		assert.Equal(t, endLineB, f.EndLineB)
+		assert.Equal(t, threshold, f.CodeLines)
+		assert.Equal(t, threshold, f.Tokens)
+	})
+
+	t.Run("deterministic_maximal_tokens_retention", func(t *testing.T) {
+		t.Parallel()
+		const (
+			minLines    = 3
+			minTokens   = 3
+			maxTokens   = 7
+			repeatRuns  = 25
+			expectedEnd = 3
+		)
+		root := t.TempDir()
+		writeSource(t, root, "a.rs", "p x y\nx\ny x y\n")
+		writeSource(t, root, "b.rs", "p x y x\ny\nx y\n")
+
+		for run := range repeatRuns {
+			report, err := Check(Config{
+				RootDir:   root,
+				MinLines:  minLines,
+				MinTokens: minTokens,
+				Languages: []Language{LangRust},
+			})
+			require.NoError(t, err, "run %d", run)
+			require.Len(t, report.Findings, 1, "run %d", run)
+			f := report.Findings[0]
+			assert.Equal(t, "a.rs", f.FileA, "run %d", run)
+			assert.Equal(t, 1, f.StartLineA, "run %d", run)
+			assert.Equal(t, expectedEnd, f.EndLineA, "run %d", run)
+			assert.Equal(t, "b.rs", f.FileB, "run %d", run)
+			assert.Equal(t, 1, f.StartLineB, "run %d", run)
+			assert.Equal(t, expectedEnd, f.EndLineB, "run %d", run)
+			assert.Equal(t, minLines, f.CodeLines, "run %d", run)
+			assert.Equal(t, maxTokens, f.Tokens, "run %d", run)
+		}
+	})
+
+	t.Run("deterministic_sort_tie_breaking_on_shared_start", func(t *testing.T) {
+		t.Parallel()
+		const (
+			minLines     = 2
+			minTokens    = 3
+			tieBreakRuns = 50
+		)
+		root := t.TempDir()
+		writeSource(t, root, "a.rs", "X Y Z\nX Y Z\nX\nW\n")
+		writeSource(t, root, "b.rs", "Y Z X Y Z\nX\nY Z\nK\n")
+
+		firstReport, err := Check(Config{
+			RootDir:   root,
+			MinLines:  minLines,
+			MinTokens: minTokens,
+			Languages: []Language{LangRust},
+		})
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(firstReport.Findings), 2)
+
+		var hasSharedStart bool
+		for idx := 1; idx < len(firstReport.Findings); idx++ {
+			prev, cur := firstReport.Findings[idx-1], firstReport.Findings[idx]
+			if prev.FileA == cur.FileA && prev.StartLineA == cur.StartLineA &&
+				prev.FileB == cur.FileB && prev.StartLineB == cur.StartLineB {
+				hasSharedStart = true
+				break
+			}
+		}
+		require.True(t, hasSharedStart, "expected findings sharing (FileA, StartLineA, FileB, StartLineB)")
+		wantFormatted := firstReport.Format()
+
+		for run := range tieBreakRuns {
+			report, runErr := Check(Config{
+				RootDir:   root,
+				MinLines:  minLines,
+				MinTokens: minTokens,
+				Languages: []Language{LangRust},
+			})
+			require.NoError(t, runErr, "run %d", run)
+			assert.Equal(t, firstReport.Findings, report.Findings, "run %d", run)
+			assert.Equal(t, wantFormatted, report.Format(), "run %d", run)
+		}
 	})
 }
