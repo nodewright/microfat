@@ -136,9 +136,9 @@ Online verification with `gh`:
 
 ```mermaid
 sequenceDiagram
-    participant Verifier as "Operator or Audit Gate"
-    participant GH as "GitHub Release & Attestations"
-    participant Sigstore as "Sigstore Rekor & Fulcio OIDC"
+    participant Verifier as Operator or Audit Gate
+    participant GH as GitHub Release & Attestations
+    participant Sigstore as Sigstore Rekor & Fulcio OIDC
 
     Verifier->>GH: Fetch archive, checksums.txt, checksums.txt.sig & slsa-provenance.sigstore.json
     Verifier->>Sigstore: cosign verify-blob checksums.txt (OIDC issuer + release.yml tag identity)

@@ -1,5 +1,7 @@
 <figure class="mf-mermaid-figure" data-mf-mermaid-figure>
-  <div class="mf-mermaid-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Diagram actions">
+  <div class="mf-mermaid-header">
+    <span class="mf-mermaid-hint" data-mf-mermaid-hint>Click diagram or Inspect to pan &amp; zoom</span>
+    <div class="mf-mermaid-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="Diagram actions">
     <button
       class="mf-mermaid-btn"
       type="button"
@@ -38,6 +40,7 @@
       </svg>
       <span>Open SVG</span>
     </button>
+    </div>
   </div>
   <span class="hx:sr-only" role="status" aria-live="polite" data-mf-mermaid-status></span>
   <div class="mf-mermaid-stage" tabindex="0" role="img" aria-label="{{ (T "mermaidDiagram") | default "Diagram" }}">

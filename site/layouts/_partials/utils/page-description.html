@@ -1,0 +1,15 @@
+{{- /* Override Hextra page-description to strip legacy raw-GitHub inline prev/next navigation links from auto-generated summaries. */ -}}
+{{- with .Description | plainify | htmlUnescape -}}
+  {{- . -}}
+{{- else -}}
+  {{- if .IsHome -}}
+    {{- with .Site.Params.description | plainify | htmlUnescape -}}
+      {{- . -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $desc := .Summary | plainify | htmlUnescape | chomp -}}
+    {{- $desc = replaceRE `←\s+[^|\n]+(?:\s*\|\s*[^|\n]+)*\s*→\s*` "" $desc -}}
+    {{- $desc = replaceRE `←\s+[^\n]+\s*` "" $desc -}}
+    {{- trim (replaceRE `\s+` " " $desc) " " -}}
+  {{- end -}}
+{{- end -}}

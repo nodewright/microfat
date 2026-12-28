@@ -28,10 +28,10 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    participant K as "Linux Kernel"
-    participant S as "Rust Stub (PID 100)"
-    participant C as "Verified Cache"
-    participant M as "Sealed memfd"
+    participant K as Linux Kernel
+    participant S as Rust Stub (PID 100)
+    participant C as Verified Cache
+    participant M as Sealed memfd
     K->>S: execve("./myapp")
     S->>S: Verify 56B trailer & index SHA-256
     S->>S: Probe CPUID / AT_HWCAP & cgroup limits

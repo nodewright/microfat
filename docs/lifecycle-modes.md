@@ -16,23 +16,17 @@ Verify the result and establish a new trusted digest/signature when distributing
 ## 1. Lifecycle Modes Overview
 
 ```mermaid
-stateDiagram-v2
-    state "Universal Fat (--format-version 2 or 3)" as UniversalFat
-    state "Trimmed Fat (single variant + stub)" as TrimmedFat
-    state "Raw Native ELF (no stub or decompression)" as NativeELF
-    state "Verified Node Cache ($XDG_CACHE_HOME/microfat/SHA256)" as WarmCache
-    state "Native Process (execve /proc/self/fd/fd)" as NativeProcess
-
-    [*] --> UniversalFat: "microfat pack"
-    UniversalFat --> TrimmedFat: "--microfat:trim or trim-to (flock, nlink==1 or break-hardlinks, strict/strip, RENAME_NOREPLACE)"
-    UniversalFat --> NativeELF: "--microfat:optimize or optimize-to"
-    TrimmedFat --> NativeELF: "--microfat:optimize or optimize-to"
-    UniversalFat --> WarmCache: "--microfat:prewarm or microfat prewarm"
-    TrimmedFat --> WarmCache: "--microfat:prewarm or microfat prewarm"
-    WarmCache --> NativeProcess: "auto dispatch (verify size, uid, mode, SHA-256)"
-    UniversalFat --> NativeProcess: "auto miss -> sealed memfd_create"
-    TrimmedFat --> NativeProcess: "auto miss -> sealed memfd_create"
-    NativeELF --> NativeProcess: "OS mmap (re-sign derivative)"
+flowchart TD
+    Start((Start)) -->|"microfat pack"| UniversalFat["Universal Fat<br/>(--format-version 2 or 3)"]
+    UniversalFat -->|"--microfat:prewarm<br/>or microfat prewarm"| WarmCache["Verified Node Cache<br/>($XDG_CACHE_HOME/microfat/SHA256)"]
+    UniversalFat -->|"--microfat:trim or trim-to<br/>(flock, nlink==1 or break-hardlinks, strict/strip, RENAME_NOREPLACE)"| TrimmedFat["Trimmed Fat<br/>(single variant + stub)"]
+    UniversalFat -->|"--microfat:optimize<br/>or optimize-to"| NativeELF["Raw Native ELF<br/>(no stub or decompression)"]
+    UniversalFat --->|"auto miss<br/>(sealed memfd_create)"| NativeProcess(["Native Process<br/>(execve /proc/self/fd/fd)"])
+    TrimmedFat -->|"--microfat:prewarm<br/>or microfat prewarm"| WarmCache
+    TrimmedFat -->|"auto miss<br/>(sealed memfd_create)"| NativeProcess
+    TrimmedFat -->|"--microfat:optimize<br/>or optimize-to"| NativeELF
+    WarmCache -->|"auto dispatch<br/>(verify size, uid, mode, SHA-256)"| NativeProcess
+    NativeELF -->|"OS mmap<br/>(re-sign derivative)"| NativeProcess
 ```
 
 > **Signature Note**: `TrimmedFat` and `NativeELF` produce new artifact bytes that invalidate external whole-file signatures and must be re-signed before onward distribution.

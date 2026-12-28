@@ -71,7 +71,8 @@
 {{- define "toc-subheading" -}}
   {{- $headings := .headings -}}
   {{- $level := .level -}}
-  {{- if ge $level 6 -}}
+  {{- /* Keep the right-hand TOC focused on H2 and H3 headings (levels 0 and 1) so long references avoid duplicate H4 noise. */ -}}
+  {{- if ge $level 2 -}}
     {{ return }}
   {{- end -}}
 

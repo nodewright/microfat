@@ -2,7 +2,7 @@
   <div class="hx:mx-auto hx:flex hextra-max-page-width">
     {{ partial "sidebar.html" (dict "context" .) }}
     <article class="hx:w-full hx:break-words hx:flex hx:min-h-[calc(100vh-var(--hextra-navbar-height))] hx:min-w-0 hx:justify-center hx:pb-8 hx:pr-[calc(env(safe-area-inset-right)-1.5rem)]">
-      <main id="content" class="hx:w-full hx:min-w-0 hx:max-w-6xl hx:px-6 hx:pt-4 hx:md:px-10">
+      <main id="content" class="hx:w-full hx:min-w-0 hextra-max-content-width hx:px-6 hx:pt-4">
         {{ partial "custom/page-begin.html" . }}
         {{ partial "breadcrumb.html" (dict "page" . "enable" false) }}
         <div class="content">
@@ -35,6 +35,7 @@
               type="button"
               role="tab"
               aria-selected="true"
+              aria-controls="mf-panel-single"
               tabindex="0"
               data-mode="single"
             >Single Run</button>
@@ -44,6 +45,7 @@
               type="button"
               role="tab"
               aria-selected="false"
+              aria-controls="mf-panel-compare"
               tabindex="-1"
               data-mode="compare"
             >Compare Two Runs</button>
@@ -53,6 +55,7 @@
               type="button"
               role="tab"
               aria-selected="false"
+              aria-controls="mf-panel-trends"
               tabindex="-1"
               data-mode="trends"
             >Release Trends</button>
@@ -62,6 +65,7 @@
               type="button"
               role="tab"
               aria-selected="false"
+              aria-controls="mf-panel-upload"
               tabindex="-1"
               data-mode="upload"
             >Local Upload</button>
@@ -80,9 +84,9 @@
             aria-labelledby="mf-tab-single"
           >
             <div class="mf-panel">
-              <h2 id="mf-filters-heading" class="hx:text-lg hx:font-bold hx:mb-3">Run Selection &amp; Filters</h2>
+              <h2 id="mf-filters-heading" class="hx:text-lg hx:font-bold">Run Selection &amp; Filters</h2>
               <div class="mf-controls-grid">
-                <div class="mf-field">
+                <div class="mf-field mf-field-wide">
                   <label for="mf-run-select">Benchmark Run</label>
                   <select id="mf-run-select" class="mf-select">
                     <option value="v060-release-50762120868">v0.6.0 Release Server Suite (run 50762120868)</option>
@@ -93,6 +97,23 @@
                   <select id="mf-arch" class="mf-select">
                     <option value="amd64" selected>amd64</option>
                     <option value="arm64">arm64</option>
+                  </select>
+                </div>
+                <div class="mf-field" data-filter-scope="server">
+                  <label for="mf-server-workload">Workload</label>
+                  <select id="mf-server-workload" class="mf-select">
+                    <option value="mixed" selected>mixed</option>
+                    <option value="cpu">cpu</option>
+                    <option value="memory">memory</option>
+                    <option value="all">All Workloads</option>
+                  </select>
+                </div>
+                <div class="mf-field" data-filter-scope="server">
+                  <label for="mf-server-intensity">Intensity</label>
+                  <select id="mf-server-intensity" class="mf-select">
+                    <option value="standard" selected>standard</option>
+                    <option value="heavy">heavy</option>
+                    <option value="all">All Intensities</option>
                   </select>
                 </div>
                 <div class="mf-field" data-filter-scope="paired">
@@ -137,16 +158,18 @@
                     <option value="warm_auto">warm_auto</option>
                   </select>
                 </div>
-                <div class="mf-field">
-                  <label for="mf-search">Search Rows</label>
-                  <input id="mf-search" type="search" class="mf-input" placeholder="arm, workload, config...">
-                </div>
               </div>
 
               <div class="mf-toolbar-row">
-                <div class="mf-checkbox-row" data-filter-scope="paired">
-                  <input id="mf-pin-native" type="checkbox" checked>
-                  <label for="mf-pin-native">Pin native baseline</label>
+                <div class="mf-toolbar-left">
+                  <div class="mf-search-inline">
+                    <label for="mf-search" class="mf-visually-hidden">Search Rows</label>
+                    <input id="mf-search" type="search" class="mf-input" placeholder="Filter rows (arm, workload, config...)" aria-label="Search Rows">
+                  </div>
+                  <div class="mf-checkbox-row" data-filter-scope="paired">
+                    <input id="mf-pin-native" type="checkbox" checked>
+                    <label for="mf-pin-native">Pin native baseline</label>
+                  </div>
                 </div>
                 <div class="mf-export-group">
                   <button id="mf-reset" type="button" class="mf-button">Reset Filters</button>
@@ -193,7 +216,7 @@
 
               <section id="mf-startup-section" class="mf-section" aria-labelledby="mf-startup-heading">
                 <h2 id="mf-startup-heading">2. Startup Latency p50/p99 &amp; RSS (<code>startup.tsv</code>)</h2>
-                <div class="mf-charts-grid">
+                <div class="mf-charts-stack">
                   <figure class="mf-chart-card">
                     <figcaption id="mf-startup-lat-caption">Startup p50 and p99 latency (ms)</figcaption>
                     <div class="mf-canvas-box">
@@ -380,36 +403,48 @@
             <div id="mf-server-sections" class="mf-tabpanel" hidden>
               <section class="mf-section" aria-labelledby="mf-server-heading">
                 <h2 id="mf-server-heading">1. Server Suite Configurations &amp; Latencies</h2>
-                <div class="mf-charts-grid">
+                <div class="mf-charts-stack">
                   <figure class="mf-chart-card">
                     <figcaption id="mf-server-lat-caption">Startup p50 &amp; p99 latency (ms)</figcaption>
-                    <div class="mf-canvas-box">
-                      <canvas id="mf-server-chart" role="img" aria-labelledby="mf-server-lat-caption"></canvas>
+                    <div class="mf-chart-scroll">
+                      <div class="mf-canvas-box" id="mf-server-chart-box">
+                        <canvas id="mf-server-chart" role="img" aria-labelledby="mf-server-lat-caption"></canvas>
+                      </div>
                     </div>
                   </figure>
                   <figure class="mf-chart-card">
-                    <figcaption id="mf-server-http-caption">HTTP load p50 / p99 (ms) &amp; QPS</figcaption>
-                    <div class="mf-canvas-box">
-                      <canvas id="mf-server-http-chart" role="img" aria-labelledby="mf-server-http-caption"></canvas>
+                    <figcaption id="mf-server-http-caption">HTTP load p50 / p99 latency (left axis, ms) &amp; throughput QPS (right axis, req/s)</figcaption>
+                    <div class="mf-chart-scroll">
+                      <div class="mf-canvas-box" id="mf-server-http-chart-box">
+                        <canvas id="mf-server-http-chart" role="img" aria-labelledby="mf-server-http-caption"></canvas>
+                      </div>
                     </div>
                   </figure>
                 </div>
+                <div class="mf-table-controls" role="group" aria-label="Summary table column density">
+                  <span class="mf-table-controls-label" id="mf-server-rows-summary">Showing filtered server configurations</span>
+                  <div class="mf-density-group">
+                    <button type="button" class="mf-button mf-density-btn" data-mf-server-density="compact" aria-pressed="true">Key Metrics (8 cols)</button>
+                    <button type="button" class="mf-button mf-density-btn" data-mf-server-density="full" aria-pressed="false">All Columns (12 cols)</button>
+                  </div>
+                </div>
                 <div class="mf-table-wrap" tabindex="0" role="region" aria-labelledby="mf-server-table-caption">
-                  <table class="mf-table" id="mf-server-table" data-sortable="true">
+                  <table class="mf-table" id="mf-server-table" data-sortable="true" data-density="compact">
                     <caption id="mf-server-table-caption">Normalized summary metrics across workloads, intensities, and launch configurations</caption>
                     <thead>
                       <tr>
-                        <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Bundle</button></th>
+                        <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Config</button></th>
                         <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Workload</button></th>
                         <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Intensity</button></th>
-                        <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Config</button></th>
-                        <th scope="col" data-type="string"><button type="button" class="mf-sort-btn" aria-description="Sortable">Mode / Cache</button></th>
-                        <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">Size (MiB)</button></th>
+                        <th scope="col" data-type="string" data-col-detail="true"><button type="button" class="mf-sort-btn" aria-description="Sortable">Mode / Cache</button></th>
                         <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">Startup p50 (ms)</button></th>
                         <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">Startup p99 (ms)</button></th>
                         <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">Max RSS (MiB)</button></th>
+                        <th scope="col" class="mf-num" data-type="number" data-col-detail="true"><button type="button" class="mf-sort-btn" aria-description="Sortable">HTTP p50 (ms)</button></th>
                         <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">HTTP p99 (ms)</button></th>
                         <th scope="col" class="mf-num" data-type="number"><button type="button" class="mf-sort-btn" aria-description="Sortable">HTTP QPS</button></th>
+                        <th scope="col" class="mf-num" data-type="number" data-col-detail="true"><button type="button" class="mf-sort-btn" aria-description="Sortable">Size (MiB)</button></th>
+                        <th scope="col" data-type="string" data-col-detail="true"><button type="button" class="mf-sort-btn" aria-description="Sortable">Bundle</button></th>
                       </tr>
                     </thead>
                     <tbody></tbody>
@@ -527,13 +562,13 @@
             hidden
           >
             <div class="mf-panel">
-              <h2 class="hx:text-lg hx:font-bold hx:mb-3">Run A vs. Run B Comparator</h2>
+              <h2 class="hx:text-lg hx:font-bold">Run A vs. Run B Comparator</h2>
               <div class="mf-controls-grid">
-                <div class="mf-field">
+                <div class="mf-field mf-field-wide">
                   <label for="mf-compare-run-a">Run A (Baseline)</label>
                   <select id="mf-compare-run-a" class="mf-select"></select>
                 </div>
-                <div class="mf-field">
+                <div class="mf-field mf-field-wide">
                   <label for="mf-compare-run-b">Run B (Candidate)</label>
                   <select id="mf-compare-run-b" class="mf-select"></select>
                 </div>
@@ -587,17 +622,21 @@
 
             <div id="mf-compare-kpis" class="mf-summary-strip" aria-label="Comparison KPI deltas"></div>
 
-            <div class="mf-charts-grid">
+            <div class="mf-charts-stack">
               <figure class="mf-chart-card">
                 <figcaption id="mf-compare-grouped-caption">Baseline (Run A) vs Candidate (Run B)</figcaption>
-                <div class="mf-canvas-box">
-                  <canvas id="mf-compare-grouped-chart" role="img" aria-labelledby="mf-compare-grouped-caption"></canvas>
+                <div class="mf-chart-scroll">
+                  <div class="mf-canvas-box" id="mf-compare-grouped-box">
+                    <canvas id="mf-compare-grouped-chart" role="img" aria-labelledby="mf-compare-grouped-caption"></canvas>
+                  </div>
                 </div>
               </figure>
               <figure class="mf-chart-card" id="mf-compare-delta-card">
                 <figcaption id="mf-compare-delta-caption">Relative % Change (Candidate vs Baseline)</figcaption>
-                <div class="mf-canvas-box">
-                  <canvas id="mf-compare-delta-chart" role="img" aria-labelledby="mf-compare-delta-caption"></canvas>
+                <div class="mf-chart-scroll">
+                  <div class="mf-canvas-box" id="mf-compare-delta-box">
+                    <canvas id="mf-compare-delta-chart" role="img" aria-labelledby="mf-compare-delta-caption"></canvas>
+                  </div>
                 </div>
               </figure>
             </div>
@@ -629,7 +668,7 @@
             hidden
           >
             <div class="mf-panel">
-              <h2 class="hx:text-lg hx:font-bold hx:mb-3">Release Trajectory Controls</h2>
+              <h2 class="hx:text-lg hx:font-bold">Release Trajectory Controls</h2>
               <div class="mf-controls-grid">
                 <div class="mf-field">
                   <label for="mf-trend-arch">Architecture</label>
@@ -705,7 +744,7 @@
             hidden
           >
             <div class="mf-panel">
-              <h2 class="hx:text-lg hx:font-bold hx:mb-3">Browser-Local Benchmark Upload (Zero Network Transfer)</h2>
+              <h2 class="hx:text-lg hx:font-bold">Browser-Local Benchmark Upload (Zero Network Transfer)</h2>
               <div
                 id="mf-dropzone"
                 class="mf-dropzone"
@@ -713,8 +752,8 @@
                 role="region"
                 aria-label="Drop microfat benchmark JSON or TSV files here, or activate Choose File"
               >
-                <p class="hx:m-0 hx:font-semibold">Drop <code>report.json</code>, <code>raw.json</code> (schema v2), or benchmark <code>.tsv</code> files here</p>
-                <p class="hx:m-0 hx:text-sm" style="color: var(--mf-muted)">Parsed strictly in-browser (16 MiB file cap). Uploaded runs are added immediately to Single Run &amp; Compare Two Runs.</p>
+                <p class="hx:font-semibold">Drop <code>report.json</code>, <code>raw.json</code> (schema v2), or benchmark <code>.tsv</code> files here</p>
+                <p class="hx:text-sm" style="color: var(--mf-muted)">Parsed strictly in-browser (16 MiB file cap). Uploaded runs are added immediately to Single Run &amp; Compare Two Runs.</p>
                 <div class="mf-dropzone-actions">
                   <button id="mf-upload-pick-btn" type="button" class="mf-button mf-button-primary">Choose File</button>
                   <button id="mf-upload-clear" type="button" class="mf-button">Clear Local Runs</button>
@@ -800,6 +839,8 @@
             const controls = {
               runSelect: document.getElementById("mf-run-select"),
               arch: document.getElementById("mf-arch"),
+              serverWorkload: document.getElementById("mf-server-workload"),
+              serverIntensity: document.getElementById("mf-server-intensity"),
               revision: document.getElementById("mf-revision"),
               format: document.getElementById("mf-format"),
               profile: document.getElementById("mf-profile"),
@@ -839,6 +880,9 @@
               runs: [],
               localRuns: [],
               pendingWorkload: "",
+              pendingServerWorkload: "",
+              pendingServerIntensity: "",
+              serverFiltersInitialized: false,
               activeSingleExport: { filename: "microfat-benchmark", columns: [], rows: [] },
               activeCompareExport: { filename: "microfat-compare", columns: [], rows: [] },
               activeTrendExport: { filename: "microfat-trends", columns: [], rows: [] },
@@ -1079,13 +1123,12 @@
               config.options = config.options || {};
               config.options.responsive = true;
               config.options.maintainAspectRatio = false;
-              if (reduceMotion) {
-                config.options.animation = false;
-              }
+              config.options.animation = false;
               config.options.plugins = config.options.plugins || {};
-              config.options.plugins.legend = {
-                labels: { color: pal.text },
-              };
+              const legendOpts = config.options.plugins.legend || {};
+              config.options.plugins.legend = Object.assign({}, legendOpts, {
+                labels: Object.assign({ color: pal.text }, legendOpts.labels || {}),
+              });
               config.options.scales = config.options.scales || {};
               Object.values(config.options.scales).forEach((axis) => {
                 axis.ticks = Object.assign({ color: pal.text }, axis.ticks || {});
@@ -1110,8 +1153,18 @@
               if (opts && opts.header) {
                 el.setAttribute("scope", "row");
               }
+              const classes = [];
               if (opts && opts.num) {
-                el.className = "mf-num";
+                classes.push("mf-num");
+              }
+              if (opts && opts.wrap) {
+                classes.push("mf-wrap");
+              }
+              if (classes.length > 0) {
+                el.className = classes.join(" ");
+              }
+              if (opts && opts.detail) {
+                el.dataset.colDetail = "true";
               }
               if (opts && opts.rawValue !== undefined && opts.rawValue !== null && opts.rawValue !== "") {
                 el.dataset.value = String(opts.rawValue);
@@ -1845,6 +1898,9 @@
               document.querySelectorAll('[data-filter-scope="paired"]').forEach((el) => {
                 el.hidden = kind !== "paired-cli-matrix";
               });
+              document.querySelectorAll('[data-filter-scope="server"]').forEach((el) => {
+                el.hidden = kind !== "release-server-suite";
+              });
             }
 
             async function renderSingleRun() {
@@ -2031,31 +2087,97 @@
                 }
 
                 // release-server-suite
+                const archRows = (ds.summary || []).filter((r) => !arch || !r.arch || r.arch === arch);
+                const availWorkloads = Array.from(new Set(archRows.map((r) => r.workload).filter(Boolean))).sort();
+                const availIntensities = Array.from(new Set(archRows.map((r) => r.intensity).filter(Boolean))).sort();
+
+                if (controls.serverWorkload) {
+                  const desiredW = state.pendingServerWorkload || (state.serverFiltersInitialized ? controls.serverWorkload.value : (availWorkloads.includes("mixed") ? "mixed" : "all"));
+                  state.pendingServerWorkload = "";
+                  controls.serverWorkload.replaceChildren();
+                  const allWOpt = document.createElement("option");
+                  allWOpt.value = "all";
+                  allWOpt.textContent = "All Workloads (" + availWorkloads.length + ")";
+                  controls.serverWorkload.appendChild(allWOpt);
+                  availWorkloads.forEach((w) => {
+                    const opt = document.createElement("option");
+                    opt.value = w;
+                    opt.textContent = w;
+                    controls.serverWorkload.appendChild(opt);
+                  });
+                  controls.serverWorkload.value = desiredW === "all" || availWorkloads.includes(desiredW) ? desiredW : (availWorkloads.includes("mixed") ? "mixed" : "all");
+                }
+                if (controls.serverIntensity) {
+                  const desiredI = state.pendingServerIntensity || (state.serverFiltersInitialized ? controls.serverIntensity.value : (availIntensities.includes("standard") ? "standard" : "all"));
+                  state.pendingServerIntensity = "";
+                  controls.serverIntensity.replaceChildren();
+                  const allIOpt = document.createElement("option");
+                  allIOpt.value = "all";
+                  allIOpt.textContent = "All Intensities (" + availIntensities.length + ")";
+                  controls.serverIntensity.appendChild(allIOpt);
+                  availIntensities.forEach((it) => {
+                    const opt = document.createElement("option");
+                    opt.value = it;
+                    opt.textContent = it;
+                    controls.serverIntensity.appendChild(opt);
+                  });
+                  controls.serverIntensity.value = desiredI === "all" || availIntensities.includes(desiredI) ? desiredI : (availIntensities.includes("standard") ? "standard" : "all");
+                }
+                state.serverFiltersInitialized = true;
+
+                const selectedWorkload = controls.serverWorkload ? controls.serverWorkload.value : "all";
+                const selectedIntensity = controls.serverIntensity ? controls.serverIntensity.value : "all";
                 const query = controls.search.value.trim();
-                const filtered = (ds.summary || []).filter((r) => {
-                  if (arch && r.arch && r.arch !== arch) return false;
+                const filtered = archRows.filter((r) => {
+                  if (selectedWorkload !== "all" && r.workload !== selectedWorkload) return false;
+                  if (selectedIntensity !== "all" && r.intensity !== selectedIntensity) return false;
                   return matchesSearchText(r, query);
                 });
+
+                const rowsSummaryEl = document.getElementById("mf-server-rows-summary");
+                if (rowsSummaryEl) {
+                  rowsSummaryEl.textContent =
+                    "Showing " + filtered.length + " of " + archRows.length + " " + arch + " rows" +
+                    (selectedWorkload !== "all" || selectedIntensity !== "all"
+                      ? " (workload=" + selectedWorkload + ", intensity=" + selectedIntensity + ")"
+                      : " (all workloads & intensities)");
+                }
+
                 const tbody = clearTbody("mf-server-table");
                 filtered.forEach((r) => {
                   const tr = document.createElement("tr");
                   const sizeMib = Number(r.artifact_bytes) / (1024 * 1024);
-                  appendCell(tr, r.bundle_id, { header: true });
+                  appendCell(tr, r.config_id, { header: true });
                   appendCell(tr, r.workload);
                   appendCell(tr, r.intensity);
-                  appendCell(tr, r.config_id);
-                  appendCell(tr, [r.mode, r.cache, r.tuning].filter(Boolean).join(" / "));
-                  appendCell(tr, fmtMiB(r.artifact_bytes), { num: true, rawValue: Number.isFinite(sizeMib) ? sizeMib : "" });
+                  appendCell(tr, [r.mode, r.cache, r.tuning].filter(Boolean).join(" / "), { detail: true });
                   appendCell(tr, fmtFixed(r.startup_p50_ms, 2), { num: true, rawValue: r.startup_p50_ms });
                   appendCell(tr, fmtFixed(r.startup_p99_ms, 2), { num: true, rawValue: r.startup_p99_ms });
                   appendCell(tr, fmtFixed(r.max_rss_mib, 2), { num: true, rawValue: r.max_rss_mib });
-                  appendCell(tr, fmtFixed(r.http_p99_ms, 2), { num: true, rawValue: r.http_p99_ms });
+                  appendCell(tr, fmtFixed(r.http_p50_ms, 3), { num: true, detail: true, rawValue: r.http_p50_ms });
+                  appendCell(tr, fmtFixed(r.http_p99_ms, 3), { num: true, rawValue: r.http_p99_ms });
                   appendCell(tr, fmtFixed(r.http_qps, 1), { num: true, rawValue: r.http_qps });
+                  appendCell(tr, fmtMiB(r.artifact_bytes), { num: true, detail: true, rawValue: Number.isFinite(sizeMib) ? sizeMib : "" });
+                  appendCell(tr, r.bundle_id, { detail: true });
                   tbody.appendChild(tr);
                 });
 
                 const pal = themePalette();
-                const labels = filtered.map((r) => r.workload + " / " + r.config_id);
+                const multiSlice = selectedWorkload === "all" || selectedIntensity === "all";
+                const labels = filtered.map((r) =>
+                  multiSlice
+                    ? [r.workload, r.intensity, r.config_id].filter(Boolean).join(" · ")
+                    : r.config_id
+                );
+                const isNarrowViewport = window.innerWidth < 640;
+                const useHorizontalStartup = filtered.length > 12 || isNarrowViewport;
+                const startupBox = document.getElementById("mf-server-chart-box");
+                if (startupBox) {
+                  startupBox.style.minWidth = "";
+                  startupBox.style.blockSize = useHorizontalStartup
+                    ? Math.max(360, filtered.length * 26 + 84) + "px"
+                    : "22rem";
+                }
                 upsertChart("mf-server-chart", {
                   type: "bar",
                   data: {
@@ -2065,18 +2187,101 @@
                       { label: "Startup p99 (ms)", data: filtered.map((r) => Number(r.startup_p99_ms) || 0), backgroundColor: pal.accent },
                     ],
                   },
-                  options: { scales: { y: { beginAtZero: true, title: { display: true, text: "Milliseconds" } } } },
+                  options: {
+                    indexAxis: useHorizontalStartup ? "y" : "x",
+                    layout: { padding: { bottom: 6, right: 8 } },
+                    scales: useHorizontalStartup
+                      ? {
+                          x: { beginAtZero: true, title: { display: true, text: "Milliseconds" } },
+                          y: { ticks: { autoSkip: false, font: { size: 11 } } },
+                        }
+                      : {
+                          x: { ticks: { autoSkip: false, maxRotation: 32, minRotation: 0, font: { size: 11 } } },
+                          y: { beginAtZero: true, title: { display: true, text: "Milliseconds" } },
+                        },
+                  },
+                });
+
+                const httpScrolls = filtered.length > 14 || (isNarrowViewport && filtered.length > 6);
+                const httpBox = document.getElementById("mf-server-http-chart-box");
+                if (httpBox) {
+                  httpBox.style.blockSize = "23rem";
+                  httpBox.style.minWidth = httpScrolls
+                    ? Math.max(isNarrowViewport ? 480 : 680, filtered.length * (isNarrowViewport ? 48 : 54)) + "px"
+                    : "";
+                }
+                const httpCaption = document.getElementById("mf-server-http-caption");
+                if (httpCaption) {
+                  httpCaption.textContent =
+                    "HTTP load p50 / p99 latency (left axis, ms) & throughput QPS (right axis, req/s)" +
+                    (httpScrolls ? " — scroll horizontally to inspect all configurations" : "");
+                }
+                const httpP50Vals = filtered.map((r) => parseFiniteNum(r.http_p50_ms)).filter(Number.isFinite);
+                const httpP99Vals = filtered.map((r) => parseFiniteNum(r.http_p99_ms)).filter(Number.isFinite);
+                const maxLatMs = Math.max(0.1, ...httpP50Vals, ...httpP99Vals);
+                const qpsSeries = filtered.map((r) => {
+                  const q = parseFiniteNum(r.http_qps);
+                  return Number.isFinite(q) ? q : null;
                 });
                 upsertChart("mf-server-http-chart", {
                   type: "bar",
                   data: {
                     labels,
                     datasets: [
-                      { label: "HTTP p99 (ms)", data: filtered.map((r) => Number(r.http_p99_ms) || 0), backgroundColor: pal.secondary },
-                      { label: "HTTP QPS", data: filtered.map((r) => Number(r.http_qps) || 0), backgroundColor: pal.neutral },
+                      {
+                        label: "HTTP p50 (ms)",
+                        data: filtered.map((r) => Number(r.http_p50_ms) || 0),
+                        backgroundColor: pal.primary,
+                        yAxisID: "y",
+                        order: 2,
+                      },
+                      {
+                        label: "HTTP p99 (ms)",
+                        data: filtered.map((r) => Number(r.http_p99_ms) || 0),
+                        backgroundColor: pal.secondary,
+                        yAxisID: "y",
+                        order: 2,
+                      },
+                      {
+                        type: "line",
+                        label: "HTTP QPS (req/s)",
+                        data: qpsSeries,
+                        borderColor: pal.accent,
+                        backgroundColor: pal.accent,
+                        borderWidth: 2,
+                        pointRadius: 3.5,
+                        pointHoverRadius: 5,
+                        tension: 0.15,
+                        fill: false,
+                        yAxisID: "yQps",
+                        order: 1,
+                      },
                     ],
                   },
-                  options: { scales: { y: { beginAtZero: true, title: { display: true, text: "ms / req·s⁻¹" } } } },
+                  options: {
+                    layout: { padding: { bottom: 6 } },
+                    plugins: {
+                      legend: { align: httpScrolls ? "start" : "center" },
+                    },
+                    scales: {
+                      x: { ticks: { autoSkip: false, maxRotation: 32, minRotation: 0, font: { size: 11 } } },
+                      y: {
+                        type: "linear",
+                        position: "left",
+                        beginAtZero: true,
+                        suggestedMax: Number((maxLatMs * 1.2).toFixed(3)),
+                        title: { display: true, text: "Latency (ms)" },
+                      },
+                      yQps: {
+                        type: "linear",
+                        position: "right",
+                        beginAtZero: true,
+                        grace: "15%",
+                        grid: { drawOnChartArea: false },
+                        title: { display: true, text: "Throughput (req/s)" },
+                      },
+                    },
+                  },
                 });
 
                 renderComparisonsInto("mf-server-comp-table", ds.comparisons || [], (r) => {
@@ -2094,7 +2299,7 @@
                   appendCell(tr, String(r.source_sha || "").slice(0, 8));
                   appendCell(tr, r.complete);
                   appendCell(tr, r.release_eligible);
-                  appendCell(tr, r.warnings);
+                  appendCell(tr, r.warnings, { wrap: true });
                   provTbody.appendChild(tr);
                 });
 
@@ -2102,7 +2307,7 @@
                 const qpsVals = filtered.map((r) => parseFiniteNum(r.http_qps)).filter(Number.isFinite);
                 renderSingleKPIs([
                   ["Configurations", String(filtered.length), arch],
-                  ["Median Startup p50", p50Vals.length ? Math.min(...p50Vals).toFixed(2) + " ms" : "n/a", "min across rows"],
+                  ["Fastest Startup p50", p50Vals.length ? Math.min(...p50Vals).toFixed(2) + " ms" : "n/a", "min across rows"],
                   ["Peak HTTP QPS", qpsVals.length ? Math.max(...qpsVals).toFixed(1) : "n/a", "req/s"],
                   ["Release", run.release_tag || run.run_id, run.is_local ? "Local upload" : "Immutable release"],
                 ]);
@@ -2349,7 +2554,19 @@
                 });
 
                 const pal = themePalette();
+                const isNarrowCompare = window.innerWidth < 640;
                 const chartSlice = rows.slice(0, 20);
+                const useHorizCompare = chartSlice.length > 10 || isNarrowCompare;
+                const groupedCap = document.getElementById("mf-compare-grouped-caption");
+                if (groupedCap) {
+                  groupedCap.textContent =
+                    "Baseline (" + (runA.release_tag || runA.run_id) + ") vs Candidate (" + (runB.release_tag || runB.run_id) + ")" +
+                    (rows.length > chartSlice.length ? " — showing first " + chartSlice.length + " of " + rows.length + " (filter by workload to inspect all)" : "");
+                }
+                const groupedBox = document.getElementById("mf-compare-grouped-box");
+                if (groupedBox) {
+                  groupedBox.style.blockSize = useHorizCompare ? Math.max(340, chartSlice.length * 26 + 84) + "px" : "22rem";
+                }
                 upsertChart("mf-compare-grouped-chart", {
                   type: "bar",
                   data: {
@@ -2359,11 +2576,34 @@
                       { label: "Run B (" + (runB.release_tag || runB.run_id) + ")", data: chartSlice.map((r) => r.bVal), backgroundColor: pal.primary },
                     ],
                   },
-                  options: { scales: { y: { beginAtZero: true, title: { display: true, text: metric } } } },
+                  options: {
+                    indexAxis: useHorizCompare ? "y" : "x",
+                    scales: useHorizCompare
+                      ? {
+                          x: { beginAtZero: true, title: { display: true, text: metric } },
+                          y: { ticks: { autoSkip: false, font: { size: 11 } } },
+                        }
+                      : {
+                          x: { ticks: { autoSkip: false, maxRotation: 32, font: { size: 11 } } },
+                          y: { beginAtZero: true, title: { display: true, text: metric } },
+                        },
+                  },
                 });
 
                 if (assessment.allowDelta) {
-                  const deltaSlice = matchedRows.filter((r) => r.relPct !== null).slice(0, 20);
+                  const allDeltaRows = matchedRows.filter((r) => r.relPct !== null);
+                  const deltaSlice = allDeltaRows.slice(0, 20);
+                  const useHorizDelta = deltaSlice.length > 10 || isNarrowCompare;
+                  const deltaCap = document.getElementById("mf-compare-delta-caption");
+                  if (deltaCap) {
+                    deltaCap.textContent =
+                      "Relative % Change (Candidate vs Baseline)" +
+                      (allDeltaRows.length > deltaSlice.length ? " — showing first " + deltaSlice.length + " of " + allDeltaRows.length + " (filter by workload to inspect all)" : "");
+                  }
+                  const deltaBox = document.getElementById("mf-compare-delta-box");
+                  if (deltaBox) {
+                    deltaBox.style.blockSize = useHorizDelta ? Math.max(340, deltaSlice.length * 26 + 84) + "px" : "22rem";
+                  }
                   upsertChart("mf-compare-delta-chart", {
                     type: "bar",
                     data: {
@@ -2380,7 +2620,18 @@
                         },
                       ],
                     },
-                    options: { scales: { y: { title: { display: true, text: "% Change" } } } },
+                    options: {
+                      indexAxis: useHorizDelta ? "y" : "x",
+                      scales: useHorizDelta
+                        ? {
+                            x: { title: { display: true, text: "% Change" } },
+                            y: { ticks: { autoSkip: false, font: { size: 11 } } },
+                          }
+                        : {
+                            x: { ticks: { autoSkip: false, maxRotation: 32, font: { size: 11 } } },
+                            y: { title: { display: true, text: "% Change" } },
+                          },
+                    },
                   });
                 }
 
@@ -3035,8 +3286,27 @@
               if (controls.profile.value !== "all") params.set("profile", controls.profile.value); else params.delete("profile");
               if (controls.codec.value !== "all") params.set("codec", controls.codec.value); else params.delete("codec");
               if (controls.mode.value !== "cold_memfd") params.set("launch", controls.mode.value); else params.delete("launch");
-              const activeWorkload = state.pendingWorkload || controls.compareWorkload.value;
-              if (activeWorkload && activeWorkload !== "all") params.set("workload", activeWorkload); else params.delete("workload");
+              const activeRun = findRun(controls.runSelect.value);
+              const isServerSingle = state.activeMode === "single" && activeRun && activeRun.suite_kind === "release-server-suite";
+              if (state.activeMode === "compare") {
+                const cmpWorkload = state.pendingWorkload || controls.compareWorkload.value;
+                if (cmpWorkload && cmpWorkload !== "all") params.set("workload", cmpWorkload); else params.delete("workload");
+                params.delete("intensity");
+              } else if (isServerSingle) {
+                if (controls.serverWorkload && controls.serverWorkload.value) {
+                  params.set("workload", controls.serverWorkload.value);
+                } else {
+                  params.delete("workload");
+                }
+                if (controls.serverIntensity && controls.serverIntensity.value) {
+                  params.set("intensity", controls.serverIntensity.value);
+                } else {
+                  params.delete("intensity");
+                }
+              } else {
+                params.delete("workload");
+                params.delete("intensity");
+              }
               if (controls.search.value.trim()) params.set("search", controls.search.value.trim()); else params.delete("search");
               window.history.replaceState(null, "", url.pathname + "?" + params.toString());
             }
@@ -3052,6 +3322,7 @@
               const codec = params.get("codec");
               const launch = params.get("launch");
               const workload = params.get("workload");
+              const intensity = params.get("intensity");
               const search = params.get("search");
               const mode = params.get("mode");
 
@@ -3067,9 +3338,18 @@
               if (profile) controls.profile.value = profile;
               if (codec) controls.codec.value = codec;
               if (launch) controls.mode.value = launch;
-              if (workload) state.pendingWorkload = workload;
-              if (search) controls.search.value = search;
               if (mode && panels[mode]) state.activeMode = mode;
+              if (workload) {
+                if (state.activeMode === "compare") {
+                  state.pendingWorkload = workload;
+                } else {
+                  state.pendingServerWorkload = workload;
+                }
+              }
+              if (intensity && state.activeMode === "single") {
+                state.pendingServerIntensity = intensity;
+              }
+              if (search) controls.search.value = search;
             }
 
             async function renderActiveMode() {
@@ -3095,8 +3375,17 @@
                 const selected = tab.dataset.mode === nextMode;
                 tab.setAttribute("aria-selected", selected ? "true" : "false");
                 tab.tabIndex = selected ? 0 : -1;
-                if (selected && focusTab) {
-                  tab.focus();
+                if (selected) {
+                  if (typeof tab.scrollIntoView === "function") {
+                    try {
+                      tab.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+                    } catch {
+                      tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+                    }
+                  }
+                  if (focusTab) {
+                    tab.focus();
+                  }
                 }
               });
               Object.keys(panels).forEach((k) => {
@@ -3112,6 +3401,20 @@
             });
 
             if (tablist) {
+              if (typeof CSS === "undefined" || !CSS.supports("animation-timeline", "scroll()")) {
+                const firstTab = tablist.firstElementChild;
+                const lastTab = tablist.lastElementChild;
+                if (firstTab && lastTab && typeof IntersectionObserver !== "undefined") {
+                  const fadeObserver = new IntersectionObserver((entries) => {
+                    entries.forEach((entry) => {
+                      const cls = entry.target === firstTab ? "mf-more-start" : "mf-more-end";
+                      tablist.classList.toggle(cls, entry.intersectionRatio < 1);
+                    });
+                  }, { root: tablist, threshold: 1, rootMargin: "1px" });
+                  fadeObserver.observe(firstTab);
+                  fadeObserver.observe(lastTab);
+                }
+              }
               tablist.addEventListener("keydown", (e) => {
                 const idx = tabs.indexOf(document.activeElement);
                 if (idx < 0) return;
@@ -3130,6 +3433,8 @@
             [
               controls.runSelect,
               controls.arch,
+              controls.serverWorkload,
+              controls.serverIntensity,
               controls.revision,
               controls.format,
               controls.profile,
@@ -3142,12 +3447,28 @@
             ].forEach((el) => {
               if (el) el.addEventListener("change", () => { renderActiveMode(); });
             });
+            document.querySelectorAll("[data-mf-server-density]").forEach((btn) => {
+              btn.addEventListener("click", () => {
+                const mode = btn.dataset.mfServerDensity === "full" ? "full" : "compact";
+                const tbl = document.getElementById("mf-server-table");
+                if (tbl) {
+                  tbl.dataset.density = mode;
+                }
+                document.querySelectorAll("[data-mf-server-density]").forEach((b) => {
+                  b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+                });
+                setStatus(mode === "compact" ? "Showing 8 key metric columns." : "Showing all 12 summary columns with sticky Config column.");
+              });
+            });
             if (controls.search) {
               controls.search.addEventListener("input", () => { renderActiveMode(); });
             }
             if (controls.reset) {
               controls.reset.addEventListener("click", () => {
                 controls.arch.value = "amd64";
+                state.serverFiltersInitialized = false;
+                if (controls.serverWorkload) controls.serverWorkload.value = "mixed";
+                if (controls.serverIntensity) controls.serverIntensity.value = "standard";
                 controls.revision.value = "all";
                 controls.format.value = "all";
                 controls.profile.value = "all";
@@ -3233,6 +3554,22 @@
                 }
               });
             }
+
+            let lastNarrow = window.innerWidth < 640;
+            let resizeTimer;
+            window.addEventListener("resize", () => {
+              const nowNarrow = window.innerWidth < 640;
+              if (nowNarrow === lastNarrow) {
+                return;
+              }
+              lastNarrow = nowNarrow;
+              window.clearTimeout(resizeTimer);
+              resizeTimer = window.setTimeout(() => {
+                if (state.activeMode === "single" || state.activeMode === "compare") {
+                  renderActiveMode();
+                }
+              }, 160);
+            });
 
             let themeTimer;
             new MutationObserver(() => {

@@ -1,0 +1,64 @@
+{{- /* Accessible scrollable table wrapper with semantic column sizing hints and unique landmark labels (preserves 100% Pure GFM in docs/). */ -}}
+{{- $tableNum := add (or (.Page.Store.Get "mfTableCount") 0) 1 -}}
+{{- .Page.Store.Set "mfTableCount" $tableNum -}}
+{{- $colClasses := slice -}}
+{{- $hdrLabels := slice -}}
+{{- with index .THead 0 -}}
+  {{- range . -}}
+    {{- $rawHdr := trim (.Text | plainify | htmlUnescape) " \t\n\r" -}}
+    {{- if and $rawHdr (lt (len $hdrLabels) 4) -}}
+      {{- $hdrLabels = $hdrLabels | append $rawHdr -}}
+    {{- end -}}
+    {{- $hdr := lower $rawHdr -}}
+    {{- $cls := "" -}}
+    {{- if or (eq $hdr "adr") (eq $hdr "spec id") (eq $hdr "id") (eq $hdr "date") (eq $hdr "offset") (eq $hdr "size") (eq $hdr "level") (eq $hdr "exit code") (eq $hdr "compiler flag") (eq $hdr "format") (eq $hdr "encoding") -}}
+      {{- $cls = "mf-col-nowrap" -}}
+    {{- else if or (eq $hdr "flag") (eq $hdr "flags") (eq $hdr "type") (eq $hdr "default") (eq $hdr "status") (eq $hdr "field") (eq $hdr "field name") (eq $hdr "variable") (eq $hdr "environment variable") (eq $hdr "metric") (eq $hdr "profile") (eq $hdr "workload profile") -}}
+      {{- $cls = "mf-col-token" -}}
+    {{- else if or (strings.Contains $hdr "description") (strings.Contains $hdr "title") (strings.Contains $hdr "notes") (strings.Contains $hdr "interpretation") (strings.Contains $hdr "behavior") (strings.Contains $hdr "use case") (strings.Contains $hdr "capabilities") (strings.Contains $hdr "extensions") (strings.Contains $hdr "hardware") (strings.Contains $hdr "archetype") (strings.Contains $hdr "effects") (strings.Contains $hdr "next action") (strings.Contains $hdr "verification") -}}
+      {{- $cls = "mf-col-wide" -}}
+    {{- end -}}
+    {{- $colClasses = $colClasses | append $cls -}}
+  {{- end -}}
+{{- end -}}
+{{- $regionLabel := printf "Data table %d" $tableNum -}}
+{{- if gt (len $hdrLabels) 0 -}}
+  {{- $regionLabel = printf "Table %d: %s" $tableNum (delimit $hdrLabels ", ") -}}
+{{- end -}}
+<div class="mf-prose-table-wrap" tabindex="0" role="region" aria-label="{{ $regionLabel }}">
+  <table class="mf-prose-table"
+    {{- range $k, $v := .Attributes }}
+      {{- if $v }}
+        {{- printf " %s=%q" $k (transform.HTMLEscape $v) | safeHTMLAttr }}
+      {{- end }}
+    {{- end }}>
+    <thead>
+      {{- range .THead }}
+        <tr>
+          {{- range $idx, $cell := . }}
+            {{- $cls := index $colClasses $idx | default "" }}
+            <th
+              {{- with $cls }} class="{{ . }}"{{ end }}
+              {{- with $cell.Alignment }} style="text-align: {{ . }}"{{ end }}>
+              {{- $cell.Text -}}
+            </th>
+          {{- end }}
+        </tr>
+      {{- end }}
+    </thead>
+    <tbody>
+      {{- range .TBody }}
+        <tr>
+          {{- range $idx, $cell := . }}
+            {{- $cls := index $colClasses $idx | default "" }}
+            <td
+              {{- with $cls }} class="{{ . }}"{{ end }}
+              {{- with $cell.Alignment }} style="text-align: {{ . }}"{{ end }}>
+              {{- $cell.Text -}}
+            </td>
+          {{- end }}
+        </tr>
+      {{- end }}
+    </tbody>
+  </table>
+</div>

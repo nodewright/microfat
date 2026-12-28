@@ -1,0 +1,17 @@
+{{ define "main" }}
+  <div class="mf-home-shell hx:mx-auto hx:flex hextra-max-page-width">
+    {{ partial "sidebar.html" (dict "context" . "disableSidebar" true) }}
+    <main
+      id="content"
+      class="mf-home-main hx:w-full hx:break-words hx:min-h-[calc(100vh-var(--hextra-navbar-height))] hx:min-w-0"
+    >
+      {{ partial "custom/page-begin.html" . }}
+      <div class="mf-home-inner content">
+        {{ partial "custom/content-begin.html" . }}
+        {{ .Content }}
+        {{ partial "custom/content-end.html" . }}
+      </div>
+      {{ partial "custom/page-end.html" . }}
+    </main>
+  </div>
+{{ end }}

@@ -1,0 +1,6 @@
+{{- $link := .Get "link" -}}
+{{- $text := .Get "text" -}}
+{{- $variant := .Get "variant" | default "primary" -}}
+{{- $external := hasPrefix $link "http" -}}
+{{- $href := cond (hasPrefix $link "/") ($link | relURL) $link -}}
+<a href="{{ $href }}" class="mf-cta mf-cta-{{ $variant }}"{{ if $external }} target="_blank" rel="noopener"{{ end }}>{{ $text }}</a>

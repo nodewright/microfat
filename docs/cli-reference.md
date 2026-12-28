@@ -82,7 +82,7 @@ microfat detect --json
 | :--- | :--- | :--- | :--- | :--- |
 | `--json` | *(none)* | `bool` | `false` | Output results in formatted JSON. |
 
-#### Example JSON Output:
+#### Example JSON Output
 ```json
 {
   "os": "linux",
@@ -250,7 +250,7 @@ JSON output preserves all `Index` fields and adds coexistence and stub provenanc
 | `--json` | *(none)* | `bool` | `false` | Output binary index manifest in JSON. |
 | `--buildinfo` | *(none)* | `bool` | `false` | Verify and decompress embedded variants to report outer stub and Go BuildInfo provenance and cross-variant dependency drift. |
 
-#### Example Output:
+#### Example Output
 ```text
 Binary Path:       bin/myapp
 App Name:          myapp
@@ -297,7 +297,7 @@ microfat verify bin/myapp --json
 | :--- | :--- | :--- | :--- | :--- |
 | `--json` | *(none)* | `bool` | `false` | Output verification results in structured JSON format. |
 
-#### Exit Code Behavior:
+#### Exit Code Behavior
 - `0`: All embedded payloads and trailers matched their SHA-256 payload integrity checksums.
 - `1`: One or more variants failed verification or trailer was corrupted.
 
@@ -641,7 +641,7 @@ supplied. Omitting the size from both sources uses the normal 112 KiB default.
 microfat pgo-pack --manifest pgo.yaml -o bin/myapp
 ```
 
-#### Manifest Schema (`pgo.yaml`):
+#### Manifest Schema (`pgo.yaml`)
 ```yaml
 name: payment-service
 package: ./cmd/payment-service
