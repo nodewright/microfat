@@ -33,13 +33,24 @@ runs:
         set -euo pipefail
         IFS=$'\n\t'
 
-        install_root="${INPUT_INSTALL_ROOT:-${RUNNER_TEMP}/microfat-install}"
-        if [[ "${install_root}" == *$'\n'* || "${install_root}" == *$'\r'* ]]; then
-          echo "install-root must not contain newlines" >&2
+        if [[ -z "${INPUT_INSTALL_ROOT}" && -z "${RUNNER_TEMP:-}" ]]; then
+          echo "install-root or RUNNER_TEMP must be set" >&2
           exit 1
         fi
-        mkdir -p "${install_root}/bin" "${install_root}/store"
+        install_root="${INPUT_INSTALL_ROOT:-${RUNNER_TEMP}/microfat-install}"
+        if [[ -z "${install_root//[[:space:]]/}" || "${install_root}" == *[[:cntrl:]]* ]]; then
+          echo "install-root must be non-empty and must not contain control characters" >&2
+          exit 1
+        fi
+        install_root="$(realpath -m -- "${install_root}")"
+        if [[ -z "${install_root}" || "${install_root}" == *[[:cntrl:]]* ]]; then
+          echo "canonicalized install-root is invalid" >&2
+          exit 1
+        fi
         args=(--bin-dir "${install_root}/bin" --store-dir "${install_root}/store")
+        if (( EUID == 0 )); then
+          args+=(--system)
+        fi
         if [[ -n "${INPUT_VERSION}" && "${INPUT_VERSION}" != "latest" ]]; then
           args+=(--version "${INPUT_VERSION}")
         fi
@@ -48,8 +59,8 @@ runs:
         bin_dir="${install_root}/bin"
         printf '%s\n' "${bin_dir}" >> "${GITHUB_PATH}"
         reported_version="$("${bin_dir}/microfat" --version)"
-        if [[ "${reported_version}" == *$'\n'* || "${reported_version}" == *$'\r'* ]]; then
-          echo "reported microfat version contains unexpected newlines" >&2
+        if [[ "${reported_version}" == *[[:cntrl:]]* ]]; then
+          echo "reported microfat version contains unexpected control characters" >&2
           exit 1
         fi
         printf 'bin_dir=%s\n' "${bin_dir}" >> "${GITHUB_OUTPUT}"

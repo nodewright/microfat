@@ -38,6 +38,10 @@ func TestCompositeActionsOCIImageAndDeployRecipes(t *testing.T) {
 					assert.Contains(t, step.Run, "../../../scripts/install.sh")
 					assert.Contains(t, step.Run, "--bin-dir")
 					assert.Contains(t, step.Run, "--store-dir")
+					assert.Contains(t, step.Run, "--system")
+					assert.Regexp(t, regexp.MustCompile(`EUID\}?\s*(==|-eq)\s*0`), step.Run)
+					assert.Regexp(t, regexp.MustCompile(`realpath\s+-m\s+.*install_root`), step.Run)
+					assert.NotContains(t, step.Run, "mkdir -p")
 					assert.NotContains(t, step.Run, "--root")
 				}
 				if name == "pack" {
@@ -74,6 +78,20 @@ func TestCompositeActionsOCIImageAndDeployRecipes(t *testing.T) {
 		job, ok := w.Jobs["oci-image"]
 		require.True(t, ok)
 		checkJobBoundaries(t, job, pin)
+		var stageStep *workflowStep
+		for i := range job.Steps {
+			if job.Steps[i].ID == "stage" {
+				stageStep = &job.Steps[i]
+				break
+			}
+		}
+		require.NotNil(t, stageStep, "oci-image.yml must define stage step")
+		assert.Contains(t, stageStep.Run, "gh release view")
+		assert.Contains(t, stageStep.Run, "isDraft")
+		assert.Contains(t, stageStep.Run, "isImmutable")
+		assert.Contains(t, stageStep.Run, "--certificate-github-workflow-sha")
+		assert.NotContains(t, stageStep.Run, "n != 2")
+		assert.Regexp(t, regexp.MustCompile(`(?s)awk\b.*(==\s*1.*==\s*1|!=\s*1.*!=\s*1)`), stageStep.Run)
 		raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "oci-image.yml"))
 		require.NoError(t, err)
 		text := string(raw)
