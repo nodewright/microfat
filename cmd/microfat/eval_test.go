@@ -125,6 +125,14 @@ func TestCLIEval_ValidationErrors(t *testing.T) {
 		{"blank_bench_cmd", []string{"-v", sampleVariantArg, "--bench-cmd=   "}, "bench-cmd"},
 		{"empty_baseline", []string{"-v", sampleVariantArg, "--baseline="}, "baseline"},
 		{"blank_baseline", []string{"-v", sampleVariantArg, "--baseline=   "}, "baseline"},
+		{"empty_stub", []string{"-v", sampleVariantArg, flagStub + "="}, "flag --stub cannot be empty"},
+		{"blank_stub", []string{"-v", sampleVariantArg, flagStub + "=   "}, "flag --stub cannot be empty"},
+		{"empty_stub_args", []string{"-v", sampleVariantArg, flagStub, ""}, "flag --stub cannot be empty"},
+		{"blank_stub_args", []string{"-v", sampleVariantArg, flagStub, " \t "}, "flag --stub cannot be empty"},
+		{"empty_stub_profile", []string{"-v", sampleVariantArg, flagStubProfile + "="}, "flag --stub-profile cannot be empty"},
+		{"blank_stub_profile", []string{"-v", sampleVariantArg, flagStubProfile + "=   "}, "flag --stub-profile cannot be empty"},
+		{"empty_stub_profile_args", []string{"-v", sampleVariantArg, flagStubProfile, ""}, "flag --stub-profile cannot be empty"},
+		{"blank_stub_profile_args", []string{"-v", sampleVariantArg, flagStubProfile, " \t "}, "flag --stub-profile cannot be empty"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
