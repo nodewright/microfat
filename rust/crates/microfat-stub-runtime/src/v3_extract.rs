@@ -243,6 +243,7 @@ pub fn plan_v3_extraction(
 struct V3BlockScan {
     unique_blocks: usize,
     max_block_raw_size: usize,
+    max_block_compressed_size: usize,
     uses_zstd: bool,
     uses_lz4: bool,
     has_inspected_zstd_win: bool,
@@ -255,6 +256,7 @@ impl V3BlockScan {
         Self {
             unique_blocks: 0,
             max_block_raw_size: 0,
+            max_block_compressed_size: 0,
             uses_zstd: false,
             uses_lz4: false,
             has_inspected_zstd_win: false,
@@ -271,6 +273,10 @@ impl V3BlockScan {
     ) -> Result<(), &'static str> {
         self.unique_blocks += 1;
         self.max_block_raw_size = cmp::max(self.max_block_raw_size, meta.raw_size as usize);
+        self.max_block_compressed_size = cmp::max(
+            self.max_block_compressed_size,
+            meta.compressed_size as usize,
+        );
         match meta.codec {
             V3BlockCodec::None => {}
             V3BlockCodec::Lz4 => {
@@ -344,6 +350,7 @@ fn plan_v3_streaming_verification_from_scan(
     limits: Option<CgroupLimits>,
     dict_i64: i64,
     scan: &V3BlockScan,
+    unmapped: bool,
 ) -> Result<V3ExtractionPlan, &'static str> {
     if scan.unique_blocks == 0
         || scan.max_block_raw_size == 0
@@ -363,7 +370,15 @@ fn plan_v3_streaming_verification_from_scan(
         0
     };
     let block_raw_i64 = scan.max_block_raw_size as i64;
-    let fixed_overhead = block_raw_i64.saturating_add(lz4_worker_mem);
+    let unmapped_comp_i64 = if unmapped {
+        i64::try_from(scan.max_block_compressed_size)
+            .map_err(|_| "compressed block size overflows i64")?
+    } else {
+        0
+    };
+    let fixed_overhead = block_raw_i64
+        .saturating_add(unmapped_comp_i64)
+        .saturating_add(lz4_worker_mem);
     let inspected_win = scan.inspected_win();
 
     let (zstd_max_window, zstd_worker_mem) = if !scan.uses_zstd {
@@ -407,10 +422,14 @@ fn plan_v3_streaming_verification_from_scan(
         (bounded_win, mem)
     };
 
+    let total_decoder_mem = zstd_worker_mem
+        .checked_add(lz4_worker_mem)
+        .and_then(|v| v.checked_add(unmapped_comp_i64))
+        .ok_or("extraction memory budget overflow")?;
     let total = extraction_memory(
         block_raw_i64,
         dict_i64,
-        zstd_worker_mem.saturating_add(lz4_worker_mem),
+        total_decoder_mem,
         DEFAULT_MIN_HEADROOM_BYTES,
     )
     .ok_or("extraction memory budget overflow")?;
@@ -439,7 +458,7 @@ pub fn plan_v3_streaming_verification(
         None => 0,
     };
     let scan = scan_v3_variant_blocks(self_fd, mapped, index)?;
-    plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan)
+    plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan, mapped.is_none())
 }
 
 pub fn verify_v3_unreferenced_blocks(
@@ -490,7 +509,7 @@ pub fn verify_v3_unreferenced_blocks(
         Some(d) => i64::from(d.size),
         None => 0,
     };
-    let plan = plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan)
+    let plan = plan_v3_streaming_verification_from_scan(limits, dict_i64, &scan, mapped.is_none())
         .map_err(|e| (first_idx, e))?;
 
     let mapped_slice = mapped.map(MappedFile::as_slice);
@@ -545,6 +564,12 @@ pub fn plan_v3_extraction_with_options(
     let scan = scan_v3_variant_blocks(self_fd, mapped, index)?;
     let unique_blocks = scan.unique_blocks;
     let max_block_raw_size = scan.max_block_raw_size;
+    let unmapped_comp_mem = if mapped.is_none() {
+        i64::try_from(scan.max_block_compressed_size)
+            .map_err(|_| "compressed block size overflows i64")?
+    } else {
+        0
+    };
     let uses_zstd = scan.uses_zstd;
     let uses_lz4 = scan.uses_lz4;
     let max_inspected_win = scan.max_inspected_win;
@@ -556,7 +581,8 @@ pub fn plan_v3_extraction_with_options(
     let lz4_worker_mem = if uses_lz4 { LZ4_DECODER_ALLOWANCE } else { 0 };
     let v3_fixed_overhead = V3_COPY_BUFFER_ALLOWANCE
         .saturating_add(lz4_worker_mem)
-        .saturating_add(max_block_raw_size as i64);
+        .saturating_add(max_block_raw_size as i64)
+        .saturating_add(unmapped_comp_mem);
     let auto_cpu_cap = match limits {
         Some(l) => compute_v3_worker_cpu_cap(l.quota_us, l.period_us, online_cpus),
         None => online_cpus.max(1),
@@ -599,6 +625,7 @@ pub fn plan_v3_extraction_with_options(
         let eff_base = v3_fixed_overhead.saturating_add(zstd_mem);
         let eff_extra = V3_WORKER_STACK_BYTES
             .saturating_add(max_block_raw_size as i64)
+            .saturating_add(unmapped_comp_mem)
             .saturating_add(zstd_mem)
             .saturating_add(lz4_worker_mem);
         admit_v3_decode_workers(
@@ -665,6 +692,7 @@ pub fn plan_v3_extraction_with_options(
     let base_decoder = v3_fixed_overhead.saturating_add(zstd_worker_mem);
     let extra_worker = V3_WORKER_STACK_BYTES
         .saturating_add(max_block_raw_size as i64)
+        .saturating_add(unmapped_comp_mem)
         .saturating_add(zstd_worker_mem)
         .saturating_add(lz4_worker_mem);
 
@@ -2150,9 +2178,9 @@ mod tests {
             plan_v3_extraction(None, ok_fd.as_raw_fd(), None, &validated_ok, true).unwrap();
         assert_eq!(ok_plan.zstd_max_window, MIN_ZSTD_WINDOW);
 
-        // Tight V3 ceiling with a 64 KiB raw block (> MIN_ZSTD_WINDOW):
-        // 64 MiB headroom + 64 KiB payload + 96 KiB fixed overhead (32 KiB copy + 64 KiB raw block)
-        // + 4 MiB zstd overhead + 4 KiB (2 * 2 KiB window) = 68 MiB + 164 KiB.
+        // Tight V3 ceiling with a 64 KiB raw block (> MIN_ZSTD_WINDOW) and 16 B unmapped comp buffer:
+        // 64 MiB headroom + 64 KiB payload + (32 KiB copy + 64 KiB raw + 16 B comp) fixed overhead
+        // + 4 MiB zstd overhead + 4 KiB (2 * 2 KiB window) = 68 MiB + 164 KiB + 16 B.
         // Without subtracting fixed worker overhead before fallback window sizing, usable would be
         // 50 KiB and worker admission would fail; with the fix, usable = 2 KiB and 1 worker is admitted.
         let built_large_junk =
@@ -2165,9 +2193,9 @@ mod tests {
             false,
         );
         let v3_tight_fit = CgroupLimits {
-            memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
-            effective_memory_limit: Some(68 * 1024 * 1024 + 164 * 1024),
-            live_memfd_ceiling: Some(68 * 1024 * 1024 + 164 * 1024),
+            memory_limit: Some(68 * 1024 * 1024 + 164 * 1024 + 16),
+            effective_memory_limit: Some(68 * 1024 * 1024 + 164 * 1024 + 16),
+            live_memfd_ceiling: Some(68 * 1024 * 1024 + 164 * 1024 + 16),
             ..v3_live_tight
         };
         let tight_plan = plan_v3_extraction(
@@ -2820,5 +2848,160 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_v3_extraction_charges_unmapped_compressed_block_buffer_against_cgroup() {
+        const MB: usize = 1024 * 1024;
+        const BLK_COMP: usize = 24 * MB;
+        const SMALL_RAW: usize = 64;
+        let orig = vec![0x42u8; SMALL_RAW * 2];
+        let blk_sha = FastSha256::digest(&orig[..SMALL_RAW]);
+        let pool = [
+            V3TestPoolEntry {
+                offset: 0,
+                compressed_size: BLK_COMP,
+                raw_size: SMALL_RAW,
+                codec: 1,
+                sha256: blk_sha,
+            },
+            V3TestPoolEntry {
+                offset: BLK_COMP as u64,
+                compressed_size: BLK_COMP,
+                raw_size: SMALL_RAW,
+                codec: 1,
+                sha256: blk_sha,
+            },
+        ];
+        let extents = [
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: 0,
+                len: SMALL_RAW,
+                filter_base_pos: None,
+            },
+            V3TestExtent {
+                block_idx: 1,
+                variant_offset: SMALL_RAW as u64,
+                len: SMALL_RAW,
+                filter_base_pos: None,
+            },
+        ];
+        let built = build_v3_archive_with_index(
+            Vec::new(),
+            orig,
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool,
+                variant_flags: 0,
+                extents: &extents,
+            },
+        );
+        let idx_bytes = &built.bytes;
+        let idx_off = (BLK_COMP * 2) as u64;
+        let file_len = idx_off + (idx_bytes.len() as u64) + 56;
+        // SAFETY: static NUL-terminated string passed to `libc::memfd_create`.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"microfat-v3-comp-budget".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let fd = OwnedFd::from_raw(raw_fd);
+        // SAFETY: `fd` is an owned memfd; sizing creates sparse backing without 48 MiB allocation.
+        assert_eq!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), file_len as libc::off_t) },
+            0
+        );
+        let zstd_hdr = [0x28u8, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x01, 0x00, 0x00];
+        pwrite_all_fd(fd.as_raw_fd(), &zstd_hdr, 0).unwrap();
+        pwrite_all_fd(fd.as_raw_fd(), &zstd_hdr, BLK_COMP as u64).unwrap();
+        pwrite_all_fd(fd.as_raw_fd(), idx_bytes, idx_off).unwrap();
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: idx_off,
+            index_size: idx_bytes.len(),
+            expected_index_sha256: FastSha256::digest(idx_bytes),
+        };
+        let validated = verify_and_select_v3(
+            &tr,
+            idx_bytes,
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+
+        let mk_limits = |ceiling: i64| CgroupLimits {
+            version: 2,
+            memory_limit: Some(ceiling),
+            memory_high: None,
+            effective_memory_limit: Some(ceiling),
+            live_memfd_ceiling: Some(ceiling),
+            quota_us: 400_000,
+            period_us: 100_000,
+        };
+
+        // At 80 MiB: unmapped 1 worker needs 64 + 24 + ~4 = ~92 MiB > 80 MiB -> rejected.
+        let tight = mk_limits((80 * MB) as i64);
+        assert_eq!(
+            plan_v3_extraction_with_options(
+                Some(tight),
+                fd.as_raw_fd(),
+                None,
+                &validated,
+                false,
+                4,
+                None,
+            )
+            .unwrap_err(),
+            "estimated extraction memory exceeds cgroup ceiling"
+        );
+        assert_eq!(
+            plan_v3_streaming_verification(Some(tight), fd.as_raw_fd(), None, &validated)
+                .unwrap_err(),
+            "estimated extraction memory exceeds cgroup ceiling"
+        );
+
+        // At 100 MiB: unmapped fits 1 worker (~92 MiB) but cannot admit 2nd worker (+24 MiB comp_buf).
+        let mid = mk_limits((100 * MB) as i64);
+        let unmapped_mid = plan_v3_extraction_with_options(
+            Some(mid),
+            fd.as_raw_fd(),
+            None,
+            &validated,
+            false,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unmapped_mid.workers, 1);
+
+        // Mapped: zero-copy block slices have 0 comp_buf overhead -> admitted at 80 MiB and 2 workers at 100 MiB.
+        let mapped = MappedFile::try_map_fd(fd.as_raw_fd(), file_len).expect("mmap sparse memfd");
+        assert!(plan_v3_extraction_with_options(
+            Some(tight),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+            false,
+            4,
+            None,
+        )
+        .is_ok());
+        assert!(plan_v3_streaming_verification(
+            Some(tight),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+        )
+        .is_ok());
+        let mapped_mid = plan_v3_extraction_with_options(
+            Some(mid),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+            false,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(mapped_mid.workers, 2);
     }
 }

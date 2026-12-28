@@ -279,7 +279,6 @@ fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
         return libc::EINVAL;
     }
     let mut cur = Vec::with_capacity(dir_bytes.len() + 1);
-    let mut last_err = 0i32;
     for comp in dir_bytes[1..].split(|&b| b == b'/') {
         if comp.is_empty() {
             continue;
@@ -293,12 +292,12 @@ fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
         } else {
             let err = last_errno();
             if err != libc::EEXIST {
-                last_err = err;
+                return err;
             }
         }
         cur.pop();
     }
-    last_err
+    0
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1440,7 +1439,7 @@ struct PendingPruneUnlink {
     reason: &'static str,
 }
 
-fn realtime_sec() -> i64 {
+fn realtime_ns() -> i64 {
     // SAFETY: `libc::timespec` is POD initialized by `clock_gettime`.
     let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
     // SAFETY: `CLOCK_REALTIME` writes into valid stack `ts`.
@@ -1449,7 +1448,9 @@ fn realtime_sec() -> i64 {
     }
     #[allow(clippy::unnecessary_cast)]
     let sec = ts.tv_sec as i64;
-    sec
+    #[allow(clippy::unnecessary_cast)]
+    let nsec = ts.tv_nsec as i64;
+    sec.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
 
 pub fn prune_cache_dir_at_fd(
@@ -1457,7 +1458,7 @@ pub fn prune_cache_dir_at_fd(
     euid: libc::uid_t,
     keep_sha256: &[[u8; 32]],
 ) -> Result<CachePruneReport, CacheError> {
-    prune_cache_dir_at_fd_at(dir_fd, euid, keep_sha256, realtime_sec())
+    prune_cache_dir_at_fd_at_ns(dir_fd, euid, keep_sha256, realtime_ns())
 }
 
 pub fn prune_cache_dir_at_fd_at(
@@ -1465,6 +1466,20 @@ pub fn prune_cache_dir_at_fd_at(
     euid: libc::uid_t,
     keep_sha256: &[[u8; 32]],
     now_sec: i64,
+) -> Result<CachePruneReport, CacheError> {
+    prune_cache_dir_at_fd_at_ns(
+        dir_fd,
+        euid,
+        keep_sha256,
+        now_sec.saturating_mul(1_000_000_000),
+    )
+}
+
+pub fn prune_cache_dir_at_fd_at_ns(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    keep_sha256: &[[u8; 32]],
+    now_ns: i64,
 ) -> Result<CachePruneReport, CacheError> {
     let mut kept_digests: Vec<[u8; 64]> = Vec::with_capacity(keep_sha256.len());
     for sha in keep_sha256 {
@@ -1603,8 +1618,8 @@ pub fn prune_cache_dir_at_fd_at(
                 });
             }
         } else {
-            let age_sec = now_sec.saturating_sub(mtime_sec);
-            if age_sec >= STALE_STAGING_GRACE_SECS {
+            let age_ns = now_ns.saturating_sub(mtime_unix_nano);
+            if age_ns >= STALE_STAGING_GRACE_SECS.saturating_mul(1_000_000_000) {
                 pending_unlinks.push(PendingPruneUnlink {
                     name: name_bytes.to_vec(),
                     kind: "staging",
@@ -2381,7 +2396,7 @@ mod tests {
         fs::write(&fresh_tmp, b"fresh-stage!").unwrap();
         fs::set_permissions(&fresh_tmp, Permissions::from_mode(0o700)).unwrap();
 
-        let now_sec = realtime_sec();
+        let now_sec = realtime_ns() / 1_000_000_000;
         let stale_mtime = now_sec - STALE_STAGING_GRACE_SECS;
         let fresh_mtime = now_sec - (STALE_STAGING_GRACE_SECS - 1);
         for (path, sec) in [(&stale_tmp, stale_mtime), (&fresh_tmp, fresh_mtime)] {
@@ -2484,6 +2499,92 @@ mod tests {
                 .filter_map(Result::ok)
                 .any(|e| e.file_name().to_string_lossy().starts_with(".exec-probe-"));
             assert!(!leftover, "probe temp file leaked in verity dir");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_cache_dir_at_fd_at_preserves_subsecond_staging_grace_and_prunes_at_expiry() {
+        let euid = unsafe { libc::geteuid() };
+        let dir = make_temp_dir("prune-subsec");
+        let dir_fd = open_test_dir_fd(&dir);
+
+        let almost_expired = dir.join(".exec-00000000000000a1.tmp");
+        let exact_expired = dir.join(".exec-00000000000000a2.tmp");
+        fs::write(&almost_expired, b"keep-100ms-left").unwrap();
+        fs::write(&exact_expired, b"prune-expired").unwrap();
+        fs::set_permissions(&almost_expired, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&exact_expired, Permissions::from_mode(0o700)).unwrap();
+
+        let now_sec = realtime_ns() / 1_000_000_000;
+        let expiry_sec = now_sec - STALE_STAGING_GRACE_SECS;
+        for (path, sec, nsec) in [
+            (&almost_expired, expiry_sec, 100_000_000i64),
+            (&exact_expired, expiry_sec, 0i64),
+        ] {
+            let c_p = bytes_to_cstr(path.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: nsec as libc::c_long,
+                },
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: nsec as libc::c_long,
+                },
+            ];
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, c_p.as_ptr().cast(), times.as_ptr(), 0) },
+                0
+            );
+        }
+
+        let report =
+            prune_cache_dir_at_fd_at(dir_fd.as_raw_fd(), euid, &[], now_sec).expect("prune");
+        assert_eq!(report.removed_count, 1);
+        assert_eq!(report.removed[0].name, b".exec-00000000000000a2.tmp");
+        assert!(almost_expired.exists(), "100ms before expiry must be kept");
+        assert!(!exact_expired.exists(), "at exact expiry must be pruned");
+
+        // Sub-second `now_ns` boundary: +100ms advance makes `almost_expired` reach exact expiry.
+        let report_ns = prune_cache_dir_at_fd_at_ns(
+            dir_fd.as_raw_fd(),
+            euid,
+            &[],
+            now_sec * 1_000_000_000 + 100_000_000,
+        )
+        .expect("prune ns");
+        assert_eq!(report_ns.removed_count, 1);
+        assert_eq!(report_ns.removed[0].name, b".exec-00000000000000a1.tmp");
+        assert!(!almost_expired.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkdir_p_0700_returns_immediate_root_cause_errno_instead_of_enoent() {
+        let euid = unsafe { libc::geteuid() };
+        let dir = make_temp_dir("mkdir-errno");
+
+        let file_blocker = dir.join("not-a-dir");
+        fs::write(&file_blocker, b"blocker").unwrap();
+        let nested_under_file = file_blocker.join("sub/leaf");
+        assert_eq!(
+            mkdir_p_0700(nested_under_file.as_os_str().as_bytes(), euid),
+            libc::ENOTDIR
+        );
+
+        if euid != 0 {
+            let ro_parent = dir.join("ro-parent");
+            fs::create_dir(&ro_parent).unwrap();
+            fs::set_permissions(&ro_parent, Permissions::from_mode(0o500)).unwrap();
+            let nested_under_ro = ro_parent.join("sub/leaf");
+            assert_eq!(
+                mkdir_p_0700(nested_under_ro.as_os_str().as_bytes(), euid),
+                libc::EACCES
+            );
+            fs::set_permissions(&ro_parent, Permissions::from_mode(0o700)).unwrap();
         }
 
         let _ = fs::remove_dir_all(&dir);

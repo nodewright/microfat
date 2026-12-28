@@ -22,7 +22,10 @@ use microfat_stub_runtime::launcher::{
     as_extraction_source, try_prepare_extraction, SelectedIndex,
 };
 use microfat_stub_runtime::sha256_hw::FastSha256;
-use microfat_stub_runtime::v3_extract::{extract_source_to_fd_with_mmap, verify_source_integrity};
+use microfat_stub_runtime::v3_extract::{
+    extract_source_to_fd_with_mmap, plan_v3_streaming_verification, try_load_verified_v3_dict,
+    verify_source_integrity, ExtractionSource,
+};
 
 pub(crate) fn resolve_trim_created_unix_from(
     raw_env: Option<&[u8]>,
@@ -134,14 +137,18 @@ pub fn trim_v2_to_fd(
     out_fd: libc::c_int,
 ) -> Result<(), String> {
     let created_unix = resolve_trim_created_unix(header.created_unix)?;
-    let first_off = all_variants
+    let mut stub_size = all_variants
         .first()
         .map(|v| v.offset)
         .ok_or_else(|| String::from("binary index contains no variants"))?;
-    let stub_size = match header.dict {
-        Some(d) if d.size > 0 => d.offset,
-        _ => first_off,
-    };
+    if let Some(d) = header.dict {
+        if d.size > 0 {
+            stub_size = stub_size.min(d.offset);
+        }
+    }
+    for v in &all_variants[1..] {
+        stub_size = stub_size.min(v.offset);
+    }
     if stub_size == 0 || stub_size > file_size {
         return Err(String::from("invalid stub offset in binary index"));
     }
@@ -353,13 +360,14 @@ pub fn encode_v3_trimmed_index(
     buf
 }
 
-pub fn trim_v3_to_fd(
+pub fn trim_v3_to_fd_with_limits(
     src_fd: libc::c_int,
     mapped: Option<&MappedFile>,
     file_size: u64,
     parsed: &V3ParsedIndex<'_>,
     selected: &V3SelectedVariant<'_>,
     out_fd: libc::c_int,
+    cgroup_limits: Option<CgroupLimits>,
 ) -> Result<(), String> {
     let created_unix = resolve_trim_created_unix(parsed.header.created_unix)?;
     let mut min_off = file_size;
@@ -393,17 +401,20 @@ pub fn trim_v3_to_fd(
     if !keep_dict {
         validated_v3.dict = None;
     }
-    let verify_sel = SelectedIndex::V3(validated_v3);
-    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
-    let (budget, dict_cow) =
-        try_prepare_extraction(&verify_sel, cgroup_limits, src_fd, mapped, false)
-            .map_err(String::from)?;
-    let source = as_extraction_source(
-        &verify_sel,
-        &budget,
-        dict_cow.as_ref().map(ByteCow::as_slice),
-    );
-    verify_source_integrity(src_fd, mapped, source).map_err(String::from)?;
+    let dict_arg = if keep_dict { parsed.dict } else { None };
+    let dict_cow = try_load_verified_v3_dict(src_fd, mapped, dict_arg).map_err(String::from)?;
+    let plan = plan_v3_streaming_verification(cgroup_limits, src_fd, mapped, &validated_v3)
+        .map_err(String::from)?;
+    verify_source_integrity(
+        src_fd,
+        mapped,
+        ExtractionSource::V3 {
+            index: &validated_v3,
+            dict_bytes: dict_cow.as_ref().map(ByteCow::as_slice),
+            plan: &plan,
+        },
+    )
+    .map_err(String::from)?;
 
     copy_range_to_fd(src_fd, mapped, 0, min_off, out_fd).map_err(String::from)?;
 
@@ -445,6 +456,26 @@ pub fn trim_v3_to_fd(
         &reindexed_extents,
     );
     write_index_and_trailer(out_fd, &index_bytes, current_off)
+}
+
+pub fn trim_v3_to_fd(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    file_size: u64,
+    parsed: &V3ParsedIndex<'_>,
+    selected: &V3SelectedVariant<'_>,
+    out_fd: libc::c_int,
+) -> Result<(), String> {
+    let cgroup_limits = resolve_cgroup_limits_custom(b"/sys/fs/cgroup", b"/proc/self/cgroup\0");
+    trim_v3_to_fd_with_limits(
+        src_fd,
+        mapped,
+        file_size,
+        parsed,
+        selected,
+        out_fd,
+        cgroup_limits,
+    )
 }
 
 fn preallocate_output_with<F, T>(
@@ -1206,5 +1237,233 @@ mod tests {
         let mut vars2 = Vec::new();
         let _ = parse_v3_index_all(&out, 4096 + 128, |v| vars2.push(v)).expect("roundtrip");
         assert_eq!(vars2[0].fsverity_sha256, Some(verity_sha));
+    }
+
+    #[test]
+    fn trim_v3_succeeds_under_tight_cgroup_where_uncompressed_size_exceeds_ceiling() {
+        use microfat_stub_core::cgroup::DEFAULT_MIN_HEADROOM_BYTES;
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-trim-v3-streaming-budget-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = b"STUB-HDR";
+        let block_len = 64 * 1024usize;
+        let block_data = vec![0xA5u8; block_len];
+        let block_sha = FastSha256::digest(&block_data);
+
+        // Reuse the 64 KiB block 1040 times -> 65 MiB uncompressed_size (> 64.5 MiB ceiling).
+        let extent_count = 1040u32;
+        let uncompressed_size = u64::from(extent_count) * (block_len as u64);
+        let mut full_hasher = FastSha256::new();
+        for _ in 0..extent_count {
+            full_hasher.update(&block_data);
+        }
+        let orig_sha = full_hasher.finalize();
+
+        let block_off = stub.len() as u64;
+        let mut bundle = Vec::with_capacity(stub.len() + block_len);
+        bundle.extend_from_slice(stub);
+        bundle.extend_from_slice(&block_data);
+
+        let mut raw_idx = Vec::new();
+        crate::test_fixtures::push_v3_index_header(&mut raw_idx, b"demo", None);
+        raw_idx.extend_from_slice(&1u32.to_le_bytes());
+        crate::test_fixtures::push_v3_block(
+            &mut raw_idx,
+            block_off,
+            block_len as u32,
+            block_len as u32,
+            V3BlockCodec::None,
+            block_sha,
+        );
+        raw_idx.extend_from_slice(&1u32.to_le_bytes());
+        raw_idx.push(2);
+        raw_idx.extend_from_slice(b"v3");
+        raw_idx.push(0);
+        raw_idx.extend_from_slice(&uncompressed_size.to_le_bytes());
+        raw_idx.extend_from_slice(&orig_sha);
+        raw_idx.extend_from_slice(&0u32.to_le_bytes());
+        raw_idx.extend_from_slice(&extent_count.to_le_bytes());
+        for i in 0..extent_count {
+            raw_idx.extend_from_slice(&0u32.to_le_bytes());
+            raw_idx.extend_from_slice(&(u64::from(i) * (block_len as u64)).to_le_bytes());
+            raw_idx.extend_from_slice(&(block_len as u32).to_le_bytes());
+            raw_idx.push(0);
+        }
+
+        let src_path = dir.join("src-v3.fat");
+        std::fs::write(&src_path, &bundle).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        let mut vars = Vec::new();
+        let parsed = parse_v3_index_all(&raw_idx, bundle.len() as u64, |v| vars.push(v)).unwrap();
+
+        let tight_ceiling = DEFAULT_MIN_HEADROOM_BYTES + 512 * 1024;
+        assert!(uncompressed_size > tight_ceiling as u64);
+        let tight = CgroupLimits {
+            version: 2,
+            memory_limit: Some(tight_ceiling),
+            memory_high: None,
+            effective_memory_limit: Some(tight_ceiling),
+            live_memfd_ceiling: Some(tight_ceiling),
+            quota_us: 100_000,
+            period_us: 100_000,
+        };
+
+        let out_path = dir.join("trimmed-v3.fat");
+        let out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+
+        trim_v3_to_fd_with_limits(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &parsed,
+            &vars[0],
+            out_file.as_raw_fd(),
+            Some(tight),
+        )
+        .expect("v3 trim must use streaming verification budget and succeed under tight ceiling");
+
+        let trimmed = std::fs::read(&out_path).unwrap();
+        assert_eq!(&trimmed[..stub.len()], stub);
+        let tr_arr: [u8; TRAILER_SIZE] =
+            trimmed[trimmed.len() - TRAILER_SIZE..].try_into().unwrap();
+        let tr = microfat_stub_core::format_v3::parse_v3_trailer(trimmed.len() as u64, &tr_arr)
+            .expect("valid v3 trailer");
+        let mut trimmed_vars = Vec::new();
+        let trimmed_parsed = parse_v3_index_all(
+            &trimmed[tr.index_offset as usize..tr.index_offset as usize + tr.index_size],
+            tr.index_offset,
+            |v| trimmed_vars.push(v),
+        )
+        .expect("valid trimmed v3 index");
+        assert_eq!(trimmed_parsed.block_count, 1);
+        assert_eq!(trimmed_vars[0].uncompressed_size, uncompressed_size);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_v2_computes_min_stub_size_across_unsorted_variants() {
+        use microfat_stub_core::format::parse_v2_index_all;
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-trim-v2-unsorted-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = b"SHORT-STUB";
+        let payload_v1 = b"VARIANT-V1-PAYLOAD";
+        let payload_v3 = b"VARIANT-V3-PAYLOAD";
+        let v1_off = stub.len() as u64;
+        let v3_off = v1_off + payload_v1.len() as u64;
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(stub);
+        bundle.extend_from_slice(payload_v1);
+        bundle.extend_from_slice(payload_v3);
+
+        let src_path = dir.join("unsorted.fat");
+        std::fs::write(&src_path, &bundle).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        let header = V2Header {
+            version: 2,
+            app_name: b"app",
+            target_os: b"linux",
+            target_arch: b"amd64",
+            created_unix: 100,
+            dict: None,
+            variant_count: 2,
+        };
+        let var_v3 = SelectedVariant {
+            level: b"v3",
+            offset: v3_off,
+            compressed_size: payload_v3.len() as u64,
+            uncompressed_size: payload_v3.len() as u64,
+            sha256: FastSha256::digest(payload_v3),
+            compression: Compression::None,
+            rank: 3,
+        };
+        let var_v1 = SelectedVariant {
+            level: b"v1",
+            offset: v1_off,
+            compressed_size: payload_v1.len() as u64,
+            uncompressed_size: payload_v1.len() as u64,
+            sha256: FastSha256::digest(payload_v1),
+            compression: Compression::None,
+            rank: 1,
+        };
+        // Deliberately pass variants unsorted (higher offset first).
+        let unsorted_variants = [var_v3, var_v1];
+
+        let out_path = dir.join("trimmed.fat");
+        let out_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&out_path)
+            .unwrap();
+
+        trim_v2_to_fd(
+            src_fd.as_raw_fd(),
+            None,
+            bundle.len() as u64,
+            &header,
+            &unsorted_variants,
+            &var_v3,
+            out_file.as_raw_fd(),
+        )
+        .expect("trim_v2_to_fd should handle unsorted variant offsets");
+
+        let trimmed = std::fs::read(&out_path).unwrap();
+        assert_eq!(&trimmed[..stub.len()], stub);
+        let tr_arr: [u8; TRAILER_SIZE] =
+            trimmed[trimmed.len() - TRAILER_SIZE..].try_into().unwrap();
+        let tr = microfat_stub_core::format::parse_trailer(trimmed.len() as u64, &tr_arr).unwrap();
+        let mut out_vars = Vec::new();
+        let _ = parse_v2_index_all(
+            &trimmed[tr.index_offset as usize..tr.index_offset as usize + tr.index_size],
+            tr.index_offset,
+            |v| out_vars.push(v),
+        )
+        .unwrap();
+        assert_eq!(out_vars.len(), 1);
+        assert_eq!(out_vars[0].level, b"v3");
+        assert_eq!(
+            out_vars[0].offset, v1_off,
+            "stub_size must be min offset across all variants, not all_variants[0].offset"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
