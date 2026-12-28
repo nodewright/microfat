@@ -4,6 +4,7 @@
 //! confirms payload-to-container consistency for dispatch discovery; it does not
 //! authenticate a publisher or authorize privileged operations.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -13,6 +14,7 @@ use microfat_stub_core::format::{
     parse_trailer, parse_v2_index_all, INDEX_MAGIC_V2, MAX_PAYLOAD_SIZE, TRAILER_SIZE,
 };
 use microfat_stub_core::format_v3::{parse_v3_index_all, parse_v3_trailer, INDEX_MAGIC_V3};
+use microfat_stub_core::policy::trim_ascii_bytes;
 use microfat_stub_core::sha256::{decode_hex_digest, encode_hex_lower, Sha256};
 
 use crate::parse::is_decimal_digits;
@@ -110,7 +112,7 @@ impl std::error::Error for ExecutableError {}
 trait ResolverDeps {
     fn is_linux(&self) -> bool;
     fn host_arch(&self) -> &'static str;
-    fn lookup_env(&self, key: &str) -> Option<String>;
+    fn lookup_env(&self, key: &str) -> Option<OsString>;
     fn current_exe(&self) -> Result<PathBuf, ExecutableError>;
     fn canonicalize(&self, path: &Path) -> Result<PathBuf, ExecutableError>;
     fn read_link_self(&self) -> Result<PathBuf, ExecutableError>;
@@ -142,8 +144,8 @@ impl ResolverDeps for StdResolverDeps {
         }
     }
 
-    fn lookup_env(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
+    fn lookup_env(&self, key: &str) -> Option<OsString> {
+        std::env::var_os(key)
     }
 
     fn current_exe(&self) -> Result<PathBuf, ExecutableError> {
@@ -215,10 +217,9 @@ fn resolve_verified_executable_with<D: ResolverDeps>(
     let Ok(target) = deps.read_link_self() else {
         return resolve_native_non_linux(deps);
     };
-    let target_str = target.to_string_lossy();
-    let origin = if is_memfd_exe_target(&target_str) {
+    let origin = if is_memfd_exe_target(target.as_os_str()) {
         ExecutionOrigin::Memfd
-    } else if is_inside_cache_exe_target(&target_str, deps) {
+    } else if is_inside_cache_exe_target(&target, deps) {
         ExecutionOrigin::Cache
     } else {
         return resolve_native_linux(deps);
@@ -290,46 +291,49 @@ fn read_and_validate_hints<D: ResolverDeps>(
         ));
     }
 
-    let mode = deps
+    let mode_os = deps
         .lookup_env(ENV_DISPATCH_MODE)
         .filter(|s| !s.is_empty())
         .or_else(|| deps.lookup_env(ENV_EXEC_MODE))
         .unwrap_or_default();
-    if mode != origin.as_str() {
+    if mode_os.to_str() != Some(origin.as_str()) {
         return Err(ExecutableError::InvalidExecutableHint(format!(
-            "dispatch mode {mode:?} does not match origin {:?}",
+            "dispatch mode {mode_os:?} does not match origin {:?}",
             origin.as_str()
         )));
     }
 
-    let variant = deps.lookup_env(ENV_SELECTED_VARIANT).unwrap_or_default();
+    let variant = deps
+        .lookup_env(ENV_SELECTED_VARIANT)
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_default();
     if variant.trim().is_empty() {
         return Err(ExecutableError::InvalidExecutableHint(
             "missing MICROFAT_SELECTED_VARIANT".to_string(),
         ));
     }
 
-    let size_str = deps.lookup_env(ENV_SELECTED_SIZE).unwrap_or_default();
-    let size = if is_decimal_digits(&size_str) {
-        size_str
-            .parse::<u64>()
-            .ok()
-            .filter(|&v| v > 0 && v <= MAX_PAYLOAD_SIZE)
-    } else {
-        None
-    }
-    .ok_or_else(|| {
-        ExecutableError::InvalidExecutableHint(format!(
-            "invalid or out-of-bounds MICROFAT_SELECTED_SIZE {size_str:?}"
-        ))
-    })?;
+    let size_os = deps.lookup_env(ENV_SELECTED_SIZE).unwrap_or_default();
+    let size = size_os
+        .to_str()
+        .filter(|s| is_decimal_digits(s))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&v| v > 0 && v <= MAX_PAYLOAD_SIZE)
+        .ok_or_else(|| {
+            ExecutableError::InvalidExecutableHint(format!(
+                "invalid or out-of-bounds MICROFAT_SELECTED_SIZE {size_os:?}"
+            ))
+        })?;
 
-    let sha_str = deps.lookup_env(ENV_SELECTED_SHA256).unwrap_or_default();
-    let sha256 = decode_hex_digest(sha_str.as_bytes()).ok_or_else(|| {
-        ExecutableError::InvalidExecutableHint(format!(
-            "invalid MICROFAT_SELECTED_SHA256 {sha_str:?}"
-        ))
-    })?;
+    let sha_os = deps.lookup_env(ENV_SELECTED_SHA256).unwrap_or_default();
+    let sha256 = sha_os
+        .to_str()
+        .and_then(|s| decode_hex_digest(s.as_bytes()))
+        .ok_or_else(|| {
+            ExecutableError::InvalidExecutableHint(format!(
+                "invalid MICROFAT_SELECTED_SHA256 {sha_os:?}"
+            ))
+        })?;
 
     Ok(DispatchHints {
         orig_exe,
@@ -494,18 +498,66 @@ fn normalize_variant_level(level: &str) -> String {
     }
 }
 
-fn is_memfd_exe_target(target: &str) -> bool {
-    let rest = if let Some(r) = target.strip_prefix("/memfd:") {
+#[cfg(unix)]
+#[inline]
+fn os_str_bytes(s: &OsStr) -> Option<&[u8]> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(s.as_bytes())
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn os_str_bytes(s: &OsStr) -> Option<&[u8]> {
+    s.to_str().map(str::as_bytes)
+}
+
+#[cfg(unix)]
+fn trim_ascii_os(s: &OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    OsString::from_vec(trim_ascii_bytes(s.as_bytes()).to_vec())
+}
+
+#[cfg(not(unix))]
+fn trim_ascii_os(s: &OsStr) -> OsString {
+    match s.to_str() {
+        Some(t) => OsString::from(t.trim_matches(|c: char| c.is_ascii_whitespace())),
+        None => s.to_os_string(),
+    }
+}
+
+#[cfg(unix)]
+fn strip_deleted_suffix_path(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let stripped = bytes
+        .strip_suffix(DELETED_SUFFIX.as_bytes())
+        .unwrap_or(bytes);
+    PathBuf::from(OsStr::from_bytes(stripped))
+}
+
+#[cfg(not(unix))]
+fn strip_deleted_suffix_path(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(s) => PathBuf::from(s.strip_suffix(DELETED_SUFFIX).unwrap_or(s)),
+        None => path.to_path_buf(),
+    }
+}
+
+fn is_memfd_exe_target(target: impl AsRef<OsStr>) -> bool {
+    let Some(bytes) = os_str_bytes(target.as_ref()) else {
+        return false;
+    };
+    let rest = if let Some(r) = bytes.strip_prefix(b"/memfd:") {
         r
-    } else if let Some(r) = target.strip_prefix("memfd:") {
+    } else if let Some(r) = bytes.strip_prefix(b"memfd:") {
         r
     } else {
         return false;
     };
-    let Some(name) = rest.strip_suffix(DELETED_SUFFIX) else {
+    let Some(name) = rest.strip_suffix(DELETED_SUFFIX.as_bytes()) else {
         return false;
     };
-    !name.is_empty() && !name.contains('/') && !name.contains('\0')
+    !name.is_empty() && !name.contains(&b'/') && !name.contains(&0)
 }
 
 fn is_lower_hex_sha256(name: &str) -> bool {
@@ -532,10 +584,20 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() && !path.is_absolute() {
+                if path.is_absolute() {
+                    out.pop();
+                    if out.as_os_str().is_empty() {
+                        out.push(Path::new("/"));
+                    }
+                } else if out.as_os_str().is_empty()
+                    || matches!(
+                        out.components().next_back(),
+                        Some(Component::ParentDir | Component::Prefix(_))
+                    )
+                {
                     out.push(comp.as_os_str());
-                } else if path.is_absolute() && out.as_os_str().is_empty() {
-                    out.push(Path::new("/"));
+                } else {
+                    out.pop();
                 }
             }
             Component::Normal(seg) => out.push(seg),
@@ -547,7 +609,7 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn resolve_candidate_root<D: ResolverDeps>(raw: &str, deps: &D) -> Option<PathBuf> {
+fn resolve_candidate_root<D: ResolverDeps>(raw: &OsStr, deps: &D) -> Option<PathBuf> {
     let p = Path::new(raw);
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -560,33 +622,36 @@ fn resolve_candidate_root<D: ResolverDeps>(raw: &str, deps: &D) -> Option<PathBu
 fn candidate_cache_roots<D: ResolverDeps>(deps: &D) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(env_dir) = deps.lookup_env(ENV_CACHE_DIR) {
-        let trimmed = env_dir.trim();
+        let trimmed = trim_ascii_os(&env_dir);
         if !trimmed.is_empty() {
-            if let Some(root) = resolve_candidate_root(trimmed, deps) {
+            if let Some(root) = resolve_candidate_root(&trimmed, deps) {
                 roots.push(root);
             }
         }
     }
     let xdg = deps
         .lookup_env("XDG_CACHE_HOME")
-        .map(|s| s.trim().to_string())
+        .map(|s| trim_ascii_os(&s))
         .filter(|s| !s.is_empty());
     if let Some(trimmed) = xdg {
         if let Some(base) = resolve_candidate_root(&trimmed, deps) {
             roots.push(normalize_lexical_path(&base.join("microfat")));
         }
     } else if let Some(home) = deps.lookup_env("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+        let trimmed = trim_ascii_os(&home);
+        let home_path = Path::new(&trimmed);
+        if !trimmed.is_empty() && home_path.is_absolute() {
             roots.push(normalize_lexical_path(
-                &Path::new(trimmed).join(".cache").join("microfat"),
+                &home_path.join(".cache").join("microfat"),
             ));
         }
     }
     if let Some(euid) = deps.euid() {
-        let tmp = deps.temp_dir();
-        let tmp_root = if tmp.is_absolute() {
-            tmp
+        let tmp_raw = deps.temp_dir();
+        let tmp_trimmed = trim_ascii_os(tmp_raw.as_os_str());
+        let tmp_path = PathBuf::from(&tmp_trimmed);
+        let tmp_root = if !tmp_trimmed.is_empty() && tmp_path.is_absolute() {
+            tmp_path
         } else {
             PathBuf::from("/tmp")
         };
@@ -597,10 +662,9 @@ fn candidate_cache_roots<D: ResolverDeps>(deps: &D) -> Vec<PathBuf> {
     roots
 }
 
-fn is_inside_cache_exe_target<D: ResolverDeps>(target: &str, deps: &D) -> bool {
-    let stripped = target.strip_suffix(DELETED_SUFFIX).unwrap_or(target);
-    let raw_target = Path::new(stripped);
-    let target_abs = normalize_lexical_path(&eval_ancestor_symlinks(raw_target, deps));
+fn is_inside_cache_exe_target<D: ResolverDeps>(target: impl AsRef<Path>, deps: &D) -> bool {
+    let raw_target = strip_deleted_suffix_path(target.as_ref());
+    let target_abs = normalize_lexical_path(&eval_ancestor_symlinks(&raw_target, deps));
     let Some(base) = target_abs.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -826,7 +890,7 @@ mod tests {
     struct FakeDeps {
         linux: bool,
         arch: &'static str,
-        env: BTreeMap<String, String>,
+        env: BTreeMap<String, OsString>,
         self_link: Result<PathBuf, ExecutableError>,
         current_exe: PathBuf,
         is_reg: bool,
@@ -846,7 +910,7 @@ mod tests {
         fn host_arch(&self) -> &'static str {
             self.arch
         }
-        fn lookup_env(&self, key: &str) -> Option<String> {
+        fn lookup_env(&self, key: &str) -> Option<OsString> {
             self.env.get(key).cloned()
         }
         fn current_exe(&self) -> Result<PathBuf, ExecutableError> {
@@ -879,6 +943,9 @@ mod tests {
             Ok(Box::new(Cursor::new(self.container.clone())))
         }
         fn temp_dir(&self) -> PathBuf {
+            if let Some(tmp) = self.env.get("TMPDIR") {
+                return PathBuf::from(tmp);
+            }
             if self.rel_tmp {
                 PathBuf::from("relative-tmp")
             } else {
@@ -902,16 +969,16 @@ mod tests {
         variant: &str,
         size: usize,
         digest: &[u8; 32],
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, OsString> {
         let hex = core::str::from_utf8(&encode_hex_lower(digest))
             .unwrap()
             .to_string();
         [
-            (ENV_ORIGINAL_EXE, orig.to_string()),
-            (ENV_DISPATCH_MODE, mode.to_string()),
-            (ENV_SELECTED_VARIANT, variant.to_string()),
-            (ENV_SELECTED_SIZE, size.to_string()),
-            (ENV_SELECTED_SHA256, hex),
+            (ENV_ORIGINAL_EXE, OsString::from(orig)),
+            (ENV_DISPATCH_MODE, OsString::from(mode)),
+            (ENV_SELECTED_VARIANT, OsString::from(variant)),
+            (ENV_SELECTED_SIZE, OsString::from(size.to_string())),
+            (ENV_SELECTED_SHA256, OsString::from(hex)),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
@@ -946,7 +1013,7 @@ mod tests {
         let (v3_bytes, digest_v3) = build_v3_container("amd64", "v1", payload);
         let cache_file = format!("/cache/{}", "a".repeat(64));
         let mut cache_env = base_env("/opt/app-v3", "cache", "x86-64", payload.len(), &digest_v3);
-        cache_env.insert(ENV_CACHE_DIR.to_string(), "/cache".to_string());
+        cache_env.insert(ENV_CACHE_DIR.to_string(), OsString::from("/cache"));
         let cache_deps = FakeDeps {
             env: cache_env,
             self_link: Ok(PathBuf::from(cache_file)),
@@ -982,7 +1049,7 @@ mod tests {
         wrong_arch.arch = "amd64";
         wrong_arch
             .env
-            .insert(ENV_SELECTED_VARIANT.to_string(), "v4".to_string());
+            .insert(ENV_SELECTED_VARIANT.to_string(), OsString::from("v4"));
         assert!(matches!(
             resolve_verified_executable_with(&wrong_arch),
             Err(ExecutableError::PayloadMismatch(_))
@@ -997,7 +1064,7 @@ mod tests {
 
         wrong_arch
             .env
-            .insert(ENV_ORIGINAL_EXE.to_string(), "relative/app".to_string());
+            .insert(ENV_ORIGINAL_EXE.to_string(), OsString::from("relative/app"));
         assert!(matches!(
             resolve_verified_executable_with(&wrong_arch),
             Err(ExecutableError::InvalidExecutableHint(_))
@@ -1023,10 +1090,10 @@ mod tests {
 
         wrong_arch
             .env
-            .insert(ENV_SELECTED_SIZE.to_string(), "1".to_string());
+            .insert(ENV_SELECTED_SIZE.to_string(), OsString::from("1"));
         wrong_arch
             .env
-            .insert(ENV_SELECTED_SHA256.to_string(), "bad".to_string());
+            .insert(ENV_SELECTED_SHA256.to_string(), OsString::from("bad"));
         assert!(matches!(
             resolve_verified_executable_with(&wrong_arch),
             Err(ExecutableError::InvalidExecutableHint(_))
@@ -1136,7 +1203,7 @@ mod tests {
         fallback_deps.env.remove(ENV_DISPATCH_MODE);
         fallback_deps
             .env
-            .insert(ENV_EXEC_MODE.to_string(), "memfd".to_string());
+            .insert(ENV_EXEC_MODE.to_string(), OsString::from("memfd"));
         let h = read_and_validate_hints(ExecutionOrigin::Memfd, &fallback_deps).unwrap();
         assert_eq!(h.variant, "v1");
         assert_eq!(ExecutionOrigin::Native.as_str(), "native");
@@ -1149,7 +1216,7 @@ mod tests {
         // Non-digit size hint, mismatched entry digest, bad v2/v3 index bodies, and readlink Err fallback.
         fallback_deps
             .env
-            .insert(ENV_SELECTED_SIZE.to_string(), "abc".to_string());
+            .insert(ENV_SELECTED_SIZE.to_string(), OsString::from("abc"));
         assert!(matches!(
             read_and_validate_hints(ExecutionOrigin::Memfd, &fallback_deps),
             Err(ExecutableError::InvalidExecutableHint(_))
@@ -1201,7 +1268,7 @@ mod tests {
         let mut err_deps = FakeDeps {
             linux: true,
             arch: "amd64",
-            env: [("XDG_CACHE_HOME".to_string(), " ".to_string())]
+            env: [("XDG_CACHE_HOME".to_string(), OsString::from(" "))]
                 .into_iter()
                 .collect(),
             self_link: Ok(PathBuf::from("/missing")),
@@ -1231,7 +1298,7 @@ mod tests {
         );
         assert!(candidate_cache_roots(&err_deps).contains(&PathBuf::from("/tmp/.microfat-1000")));
         assert!(!is_inside_cache_exe_target(
-            &format!("/tmp/.microfat-1000/sub/{}", "0".repeat(64)),
+            format!("/tmp/.microfat-1000/sub/{}", "0".repeat(64)),
             &err_deps
         ));
     }
@@ -1241,7 +1308,7 @@ mod tests {
         let mut deps = FakeDeps {
             linux: true,
             arch: "amd64",
-            env: [("HOME".to_string(), "/home/u".to_string())]
+            env: [("HOME".to_string(), OsString::from("/home/u"))]
                 .into_iter()
                 .collect(),
             self_link: Ok(PathBuf::from("/home/u/.cache/microfat")),
@@ -1259,7 +1326,7 @@ mod tests {
         assert!(is_inside_cache_exe_target(&entry, &deps));
 
         deps.env
-            .insert("XDG_CACHE_HOME".to_string(), "/xdg".to_string());
+            .insert("XDG_CACHE_HOME".to_string(), OsString::from("/xdg"));
         let xdg_entry = format!("/xdg/microfat/{}", "0".repeat(64));
         assert!(is_inside_cache_exe_target(&xdg_entry, &deps));
         assert!(!is_inside_cache_exe_target(&entry, &deps));
@@ -1267,31 +1334,31 @@ mod tests {
         // Root "/" (including non-normalized "//", "/.", "/tmp/..") and invalid cache dirs are skipped.
         for bad_root in ["/", "//", "/.", "/tmp/.."] {
             deps.env
-                .insert(ENV_CACHE_DIR.to_string(), bad_root.to_string());
+                .insert(ENV_CACHE_DIR.to_string(), OsString::from(bad_root));
             assert!(
-                !is_inside_cache_exe_target(&format!("/{}", "0".repeat(64)), &deps),
+                !is_inside_cache_exe_target(format!("/{}", "0".repeat(64)), &deps),
                 "expected {bad_root} to be rejected"
             );
         }
         // Empty/whitespace XDG_CACHE_HOME falls back to $HOME/.cache/microfat.
         deps.env.remove(ENV_CACHE_DIR);
         deps.env
-            .insert("XDG_CACHE_HOME".to_string(), "".to_string());
+            .insert("XDG_CACHE_HOME".to_string(), OsString::from(""));
         assert!(is_inside_cache_exe_target(&entry, &deps));
         deps.env
-            .insert("XDG_CACHE_HOME".to_string(), "   ".to_string());
+            .insert("XDG_CACHE_HOME".to_string(), OsString::from("   "));
         assert!(is_inside_cache_exe_target(&entry, &deps));
 
         // Relative MICROFAT_CACHE_DIR resolves against current_dir() ("/work").
         deps.env
-            .insert(ENV_CACHE_DIR.to_string(), "./cache".to_string());
+            .insert(ENV_CACHE_DIR.to_string(), OsString::from("./cache"));
         assert!(is_inside_cache_exe_target(
-            &format!("/work/cache/{}", "0".repeat(64)),
+            format!("/work/cache/{}", "0".repeat(64)),
             &deps
         ));
 
         deps.env
-            .insert("XDG_CACHE_HOME".to_string(), "/xdg".to_string());
+            .insert("XDG_CACHE_HOME".to_string(), OsString::from("/xdg"));
         deps.env.remove(ENV_CACHE_DIR);
         deps.valid_cache_dir = false;
         assert!(!is_inside_cache_exe_target(&xdg_entry, &deps));
@@ -1308,6 +1375,143 @@ mod tests {
             PathBuf::from("/")
         );
         assert_eq!(normalize_lexical_path(Path::new("//.")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical_path(Path::new("../../a")),
+            PathBuf::from("../../a")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/../../a")),
+            PathBuf::from("/a")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("../..")),
+            PathBuf::from("../..")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("a/../..")),
+            PathBuf::from("..")
+        );
+
+        // Whitespace-padded TMPDIR, MICROFAT_CACHE_DIR, XDG_CACHE_HOME, and HOME.
+        deps.valid_cache_dir = true;
+        deps.env.remove("XDG_CACHE_HOME");
+        deps.env.remove("HOME");
+        deps.env
+            .insert("TMPDIR".to_string(), OsString::from("  \t/var/tmp \n"));
+        assert!(is_inside_cache_exe_target(
+            format!("/var/tmp/.microfat-1000/{}", "0".repeat(64)),
+            &deps
+        ));
+        deps.env
+            .insert("TMPDIR".to_string(), OsString::from("   \t\n "));
+        assert!(is_inside_cache_exe_target(
+            format!("/tmp/.microfat-1000/{}", "0".repeat(64)),
+            &deps
+        ));
+        deps.env
+            .insert("TMPDIR".to_string(), OsString::from("  relative/tmp  "));
+        assert!(is_inside_cache_exe_target(
+            format!("/tmp/.microfat-1000/{}", "0".repeat(64)),
+            &deps
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_classify_accurately_across_memfd_and_cache_dispatch() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let payload = b"non-utf8-path-payload";
+        let (v3_bytes, digest) = build_v3_container("amd64", "v3", payload);
+        let non_utf8_orig = OsString::from_vec(b"/opt/\xff/app".to_vec());
+        let non_utf8_memfd = OsString::from_vec(b"/memfd:\xffpayload (deleted)".to_vec());
+        let mut memfd_env = base_env("/unused", "memfd", "v3", payload.len(), &digest);
+        memfd_env.insert(ENV_ORIGINAL_EXE.to_string(), non_utf8_orig.clone());
+
+        let memfd_deps = FakeDeps {
+            linux: true,
+            arch: "amd64",
+            env: memfd_env,
+            self_link: Ok(PathBuf::from(non_utf8_memfd)),
+            current_exe: PathBuf::from("/proc/self/exe"),
+            is_reg: true,
+            same: true,
+            self_hash: (payload.len() as u64, digest),
+            container: v3_bytes.clone(),
+            valid_cache_dir: true,
+            fail_canon: false,
+            fail_same: false,
+            rel_tmp: false,
+        };
+        let resolved_memfd = resolve_verified_executable_with(&memfd_deps).unwrap();
+        assert_eq!(resolved_memfd.origin, ExecutionOrigin::Memfd);
+        assert_eq!(resolved_memfd.path, PathBuf::from(&non_utf8_orig));
+
+        // Non-UTF-8 MICROFAT_CACHE_DIR + non-UTF-8 /proc/self/exe parent + non-UTF-8 MICROFAT_ORIGINAL_EXE.
+        let non_utf8_cache_dir = OsString::from_vec(b"  /var/cache/\xff_dir \t".to_vec());
+        let mut cache_target_bytes = b"/var/cache/\xff_dir/".to_vec();
+        cache_target_bytes.extend_from_slice(b"b".repeat(64).as_slice());
+        cache_target_bytes.extend_from_slice(b" (deleted)");
+        let non_utf8_cache_target = PathBuf::from(OsString::from_vec(cache_target_bytes));
+
+        let mut cache_env = base_env("/unused", "cache", "v3", payload.len(), &digest);
+        cache_env.insert(ENV_ORIGINAL_EXE.to_string(), non_utf8_orig.clone());
+        cache_env.insert(ENV_CACHE_DIR.to_string(), non_utf8_cache_dir);
+
+        let cache_deps = FakeDeps {
+            env: cache_env,
+            self_link: Ok(non_utf8_cache_target),
+            container: v3_bytes.clone(),
+            ..memfd_deps
+        };
+        let resolved_cache = resolve_verified_executable_with(&cache_deps).unwrap();
+        assert_eq!(resolved_cache.origin, ExecutionOrigin::Cache);
+        assert_eq!(resolved_cache.path, PathBuf::from(&non_utf8_orig));
+
+        // Non-UTF-8 XDG_CACHE_HOME, HOME, and TMPDIR.
+        let non_utf8_xdg = OsString::from_vec(b"\t/xdg/\xff ".to_vec());
+        let mut xdg_target = b"/xdg/\xff/microfat/".to_vec();
+        xdg_target.extend_from_slice(b"c".repeat(64).as_slice());
+        let xdg_deps = FakeDeps {
+            env: [("XDG_CACHE_HOME".to_string(), non_utf8_xdg)]
+                .into_iter()
+                .collect(),
+            self_link: Ok(PathBuf::from("/unused")),
+            container: Vec::new(),
+            ..cache_deps
+        };
+        assert!(is_inside_cache_exe_target(
+            PathBuf::from(OsString::from_vec(xdg_target)),
+            &xdg_deps
+        ));
+
+        let non_utf8_home = OsString::from_vec(b" /home/\xff\n".to_vec());
+        let mut home_target = b"/home/\xff/.cache/microfat/".to_vec();
+        home_target.extend_from_slice(b"d".repeat(64).as_slice());
+        let home_deps = FakeDeps {
+            env: [("HOME".to_string(), non_utf8_home)].into_iter().collect(),
+            ..xdg_deps
+        };
+        assert!(is_inside_cache_exe_target(
+            PathBuf::from(OsString::from_vec(home_target)),
+            &home_deps
+        ));
+
+        let non_utf8_tmp = OsString::from_vec(b" /tmp/\xff_tmp ".to_vec());
+        let mut tmp_target = b"/tmp/\xff_tmp/.microfat-1000/".to_vec();
+        tmp_target.extend_from_slice(b"e".repeat(64).as_slice());
+        let tmp_deps = FakeDeps {
+            env: [("TMPDIR".to_string(), non_utf8_tmp)].into_iter().collect(),
+            ..home_deps
+        };
+        assert!(is_inside_cache_exe_target(
+            PathBuf::from(OsString::from_vec(tmp_target)),
+            &tmp_deps
+        ));
     }
 
     #[test]

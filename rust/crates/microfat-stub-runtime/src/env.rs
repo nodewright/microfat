@@ -197,8 +197,8 @@ fn build_runtime_exec_env_from(
 ) -> Vec<Vec<u8>> {
     let ambient_gomemlimit = lookup_ambient(ambient, b"GOMEMLIMIT");
     let has_gomemlimit = ambient_gomemlimit.is_some();
-    let has_gomaxprocs = ambient.iter().any(|e| env_key_of(e) == b"GOMAXPROCS");
-    let has_gogc = ambient.iter().any(|e| env_key_of(e) == b"GOGC");
+    let has_gomaxprocs = lookup_ambient(ambient, b"GOMAXPROCS").is_some();
+    let has_gogc = lookup_ambient(ambient, b"GOGC").is_some();
     let export_meta = export_meta_enabled(lookup_ambient(ambient, b"MICROFAT_EXPORT_META"));
 
     let mut owned_vals: Vec<(&[u8], Vec<u8>)> =
@@ -946,5 +946,63 @@ mod tests {
             env_val_of(&opt_in, b"MICROFAT_EXPORT_META"),
             Some(b"1".as_slice())
         );
+    }
+
+    #[test]
+    fn malformed_ambient_entries_without_equals_do_not_suppress_gomaxprocs_or_gogc() {
+        let variant = DispatchVariant {
+            level: b"v3",
+            sha256: [0xcc; 32],
+            fsverity_sha256: None,
+            uncompressed_size: 8 * 1024 * 1024,
+        };
+        let lim = CgroupLimits {
+            version: 2,
+            memory_limit: Some(512 * 1024 * 1024),
+            memory_high: None,
+            effective_memory_limit: Some(512 * 1024 * 1024),
+            live_memfd_ceiling: None,
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+
+        let env = build_runtime_exec_env_from(
+            &[
+                b"GOMAXPROCS",
+                b"GOGC",
+                b"MICROFAT_CPU_POLICY=static",
+                b"MICROFAT_GC_PROFILE=batch_etl",
+            ],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim),
+        );
+        assert_eq!(env_val_of(&env, b"GOMAXPROCS"), Some(b"2".as_slice()));
+        assert_eq!(env_val_of(&env, b"GOGC"), Some(b"off".as_slice()));
+
+        let env_with_eq = build_runtime_exec_env_from(
+            &[
+                b"GOMAXPROCS=",
+                b"GOGC=",
+                b"MICROFAT_CPU_POLICY=static",
+                b"MICROFAT_GC_PROFILE=batch_etl",
+            ],
+            b"/app.fat",
+            HostCaps::Amd64(3),
+            &variant,
+            b"cache",
+            None,
+            None,
+            Some(lim),
+        );
+        assert_eq!(
+            env_val_of(&env_with_eq, b"GOMAXPROCS"),
+            Some(b"".as_slice())
+        );
+        assert_eq!(env_val_of(&env_with_eq, b"GOGC"), Some(b"".as_slice()));
     }
 }

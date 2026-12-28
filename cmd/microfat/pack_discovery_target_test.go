@@ -109,25 +109,31 @@ func TestCLIPrewarmWhitespaceCacheDirectory(t *testing.T) {
 			})
 			require.NoError(t, err)
 			cmd := newPrewarmCmd()
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
 			cmd.SetArgs([]string{testWhitespaceApp, flagAll, flagCacheDir, directory})
+			if spelling == "relative" {
+				require.ErrorContains(t, cmd.Execute(), "flag --cache-dir cannot be empty")
+				return
+			}
 			require.NoError(t, cmd.Execute(), "cold prewarm must preserve legal pathname bytes")
-			cached, err := os.ReadFile(filepath.Join(directoryName, idx.Variants[0].SHA256))
+			cached, err := os.ReadFile(filepath.Join(directory, idx.Variants[0].SHA256))
 			require.NoError(t, err)
 			assert.Equal(t, payload, cached)
 			fatBytes, err := os.ReadFile(testWhitespaceApp)
 			require.NoError(t, err)
-			_, results, err := pack.PrewarmBinary(bytes.NewReader(fatBytes), int64(len(fatBytes)), nil, directoryName)
+			_, results, err := pack.PrewarmBinary(bytes.NewReader(fatBytes), int64(len(fatBytes)), nil, directory)
 			require.NoError(t, err)
 			require.Len(t, results, 1)
 			assert.True(t, results[0].AlreadyCached)
 			assert.Equal(t, int64(0), results[0].DecompressionUs)
 			cmd = newPrewarmCmd()
-			cmd.SetArgs([]string{testWhitespaceApp, flagAll, flagCacheDir, directoryName, flagVerify})
+			cmd.SilenceErrors, cmd.SilenceUsage = true, true
+			cmd.SetArgs([]string{testWhitespaceApp, flagAll, flagCacheDir, directory, flagVerify})
 			require.NoError(t, cmd.Execute())
-			entries, err := os.ReadDir(directoryName)
+			entries, err := os.ReadDir(directory)
 			require.NoError(t, err)
 			require.Len(t, entries, 1)
-			assert.Equal(t, format.PrewarmStatusValid, pack.VerifyCacheVariant(&idx.Variants[0], directoryName).Status)
+			assert.Equal(t, format.PrewarmStatusValid, pack.VerifyCacheVariant(&idx.Variants[0], directory).Status)
 		})
 	}
 }

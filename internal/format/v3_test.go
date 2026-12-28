@@ -1496,3 +1496,70 @@ func TestV3FsVerityMarshalUnmarshalAndToIndex(t *testing.T) {
 	}}
 	require.ErrorIs(t, v2InvalidHex.ValidateBounds(100), ErrInvalidChecksum)
 }
+
+func TestV3FsVerityReconstructionVerification(t *testing.T) {
+	t.Parallel()
+
+	binBuf, v3, v1Payload, v3Payload := buildTestV3Index(t)
+	verityV3 := *v3
+	verityV3.Variants = append([]V3VariantMeta(nil), v3.Variants...)
+	verityV3.Variants[0].HasFsVerity = true
+	verityV3.Variants[0].FsVeritySHA256 = ComputeFsVeritySHA256(v1Payload)
+	verityV3.Variants[1].HasFsVerity = true
+	verityV3.Variants[1].FsVeritySHA256 = ComputeFsVeritySHA256(v3Payload)
+
+	r := bytes.NewReader(binBuf.Bytes())
+
+	// Valid fs-verity digests succeed in both ReconstructV3Variant and V3VariantCache.ReconstructVariant.
+	for _, tc := range []struct {
+		level string
+		want  []byte
+	}{
+		{level: "v1", want: v1Payload},
+		{level: "v3", want: v3Payload},
+	} {
+		t.Run("valid_"+tc.level, func(t *testing.T) {
+			t.Parallel()
+			var got bytes.Buffer
+			require.NoError(t, ReconstructV3Variant(r, &verityV3, tc.level, &got, nil, 0))
+			assert.Equal(t, tc.want, got.Bytes())
+		})
+	}
+
+	cache, err := NewV3VariantCache(r, &verityV3, nil, 0)
+	require.NoError(t, err)
+	defer cache.Close()
+	for _, tc := range []struct {
+		level string
+		want  []byte
+	}{
+		{level: "v1", want: v1Payload},
+		{level: "v3", want: v3Payload},
+	} {
+		var got bytes.Buffer
+		require.NoError(t, cache.ReconstructVariant(tc.level, &got))
+		assert.Equal(t, tc.want, got.Bytes())
+	}
+
+	// Corrupted FsVeritySHA256 with intact OrigSHA256 and block hashes must fail closed with ErrPayloadCorrupted.
+	corruptVerityV3 := *v3
+	corruptVerityV3.Variants = append([]V3VariantMeta(nil), verityV3.Variants...)
+	corruptVerityV3.Variants[0].FsVeritySHA256[0] ^= 0xff
+	corruptVerityV3.Variants[1].FsVeritySHA256[HashLen-1] ^= 0xff
+
+	for _, lvl := range []string{"v1", "v3"} {
+		t.Run("corrupt_"+lvl, func(t *testing.T) {
+			t.Parallel()
+			err := ReconstructV3Variant(r, &corruptVerityV3, lvl, io.Discard, nil, 0)
+			require.ErrorIs(t, err, ErrPayloadCorrupted)
+			assert.Contains(t, err.Error(), "fs-verity")
+
+			badCache, cErr := NewV3VariantCache(r, &corruptVerityV3, nil, 0)
+			require.NoError(t, cErr)
+			defer badCache.Close()
+			cRecErr := badCache.ReconstructVariant(lvl, io.Discard)
+			require.ErrorIs(t, cRecErr, ErrPayloadCorrupted)
+			assert.Contains(t, cRecErr.Error(), "fs-verity")
+		})
+	}
+}

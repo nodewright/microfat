@@ -1,5 +1,7 @@
 //! Strict, side-effect-free parsers matching Go `runtimeinfo/parse.go`.
 
+use std::ffi::OsString;
+
 use microfat_stub_core::sha256::{decode_hex_digest, encode_hex_lower};
 
 use crate::{Field, Status};
@@ -8,12 +10,27 @@ pub fn text_field<F>(lookup: &F, key: &'static str) -> Field<String>
 where
     F: Fn(&str) -> Option<String>,
 {
+    text_field_os(&|k| lookup(k).map(OsString::from), key)
+}
+
+pub(crate) fn text_field_os<F>(lookup: &F, key: &'static str) -> Field<String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
     match lookup(key) {
-        Some(raw) => Field {
-            value: Some(raw.clone()),
-            raw: Some(raw),
-            status: Status::Present,
-            source: key,
+        Some(os) => match os.into_string() {
+            Ok(raw) => Field {
+                value: Some(raw.clone()),
+                raw: Some(raw),
+                status: Status::Present,
+                source: key,
+            },
+            Err(_) => Field {
+                value: None,
+                raw: None,
+                status: Status::Invalid,
+                source: key,
+            },
         },
         None => Field {
             value: None,
@@ -28,7 +45,14 @@ pub fn enum_field<F>(lookup: &F, key: &'static str, supported: &[&str]) -> Field
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut field = text_field(lookup, key);
+    enum_field_os(&|k| lookup(k).map(OsString::from), key, supported)
+}
+
+pub(crate) fn enum_field_os<F>(lookup: &F, key: &'static str, supported: &[&str]) -> Field<String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut field = text_field_os(lookup, key);
     if field.status != Status::Present {
         return field;
     }
@@ -46,7 +70,14 @@ pub fn digest_field<F>(lookup: &F, key: &'static str) -> Field<String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut field = text_field(lookup, key);
+    digest_field_os(&|k| lookup(k).map(OsString::from), key)
+}
+
+pub(crate) fn digest_field_os<F>(lookup: &F, key: &'static str) -> Field<String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut field = text_field_os(lookup, key);
     if field.status != Status::Present {
         return field;
     }
@@ -76,11 +107,26 @@ pub fn integer_field<F>(lookup: &F, key: &'static str, minimum: i64) -> Field<i6
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = lookup(key) else {
+    integer_field_os(&|k| lookup(k).map(OsString::from), key, minimum)
+}
+
+pub(crate) fn integer_field_os<F>(lookup: &F, key: &'static str, minimum: i64) -> Field<i64>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(os) = lookup(key) else {
         return Field {
             value: None,
             raw: None,
             status: Status::Missing,
+            source: key,
+        };
+    };
+    let Ok(raw) = os.into_string() else {
+        return Field {
+            value: None,
+            raw: None,
+            status: Status::Invalid,
             source: key,
         };
     };
@@ -108,7 +154,14 @@ pub fn gc_field<F>(lookup: &F, key: &'static str) -> Field<i64>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut field = integer_field(lookup, key, 0);
+    gc_field_os(&|k| lookup(k).map(OsString::from), key)
+}
+
+pub(crate) fn gc_field_os<F>(lookup: &F, key: &'static str) -> Field<i64>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let mut field = integer_field_os(lookup, key, 0);
     if field.raw.as_deref() == Some("off") {
         field.value = Some(-1);
         field.status = Status::Present;
@@ -120,11 +173,26 @@ pub fn quota_field<F>(lookup: &F, key: &'static str) -> Field<f64>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = lookup(key) else {
+    quota_field_os(&|k| lookup(k).map(OsString::from), key)
+}
+
+pub(crate) fn quota_field_os<F>(lookup: &F, key: &'static str) -> Field<f64>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let Some(os) = lookup(key) else {
         return Field {
             value: None,
             raw: None,
             status: Status::Missing,
+            source: key,
+        };
+    };
+    let Ok(raw) = os.into_string() else {
+        return Field {
+            value: None,
+            raw: None,
+            status: Status::Invalid,
             source: key,
         };
     };
@@ -219,5 +287,50 @@ mod tests {
         let valid = digest_field(&|_| Some(upper.clone()), "H");
         assert_eq!(valid.status, Status::Present);
         assert_eq!(valid.value.as_deref(), Some(full.as_str()));
+        assert_eq!(
+            enum_field(&single(Some("ok")), "E", &["ok"]).status,
+            Status::Present
+        );
+        assert_eq!(
+            enum_field(&single(Some("bad")), "E", &["ok"]).status,
+            Status::Unsupported
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_env_values_report_status_invalid_with_none_raw_across_helpers() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = |_: &str| Some(OsString::from_vec(vec![0xff, 0xfe]));
+
+        let tf = text_field_os(&bad, "T");
+        assert_eq!(tf.status, Status::Invalid);
+        assert_eq!(tf.value, None);
+        assert_eq!(tf.raw, None);
+
+        let ef = enum_field_os(&bad, "E", &["memfd"]);
+        assert_eq!(ef.status, Status::Invalid);
+        assert_eq!(ef.value, None);
+        assert_eq!(ef.raw, None);
+
+        let df = digest_field_os(&bad, "D");
+        assert_eq!(df.status, Status::Invalid);
+        assert_eq!(df.value, None);
+        assert_eq!(df.raw, None);
+
+        let intf = integer_field_os(&bad, "I", 0);
+        assert_eq!(intf.status, Status::Invalid);
+        assert_eq!(intf.value, None);
+        assert_eq!(intf.raw, None);
+
+        let gcf = gc_field_os(&bad, "G");
+        assert_eq!(gcf.status, Status::Invalid);
+        assert_eq!(gcf.value, None);
+        assert_eq!(gcf.raw, None);
+
+        let qf = quota_field_os(&bad, "Q");
+        assert_eq!(qf.status, Status::Invalid);
+        assert_eq!(qf.value, None);
+        assert_eq!(qf.raw, None);
     }
 }

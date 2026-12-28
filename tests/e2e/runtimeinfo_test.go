@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"math"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/runtimeinfo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -786,6 +788,7 @@ func TestRuntimeInfoCleanChildEnvAndExportMeta(t *testing.T) {
 				assertLauncherTelemetryMissing(t, snap.Launcher)
 				assertRuntimeInfoField(t, snap.Launcher.ExecMode, mode)
 				assertRuntimeInfoField(t, snap.Configured.ExecMode, mode)
+				assertRuntimeInfoField(t, snap.Configured.ExportMeta, "0")
 
 				resp := runResolveExecutableReporter(t, fat[profile], env)
 				require.NotEmpty(t, resp.Error)
@@ -793,5 +796,198 @@ func TestRuntimeInfoCleanChildEnvAndExportMeta(t *testing.T) {
 				assert.Empty(t, resp.Verified.Path)
 			})
 		}
+	}
+}
+
+func clearELF64SectionHeaders(t *testing.T, src, dst string) {
+	t.Helper()
+	const (
+		elf64HeaderBytes    = 64
+		elf64ShoffOffset    = 40
+		elf64ShnumOffset    = 60
+		elf64ShstrndxOffset = 62
+	)
+	raw, err := os.ReadFile(src)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(raw), elf64HeaderBytes)
+	binary.LittleEndian.PutUint64(raw[elf64ShoffOffset:elf64ShoffOffset+8], 0)
+	binary.LittleEndian.PutUint16(raw[elf64ShnumOffset:elf64ShnumOffset+2], 0)
+	binary.LittleEndian.PutUint16(raw[elf64ShstrndxOffset:elf64ShstrndxOffset+2], 0)
+	require.NoError(t, os.WriteFile(dst, raw, defaultFilePerm))
+}
+
+func TestRuntimeInfoResolveVerifiedExecutableFormatV3FsVerity(t *testing.T) {
+	t.Parallel()
+	const (
+		sha256HexLength = 64
+		envExportMeta   = "MICROFAT_EXPORT_META"
+		exportMetaOn    = "1"
+	)
+
+	dir := t.TempDir()
+	reporter := filepath.Join(dir, "runtimeinfo-reporter")
+	require.NoError(t, compileBinary(
+		runtimeInfoReporterPkg, reporter, []string{envStatic, envBaselineAMD64, runtimeInfoARM64Base},
+	))
+	reporterUnfiltered := filepath.Join(dir, "runtimeinfo-reporter-nosec")
+	clearELF64SectionHeaders(t, reporter, reporterUnfiltered)
+
+	minimalStub := filepath.Join(dir, "microfat-stub-minimal")
+	require.NoError(t, buildStubForArch(currentHostArch, launcherMinimalProfile, minimalStub))
+
+	baseLevel, _ := hostVariantLabels()
+	memfdEnv := "MICROFAT_EXEC_MODE=" + execModeMemfd
+
+	cases := []struct {
+		name         string
+		profile      string
+		stub         string
+		inputBin     string
+		wantFiltered bool
+		wantFlags    byte
+	}{
+		{
+			name:         launcherFullProfile + "/Unfiltered0x02",
+			profile:      launcherFullProfile,
+			stub:         stubPath,
+			inputBin:     reporterUnfiltered,
+			wantFiltered: false,
+			wantFlags:    format.V3VariantFlagHasFsVerity,
+		},
+		{
+			name:         launcherMinimalProfile + "/Unfiltered0x02",
+			profile:      launcherMinimalProfile,
+			stub:         minimalStub,
+			inputBin:     reporterUnfiltered,
+			wantFiltered: false,
+			wantFlags:    format.V3VariantFlagHasFsVerity,
+		},
+		{
+			name:         launcherFullProfile + "/Filtered0x03",
+			profile:      launcherFullProfile,
+			stub:         stubPath,
+			inputBin:     reporter,
+			wantFiltered: true,
+			wantFlags:    format.V3VariantFlagFiltered | format.V3VariantFlagHasFsVerity,
+		},
+		{
+			name:         launcherMinimalProfile + "/Filtered0x03",
+			profile:      launcherMinimalProfile,
+			stub:         minimalStub,
+			inputBin:     reporter,
+			wantFiltered: true,
+			wantFlags:    format.V3VariantFlagFiltered | format.V3VariantFlagHasFsVerity,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fatDir := t.TempDir()
+			fatName := "runtimeinfo-v3-fsverity-" + strings.ReplaceAll(tc.name, "/", "-") + ".fat"
+			fatPath := packFsVerityBinary(
+				t, tc.stub, fatDir, fatName, format.FormatVersion3,
+				[]string{fsVerityFlag}, map[string]string{baseLevel: tc.inputBin},
+			)
+			v3Idx := readV3TrailerAndIndex(t, fatPath)
+			require.Equal(t, format.FormatVersion3, v3Idx.Version)
+			require.Len(t, v3Idx.Variants, 1)
+			assert.True(t, v3Idx.Variants[0].HasFsVerity)
+			assert.Equal(t, tc.wantFiltered, v3Idx.Variants[0].Filtered)
+			var gotFlags byte
+			if v3Idx.Variants[0].Filtered {
+				gotFlags |= format.V3VariantFlagFiltered
+			}
+			if v3Idx.Variants[0].HasFsVerity {
+				gotFlags |= format.V3VariantFlagHasFsVerity
+			}
+			assert.Equal(t, tc.wantFlags, gotFlags)
+
+			fatPhys, evalErr := filepath.EvalSymlinks(fatPath)
+			require.NoError(t, evalErr)
+			cacheDir := filepath.Join(t.TempDir(), "cache")
+
+			memfdResp := runResolveExecutableReporter(t, fatPath, stubInfoProcessEnvironment(cacheDir, memfdEnv))
+			require.Empty(t, memfdResp.Error)
+			assert.Equal(t, fatPhys, memfdResp.Verified.Path)
+			assert.Equal(t, runtimeinfo.OriginMemfd, memfdResp.Verified.Origin)
+			assert.Equal(t, baseLevel, memfdResp.Verified.SelectedVariant)
+			assert.Len(t, memfdResp.Verified.PayloadSHA256, sha256HexLength)
+			assert.Positive(t, memfdResp.Verified.PayloadSize)
+
+			cacheResp := runResolveExecutableReporter(t, fatPath, stubInfoProcessEnvironment(cacheDir, envExecCache))
+			require.Empty(t, cacheResp.Error)
+			assert.Equal(t, fatPhys, cacheResp.Verified.Path)
+			assert.Equal(t, runtimeinfo.OriginCache, cacheResp.Verified.Origin)
+			assert.Equal(t, memfdResp.Verified.PayloadSHA256, cacheResp.Verified.PayloadSHA256)
+			assert.Equal(t, memfdResp.Verified.PayloadSize, cacheResp.Verified.PayloadSize)
+
+			autoWarmResp := runResolveExecutableReporter(
+				t, fatPath, stubInfoProcessEnvironment(cacheDir, "MICROFAT_EXEC_MODE="+stubInfoModeAuto),
+			)
+			require.Empty(t, autoWarmResp.Error)
+			assert.Equal(t, fatPhys, autoWarmResp.Verified.Path)
+			assert.Equal(t, runtimeinfo.OriginCache, autoWarmResp.Verified.Origin)
+
+			snapWithExport := runRuntimeInfoReporter(
+				t, fatPath, stubInfoProcessEnvironment(cacheDir, memfdEnv, envExportMeta+"="+exportMetaOn),
+			)
+			assertRuntimeInfoField(t, snapWithExport.Configured.ExportMeta, exportMetaOn)
+			assert.Equal(t, exportMetaOn, snapWithExport.Configured.ExportMeta.Raw)
+			assert.Equal(t, envExportMeta, snapWithExport.Configured.ExportMeta.Source)
+
+			snapUnset := runRuntimeInfoReporter(t, fatPath, stubInfoProcessEnvironment(cacheDir, memfdEnv))
+			assert.Equal(t, runtimeinfo.StatusMissing, snapUnset.Configured.ExportMeta.Status)
+			assert.Empty(t, snapUnset.Configured.ExportMeta.Value)
+			assert.Empty(t, snapUnset.Configured.ExportMeta.Raw)
+			assert.Equal(t, envExportMeta, snapUnset.Configured.ExportMeta.Source)
+		})
+	}
+}
+
+func TestRuntimeInfoConfiguredExportMeta(t *testing.T) {
+	t.Parallel()
+	const envExportMeta = "MICROFAT_EXPORT_META"
+	reporter, fat := runtimeInfoProducts(t)
+
+	for _, tc := range []struct {
+		name       string
+		value      string
+		set        bool
+		wantStatus runtimeinfo.Status
+	}{
+		{name: "Unset", set: false, wantStatus: runtimeinfo.StatusMissing},
+		{name: "Enabled", value: "1", set: true, wantStatus: runtimeinfo.StatusPresent},
+		{name: "Disabled", value: "0", set: true, wantStatus: runtimeinfo.StatusPresent},
+		{name: "Empty", value: "", set: true, wantStatus: runtimeinfo.StatusPresent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for _, target := range []struct {
+				name string
+				path string
+				mode string
+			}{
+				{name: execModeNative, path: reporter},
+				{name: launcherFullProfile + "/" + execModeMemfd, path: fat[launcherFullProfile], mode: execModeMemfd},
+				{name: launcherMinimalProfile + "/" + execModeCache, path: fat[launcherMinimalProfile], mode: execModeCache},
+			} {
+				t.Run(target.name, func(t *testing.T) {
+					t.Parallel()
+					var extra []string
+					if target.mode != "" {
+						extra = append(extra, "MICROFAT_EXEC_MODE="+target.mode)
+					}
+					if tc.set {
+						extra = append(extra, envExportMeta+"="+tc.value)
+					}
+					snap := runRuntimeInfoReporter(t, target.path, stubInfoProcessEnvironment(t.TempDir(), extra...))
+					assert.Equal(t, tc.wantStatus, snap.Configured.ExportMeta.Status)
+					assert.Equal(t, tc.value, snap.Configured.ExportMeta.Value)
+					assert.Equal(t, tc.value, snap.Configured.ExportMeta.Raw)
+					assert.Equal(t, envExportMeta, snap.Configured.ExportMeta.Source)
+				})
+			}
+		})
 	}
 }
