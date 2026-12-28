@@ -33,10 +33,11 @@ var (
 	openDirFunc = func(path string) (int, error) {
 		return unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	}
-	fstatDirFunc  = unix.Fstat
-	fchmodDirFunc = unix.Fchmod
-	closeDirFunc  = unix.Close
-	geteuidFunc   = os.Geteuid
+	fstatDirFunc   = unix.Fstat
+	fstatatDirFunc = unix.Fstatat
+	fchmodDirFunc  = unix.Fchmod
+	closeDirFunc   = unix.Close
+	geteuidFunc    = os.Geteuid
 )
 
 // OpenAndValidateCacheDirFD opens dir with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and asserts:
@@ -52,8 +53,8 @@ var (
 // On success, returns the open pinned directory descriptor (fd >= 0). The caller is responsible for closing it.
 func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 	dir = filepath.Clean(dir)
-	if dir == string(filepath.Separator) {
-		return -1, fmt.Errorf("%w: cache directory cannot be filesystem root: %s", ErrInsecureCacheDir, dir)
+	if err := checkCacheDirNotRoot(dir); err != nil {
+		return -1, err
 	}
 	fd, err := openDirFunc(dir)
 	if err != nil {
@@ -80,6 +81,17 @@ func OpenAndValidateCacheDirFD(dir string, allowRemediate bool) (int, error) {
 	if (stat.Mode & unix.S_IFMT) != unix.S_IFDIR {
 		_ = closeDirFunc(fd)
 		return -1, fmt.Errorf("%w: cache path %s is not a directory", ErrInsecureCacheDir, dir)
+	}
+
+	var parentStat unix.Stat_t
+	if parentErr := fstatatDirFunc(fd, "..", &parentStat, 0); parentErr != nil {
+		_ = closeDirFunc(fd)
+		return -1, fmt.Errorf("%w: unable to stat parent of cache directory %s: %w",
+			ErrInsecureCacheDir, dir, parentErr)
+	}
+	if stat.Dev == parentStat.Dev && stat.Ino == parentStat.Ino {
+		_ = closeDirFunc(fd)
+		return -1, fmt.Errorf("%w: cache directory cannot be filesystem root: %s", ErrInsecureCacheDir, dir)
 	}
 
 	euid := geteuidFunc()

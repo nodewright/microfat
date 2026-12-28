@@ -89,6 +89,7 @@ type ConfiguredEnvironment struct {
 	DryRun           Field[string] `json:"dry_run"`
 	MemoryRatio      Field[string] `json:"memory_ratio"`
 	LiveHeapEstimate Field[string] `json:"live_heap_estimate"`
+	ExportMeta       Field[string] `json:"export_meta"`
 }
 
 // ObservedRuntime reads the running Go process through runtime/metrics. An
@@ -137,6 +138,7 @@ const (
 	envDryRun           = "MICROFAT_DRY_RUN"
 	envMemRatio         = "MICROFAT_MEM_RATIO"
 	envLiveHeapEstimate = "MICROFAT_LIVE_HEAP_ESTIMATE"
+	envExportMeta       = "MICROFAT_EXPORT_META"
 
 	// Go runtime variables that may be auto-tuned by the launcher.
 	envGOMEMLIMIT = "GOMEMLIMIT"
@@ -222,5 +224,6 @@ func readConfigured(lookup lookupEnv) ConfiguredEnvironment {
 		DryRun:           textField(lookup, envDryRun),
 		MemoryRatio:      textField(lookup, envMemRatio),
 		LiveHeapEstimate: textField(lookup, envLiveHeapEstimate),
+		ExportMeta:       textField(lookup, envExportMeta),
 	}
 }

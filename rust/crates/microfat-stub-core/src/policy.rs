@@ -105,17 +105,30 @@ pub fn export_meta_enabled(export_meta_raw: Option<&[u8]>) -> bool {
 }
 
 #[inline]
-pub fn page_aligned_retained_bytes(uncompressed_size: u64, is_memfd: bool) -> i64 {
-    if !is_memfd {
+pub const fn page_aligned_retained_bytes_with_page_size(
+    uncompressed_size: u64,
+    is_memfd: bool,
+    page_size: u64,
+) -> i64 {
+    if !is_memfd || uncompressed_size == 0 {
         return 0;
     }
-    let sz = <i64 as core::convert::TryFrom<u64>>::try_from(uncompressed_size).unwrap_or(i64::MAX);
-    const PAGE: i64 = 4096;
-    if sz <= 0 {
-        0
+    let page = if page_size > 1 && page_size.is_power_of_two() && page_size <= (i64::MAX as u64) {
+        page_size as i64
     } else {
-        sz.saturating_add(PAGE - 1) & !(PAGE - 1)
-    }
+        4096
+    };
+    let sz = if uncompressed_size <= (i64::MAX as u64) {
+        uncompressed_size as i64
+    } else {
+        i64::MAX
+    };
+    sz.saturating_add(page - 1) & !(page - 1)
+}
+
+#[inline]
+pub const fn page_aligned_retained_bytes(uncompressed_size: u64, is_memfd: bool) -> i64 {
+    page_aligned_retained_bytes_with_page_size(uncompressed_size, is_memfd, 4096)
 }
 
 #[inline]
@@ -341,6 +354,34 @@ mod tests {
         assert_eq!(page_aligned_retained_bytes(1, true), 4096);
         assert_eq!(page_aligned_retained_bytes(4096, true), 4096);
         assert_eq!(page_aligned_retained_bytes(4097, true), 8192);
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(5000, true, 16_384),
+            16_384
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(16_385, true, 16_384),
+            32_768
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(5000, true, 65_536),
+            65_536
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(65_537, true, 65_536),
+            131_072
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(5000, true, 0),
+            8192
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(5000, true, 3000),
+            8192
+        );
+        assert_eq!(
+            page_aligned_retained_bytes_with_page_size(u64::MAX, true, 65_536),
+            i64::MAX & !65_535
+        );
 
         let mut dec = [0u8; 24];
         assert_eq!(format_u64_decimal(0, &mut dec), b"0");

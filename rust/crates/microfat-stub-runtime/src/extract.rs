@@ -1027,15 +1027,18 @@ pub fn check_extraction_budget(
     let retained_after_headroom =
         finite_ceiling.map(|c| c.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES));
 
+    let extra_compressed = if matches!(variant.compression, Compression::Lz4 | Compression::Zstd)
+        && mapped_variant_slice(mapped, variant).is_none()
+    {
+        i64::try_from(variant.compressed_size)
+            .map_err(|_| "compressed payload size overflows i64")?
+    } else {
+        0
+    };
+
     let (decoder_i64, zstd_max_window) = match variant.compression {
         Compression::None => (NONE_COPY_ALLOWANCE, MAX_ZSTD_WINDOW),
         Compression::Lz4 => {
-            let extra_compressed = if mapped_variant_slice(mapped, variant).is_none() {
-                i64::try_from(variant.compressed_size)
-                    .map_err(|_| "compressed payload size overflows i64")?
-            } else {
-                0
-            };
             let lz4_allowance = LZ4_DECODER_ALLOWANCE
                 .checked_add(extra_compressed)
                 .ok_or("extraction memory budget overflow")?;
@@ -1043,9 +1046,11 @@ pub fn check_extraction_budget(
         }
         Compression::Zstd => {
             let inspected_win = inspect_zstd_frame_window(self_fd, mapped, variant)?;
+            let retained_for_zstd =
+                retained_after_headroom.map(|r| r.saturating_sub(extra_compressed));
             let bounded_win = match compute_extraction_zstd_max_window(
                 inspected_win,
-                retained_after_headroom,
+                retained_for_zstd,
                 payload_i64,
                 dict_i64,
                 payload_i64,
@@ -1066,7 +1071,10 @@ pub fn check_extraction_budget(
                         if for_memfd && lim.live_memfd_tightened() {
                             if let Ok(eff_win) = compute_extraction_zstd_max_window(
                                 inspected_win,
-                                Some(eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)),
+                                Some(
+                                    eff.saturating_sub(DEFAULT_MIN_HEADROOM_BYTES)
+                                        .saturating_sub(extra_compressed),
+                                ),
                                 payload_i64,
                                 dict_i64,
                                 payload_i64,
@@ -1091,13 +1099,17 @@ pub fn check_extraction_budget(
                                             )
                                         })
                                 {
-                                    if extraction_memory(
-                                        payload_i64,
-                                        dict_i64,
-                                        eff_mem,
-                                        DEFAULT_MIN_HEADROOM_BYTES,
-                                    )
-                                    .is_some_and(|est| est <= eff)
+                                    if eff_mem
+                                        .checked_add(extra_compressed)
+                                        .and_then(|dec| {
+                                            extraction_memory(
+                                                payload_i64,
+                                                dict_i64,
+                                                dec,
+                                                DEFAULT_MIN_HEADROOM_BYTES,
+                                            )
+                                        })
+                                        .is_some_and(|est| est <= eff)
                                     {
                                         return Err(
                                             "estimated extraction memory exceeds live cgroup headroom",
@@ -1123,7 +1135,10 @@ pub fn check_extraction_budget(
                 DEFAULT_ZSTD_MAX_DECODER_MEMORY,
             )
             .ok_or("zstd frame window exceeds maximum allowed size")?;
-            (mem, bounded_win)
+            let zstd_allowance = mem
+                .checked_add(extra_compressed)
+                .ok_or("extraction memory budget overflow")?;
+            (zstd_allowance, bounded_win)
         }
     };
 
@@ -1556,6 +1571,67 @@ mod tests {
     }
 
     #[test]
+    fn check_extraction_budget_accounts_for_compressed_zstd_when_unmapped() {
+        const MB: u64 = 1024 * 1024;
+        let variant = SelectedVariant {
+            level: b"v3",
+            offset: 0,
+            compressed_size: 30 * MB,
+            uncompressed_size: 40 * MB,
+            sha256: [0; 32],
+            compression: Compression::Zstd,
+            rank: 3,
+        };
+        let limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some((130 * MB) as i64),
+            memory_high: None,
+            effective_memory_limit: Some((130 * MB) as i64),
+            live_memfd_ceiling: None,
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+
+        // SAFETY: static NUL-terminated string passed to `libc::memfd_create`.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"microfat-zstd-map-budget".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let fd = crate::io::OwnedFd::from_raw(raw_fd);
+        // SAFETY: `fd` is an open owned memfd descriptor; sizing creates sparse pages.
+        assert_eq!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), (30 * MB) as libc::off_t) },
+            0
+        );
+        // Write valid minimal single-segment Zstd frame header so `inspect_zstd_frame_window` succeeds.
+        write_all_fd(
+            fd.as_raw_fd(),
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x01, 0x00, 0x00],
+        )
+        .unwrap();
+
+        // Unmapped Zstd holds `compressed_size` (30 MiB) + `full_dst` (40 MiB) + ~4 MiB + 64 MiB > 130 MiB.
+        let err =
+            check_extraction_budget(Some(limits), fd.as_raw_fd(), None, &variant, None, false)
+                .expect_err("unmapped Zstd must account for read_variant_bytes allocation");
+        assert_eq!(err, "estimated extraction memory exceeds cgroup ceiling");
+
+        // Mapped Zstd reads zero-copy from mmap view: 40 MiB + ~4 MiB + 64 MiB <= 130 MiB -> accepted.
+        let mapped = MappedFile::try_map_fd(fd.as_raw_fd(), 30 * MB).expect("mmap sparse memfd");
+        assert!(
+            check_extraction_budget(
+                Some(limits),
+                fd.as_raw_fd(),
+                Some(&mapped),
+                &variant,
+                None,
+                false,
+            )
+            .is_ok(),
+            "mmap-backed Zstd should not charge read_variant_bytes heap allocation"
+        );
+    }
+
+    #[test]
     fn hash_fd_stream_pread_ignores_file_offset_and_checks_bounds() {
         let payload = b"positional-pread-hash-payload-0123456789";
         let expected_sha = FastSha256::digest(payload);
@@ -1800,14 +1876,14 @@ mod tests {
         );
         assert!(win_large_cgroup < MAX_ZSTD_WINDOW);
 
-        // Tight cgroup (64 MiB headroom + 8 MiB payload + 6 MiB remaining = 78 MiB):
+        // Tight cgroup (64 MiB headroom + 8 MiB payload + 23 B unmapped comp_buf + 6 MiB remaining):
         // compute_extraction_zstd_max_window clamps window to (6 MiB - 4 MiB)/2 = 1 MiB.
         let tight = CgroupLimits {
             version: 2,
-            memory_limit: Some(78 * 1024 * 1024),
+            memory_limit: Some(78 * 1024 * 1024 + junk.len() as i64),
             memory_high: None,
-            effective_memory_limit: Some(78 * 1024 * 1024),
-            live_memfd_ceiling: Some(78 * 1024 * 1024),
+            effective_memory_limit: Some(78 * 1024 * 1024 + junk.len() as i64),
+            live_memfd_ceiling: Some(78 * 1024 * 1024 + junk.len() as i64),
             quota_us: 200_000,
             period_us: 100_000,
         };

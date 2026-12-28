@@ -29,6 +29,7 @@ type prewarmCommandOptions struct {
 	planOnly        bool
 	prune           bool
 	maxPayloadBytes string
+	supportsGC      func() bool
 }
 
 func newPrewarmCmd() *cobra.Command {
@@ -78,7 +79,7 @@ func (opts *prewarmCommandOptions) run(cmd *cobra.Command, args []string) error 
 	if cmd.Flags().Changed("level") && strings.TrimSpace(opts.targetLevel) == "" {
 		return errors.New("flag --level cannot be empty")
 	}
-	if cmd.Flags().Changed("cache-dir") && opts.cacheDir == "" {
+	if cmd.Flags().Changed("cache-dir") && strings.TrimSpace(opts.cacheDir) == "" {
 		return errors.New("flag --cache-dir cannot be empty")
 	}
 	admission, err := parsePrewarmLimit(opts.maxPayloadBytes, cmd.Flags().Changed("max-payload-bytes"))
@@ -151,6 +152,13 @@ func (opts *prewarmCommandOptions) runMaterialize(
 		pruneErr    error
 	)
 	if opts.prune {
+		supportsGC := opts.supportsGC
+		if supportsGC == nil {
+			supportsGC = cache.SupportsGC
+		}
+		if !supportsGC() {
+			return fmt.Errorf("prune: %w", cache.ErrUnsupportedPlatform)
+		}
 		dirFD, dirPath, err := format.ResolveCacheDirFD(opts.cacheDir)
 		if err != nil {
 			return fmt.Errorf("resolving cache directory: %w", err)
@@ -336,11 +344,8 @@ func printPrewarmPlan(out io.Writer, idx *format.Index, plan *pack.PrewarmPlan, 
 			TargetArch string `json:"target_arch"`
 			*pack.PrewarmPlan
 		}{"prewarm_plan", idx.AppName, idx.TargetOS, idx.TargetArch, plan}
-		if err := json.MarshalWrite(out, report, jsontext.WithIndent("  ")); err != nil {
-			return fmt.Errorf("encoding prewarm plan json: %w", err)
-		}
-		if _, err := fmt.Fprintln(out); err != nil {
-			return fmt.Errorf("writing prewarm plan: %w", err)
+		if err := writeCLIJSON(out, report, "prewarm plan"); err != nil {
+			return err
 		}
 	} else {
 		if err := printPrewarmPlanText(out, idx, plan); err != nil {

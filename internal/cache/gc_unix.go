@@ -21,7 +21,25 @@ var (
 	gcUserHomeDirFunc  = os.UserHomeDir
 	gcNowFunc          = time.Now
 	gcProbeMountExecFn = probeMountExec
+	gcAbsPathFunc      = filepath.Abs
+	gcFstatatFunc      = unix.Fstatat
 )
+
+// SupportsGC reports whether cache status inspection and garbage collection are supported on this platform.
+func SupportsGC() bool {
+	return true
+}
+
+func checkGCCacheDirNotRoot(cleanDir string) error {
+	absDir, err := gcAbsPathFunc(cleanDir)
+	if err != nil {
+		return fmt.Errorf("%w: unable to resolve cache directory %s: %w", format.ErrInsecureCacheDir, cleanDir, err)
+	}
+	if absDir == string(filepath.Separator) {
+		return fmt.Errorf("%w: cache directory cannot be filesystem root: %s", format.ErrInsecureCacheDir, cleanDir)
+	}
+	return nil
+}
 
 type managedRawEntry struct {
 	name string
@@ -47,7 +65,17 @@ func resolveExplicitCacheDirReadOnly(cleanDir string, rejectNoExec bool) (int, s
 func autoDiscoveryCacheCandidates() []string {
 	var raw []string
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
-		raw = append(raw, filepath.Join(xdg, "microfat"))
+		cand := filepath.Join(xdg, "microfat")
+		if !filepath.IsAbs(cand) {
+			if absCand, err := gcAbsPathFunc(cand); err == nil && filepath.Clean(absCand) != string(filepath.Separator) {
+				cand = absCand
+			} else {
+				cand = ""
+			}
+		}
+		if cand != "" {
+			raw = append(raw, cand)
+		}
 	} else if gcUserHomeDirFunc != nil {
 		if home, err := gcUserHomeDirFunc(); err == nil {
 			if trimmed := strings.TrimSpace(home); trimmed != "" && filepath.IsAbs(trimmed) {
@@ -76,10 +104,26 @@ func autoDiscoveryCacheCandidates() []string {
 
 func resolveCacheDirReadOnly(customDir string, rejectNoExec bool) (int, string, string, bool, error) {
 	if customDir != "" {
-		return resolveExplicitCacheDirReadOnly(filepath.Clean(customDir), rejectNoExec)
+		cleanDir := filepath.Clean(customDir)
+		if err := checkGCCacheDirNotRoot(cleanDir); err != nil {
+			return -1, "", "", false, err
+		}
+		return resolveExplicitCacheDirReadOnly(cleanDir, rejectNoExec)
 	}
 	if envDir := strings.TrimSpace(os.Getenv(format.EnvCacheDir)); envDir != "" {
-		return resolveExplicitCacheDirReadOnly(filepath.Clean(envDir), rejectNoExec)
+		cleanDir := filepath.Clean(envDir)
+		if err := checkGCCacheDirNotRoot(cleanDir); err != nil {
+			return -1, "", "", false, err
+		}
+		return resolveExplicitCacheDirReadOnly(cleanDir, rejectNoExec)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		cand := filepath.Join(xdg, "microfat")
+		if !filepath.IsAbs(cand) {
+			if err := checkGCCacheDirNotRoot(cand); err != nil {
+				return -1, "", "", false, err
+			}
+		}
 	}
 
 	candidates := autoDiscoveryCacheCandidates()
@@ -130,8 +174,8 @@ func resolveCacheDirReadOnly(customDir string, rejectNoExec bool) (int, string, 
 }
 
 func probeCacheDirReadOnly(cleanDir string) (int, string, error) {
-	if cleanDir == string(filepath.Separator) {
-		return -1, "", fmt.Errorf("%w: cache directory cannot be filesystem root: %s", format.ErrInsecureCacheDir, cleanDir)
+	if err := checkGCCacheDirNotRoot(cleanDir); err != nil {
+		return -1, "", err
 	}
 	fd, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -149,6 +193,17 @@ func probeCacheDirReadOnly(cleanDir string) (int, string, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		_ = CloseFD(fd)
 		return -1, "", fmt.Errorf("%w: cache path %s is not a directory", format.ErrInsecureCacheDir, cleanDir)
+	}
+
+	var parentSt unix.Stat_t
+	if parentErr := gcFstatatFunc(fd, "..", &parentSt, 0); parentErr != nil {
+		_ = CloseFD(fd)
+		return -1, "", fmt.Errorf("%w: unable to stat parent of cache directory %s: %w",
+			format.ErrInsecureCacheDir, cleanDir, parentErr)
+	}
+	if st.Dev == parentSt.Dev && st.Ino == parentSt.Ino {
+		_ = CloseFD(fd)
+		return -1, "", fmt.Errorf("%w: cache directory cannot be filesystem root: %s", format.ErrInsecureCacheDir, cleanDir)
 	}
 
 	euid := gcGeteuidFunc()
@@ -385,7 +440,7 @@ func statusAtFDWithMount(dirFD int, cleanDir, mountExec string) (*format.CacheSt
 			continue
 		}
 		entries = append(entries, entry)
-		totalBytes += entry.SizeBytes
+		totalBytes = addInt64Saturating(totalBytes, entry.SizeBytes)
 		switch entry.Validity {
 		case format.CacheValidityStaging:
 			stagingCount++
@@ -489,21 +544,21 @@ func gcAtFDValidated(
 	if opts.DryRun {
 		removed = append(removed, plan.planned...)
 		for _, item := range removed {
-			reclaimedBytes += item.SizeBytes
+			reclaimedBytes = addInt64Saturating(reclaimedBytes, item.SizeBytes)
 		}
 	} else {
 		for _, item := range plan.planned {
 			if unlinkErr := unlinkAtFunc(dirFD, item.Name, 0); unlinkErr != nil {
 				if isNotExistErr(unlinkErr) {
 					enoentCount++
-					enoentBytes += item.SizeBytes
+					enoentBytes = addInt64Saturating(enoentBytes, item.SizeBytes)
 					continue
 				}
 				partial := buildGCReport(cleanDir, opts, validated, plan, removed, reclaimedBytes, enoentCount, enoentBytes)
 				return partial, fmt.Errorf("unlinking cache entry %s: %w", item.Name, unlinkErr)
 			}
 			removed = append(removed, item)
-			reclaimedBytes += item.SizeBytes
+			reclaimedBytes = addInt64Saturating(reclaimedBytes, item.SizeBytes)
 		}
 	}
 
@@ -520,6 +575,8 @@ func buildGCReport(
 	enoentCount int,
 	enoentBytes int64,
 ) *format.CacheGCReport {
+	remainingBytes := max(plan.totalSafeBytes-reclaimedBytes, 0)
+	remainingBytes = max(remainingBytes-enoentBytes, 0)
 	return &format.CacheGCReport{
 		Event:              format.EventCacheGC,
 		TimestampUnixNano:  validated.now.UnixNano(),
@@ -532,7 +589,7 @@ func buildGCReport(
 		RemovedCount:       len(removed),
 		ReclaimedBytes:     reclaimedBytes,
 		RemainingCount:     plan.totalSafeCount - len(removed) - enoentCount,
-		RemainingBytes:     plan.totalSafeBytes - reclaimedBytes - enoentBytes,
+		RemainingBytes:     remainingBytes,
 		SkippedUnsafeCount: plan.skippedUnsafeCount,
 		SkippedOtherCount:  plan.skippedOtherCount,
 		Removed:            removed,
