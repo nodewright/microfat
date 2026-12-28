@@ -9,5 +9,8 @@ publish.workspace = true
 [dependencies]
 microfat-stub-core = { version = "=0.1.0", path = "../microfat-stub-core" }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [lints]
 workspace = true

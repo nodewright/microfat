@@ -73,23 +73,25 @@ const (
 	exeVariantNumericCnt       = 3
 	exeDeletedSuffix           = " (deleted)"
 
-	exeV3MinHeaderLen              = 21
-	exeV3DictHdrLen                = 48
-	exeV3BlockWireSize             = 49
-	exeV3MaxBlocks                 = 65536
-	exeV3MaxVariants               = 32
-	exeV3MaxExtents                = 65536
-	exeV3MaxBlockRawSize     int64 = 4 * 1024 * 1024
-	exeV3FlagHasDict         byte  = 0x01
-	exeV3VariantFlagFiltered byte  = 0x01
-	exeV3ExtentFlagFiltered  byte  = 0x01
-	exeV3CodecNone           byte  = 0
-	exeV3CodecLZ4            byte  = 2
-	exeV3MachineNone               = 0
-	exeV3MachineX86_64             = 62
-	exeV3MachineAArch64            = 183
-	exeV3ExecRangeLen              = 16
-	exeV3MinExtentLen              = 17
+	exeV3MinHeaderLen                  = 21
+	exeV3DictHdrLen                    = 48
+	exeV3BlockWireSize                 = 49
+	exeV3MaxBlocks                     = 65536
+	exeV3MaxVariants                   = 32
+	exeV3MaxExtents                    = 65536
+	exeV3MaxBlockRawSize         int64 = 4 * 1024 * 1024
+	exeV3FlagHasDict             byte  = 0x01
+	exeV3VariantFlagFiltered     byte  = 0x01
+	exeV3VariantFlagHasFsVerity  byte  = 0x02
+	exeV3VariantFlagsAllowedMask       = exeV3VariantFlagFiltered | exeV3VariantFlagHasFsVerity
+	exeV3ExtentFlagFiltered      byte  = 0x01
+	exeV3CodecNone               byte  = 0
+	exeV3CodecLZ4                byte  = 2
+	exeV3MachineNone                   = 0
+	exeV3MachineX86_64                 = 62
+	exeV3MachineAArch64                = 183
+	exeV3ExecRangeLen                  = 16
+	exeV3MinExtentLen                  = 17
 )
 
 type resolverDeps struct {
@@ -755,7 +757,7 @@ func parseV3Variants(data []byte, pos int, machine uint16, blockRawSizes []uint3
 		}
 		vFlags := data[pos]
 		pos++
-		if (vFlags &^ exeV3VariantFlagFiltered) != 0 {
+		if (vFlags &^ exeV3VariantFlagsAllowedMask) != 0 {
 			return nil, 0, fmt.Errorf("%w: nonzero reserved v3 variant flags 0x%02x", ErrInvalidContainer, vFlags)
 		}
 		if len(data)-pos < exeUint64FieldSize+digestBytes {
@@ -768,6 +770,12 @@ func parseV3Variants(data []byte, pos int, machine uint16, blockRawSizes []uint3
 		}
 		origSHA := data[pos : pos+digestBytes]
 		pos += digestBytes
+		if (vFlags & exeV3VariantFlagHasFsVerity) != 0 {
+			if len(data)-pos < digestBytes {
+				return nil, 0, fmt.Errorf("%w: truncated v3 variant fs-verity digest", ErrInvalidContainer)
+			}
+			pos += digestBytes
+		}
 
 		pos, err = parseV3VariantExecRanges(data, pos, uncompSize)
 		if err != nil {
