@@ -10,7 +10,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testDateLine = "- **Date**: 2026-11-27"
+const (
+	testDateLine    = "- **Date**: 2026-11-27"
+	testTableSep5   = "| :--- | :--- | :--- | :--- | :--- |"
+	testPkgMain     = "package main"
+	testCLIHeader   = "# CLI"
+	testCLIDetect   = "### `microfat detect`"
+	testCLIPrewarm  = "### `microfat prewarm <binary>`"
+	testRetCmd      = "\treturn cmd"
+	testSpecADRs    = "- **Related ADRs**: ADR-0012"
+	testSpecVerBy   = "- **Verified By**: Tests"
+	testSpecScope   = "## Scope"
+	testSpecNormReq = "## Normative Requirements"
+	testEnvExecMode = "`MICROFAT_EXEC_MODE`"
+)
 
 func writeFixtureFile(t *testing.T, root, rel, content string) {
 	t.Helper()
@@ -60,18 +73,25 @@ func seedMinimalValidRepo(t *testing.T) string {
 		"## Rollback",
 	}, "\n"))
 	writeFixtureFile(t, root, "docs/specs/TEMPLATE.md", "# SPEC-NNNN\n")
-	writeFixtureFile(t, root, "docs/specs/README.md", "# SPECs\n\n- [SPEC-0001](SPEC-0001-format-v2.md)\n")
+	writeFixtureFile(t, root, "docs/specs/README.md", strings.Join([]string{
+		"# SPECs",
+		"",
+		"| Spec | Title | Status | Date | Related ADRs |",
+		testTableSep5,
+		"| [SPEC-0001](SPEC-0001-format-v2.md) | Format v2 | Normative | 2026-11-27 | [ADR-0012](../adr/ADR-0012-governance.md) |",
+	}, "\n"))
 	writeFixtureFile(t, root, "docs/specs/SPEC-0001-format-v2.md", strings.Join([]string{
-		"# SPEC-0001",
+		"# SPEC-0001: Format v2",
 		"- **Spec ID**: SPEC-0001",
 		"- **Status**: Normative",
 		testDateLine,
-		"- **Related ADRs**: ADR-0012",
-		"- **Verified By**: Tests",
-		"## Scope",
-		"## Normative Requirements",
+		testSpecADRs,
+		testSpecVerBy,
+		testSpecScope,
+		testSpecNormReq,
 		"- `REQ-0001-01`: Trailer MUST be 56 bytes.",
-		"- `LAW-0001-01`: Bounds cannot overflow.",
+		"- `LAW-CGROUP-01`: Bounds cannot overflow.",
+		"- `LAW-DIAG-01`: Non-formal diagnostic law exempted from ledger.",
 		"## Traceability Matrix",
 	}, "\n"))
 	writeFixtureFile(t, root, "docs/verification/README.md", strings.Join([]string{
@@ -289,10 +309,10 @@ func TestADRAndSPECAndLedgerValidation(t *testing.T) {
 					"- **Spec ID**: SPEC-0001",
 					"- **Status**: Draft",
 					testDateLine,
-					"- **Related ADRs**: ADR-0012",
-					"- **Verified By**: Tests",
-					"## Scope",
-					"## Normative Requirements",
+					testSpecADRs,
+					testSpecVerBy,
+					testSpecScope,
+					testSpecNormReq,
 					"- `REQ-0001-01`: dup",
 					"## Traceability",
 				}, "\n"))
@@ -561,18 +581,18 @@ func TestDocGateEdgeCasesAndErrors(t *testing.T) {
 	t.Run("cache_subcommands_documented_pass", func(t *testing.T) {
 		t.Parallel()
 		root := seedMinimalValidRepo(t)
-		writeFixtureFile(t, root, "cmd/microfat/cache.go", "package main\nvar c = &cobra.Command{Use: \"cache\"}\n")
+		writeFixtureFile(t, root, "cmd/microfat/cache.go", testPkgMain+"\nvar c = &cobra.Command{Use: \"cache\"}\n")
 		writeFixtureFile(t, root, "cmd/microfat/cache_subcommands.go", strings.Join([]string{
-			"package main",
+			testPkgMain,
 			`var s = &cobra.Command{Use: "status"}`,
 			`var g = &cobra.Command{Use: "gc"}`,
 		}, "\n"))
 		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
-			"# CLI",
+			testCLIHeader,
 			"",
-			"### `microfat detect`",
+			testCLIDetect,
 			"",
-			"### `microfat prewarm <binary>`",
+			testCLIPrewarm,
 			"",
 			"## `cache`",
 			"",
@@ -580,10 +600,524 @@ func TestDocGateEdgeCasesAndErrors(t *testing.T) {
 			"",
 			"### `microfat cache gc`",
 			"",
-			"`MICROFAT_EXEC_MODE`",
+			testEnvExecMode,
 		}, "\n"))
 		report, err := Check(root)
 		require.NoError(t, err)
 		assert.True(t, report.OK(), report.Format())
+	})
+}
+
+func TestExpandedCLIFlagsMetaEnvAndFormatV3Drift(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multiline_hidden_command_and_benchmark_subcommands", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "cmd/microfat/main.go", strings.Join([]string{
+			testPkgMain,
+			`import "github.com/spf13/cobra"`,
+			"func newRootCmd() *cobra.Command {",
+			"\tcmd := &cobra.Command{Use: \"microfat\"}",
+			"\tcmd.AddCommand(newDetectCmd(), newBenchmarkCmd())",
+			testRetCmd,
+			"}",
+			"func newDetectCmd() *cobra.Command {",
+			"\tvar jsonOut bool",
+			"\tcmd := &cobra.Command{Use: \"detect\"}",
+			"\tcmd.Flags().BoolVar(&jsonOut, \"json\", false, \"JSON\")",
+			testRetCmd,
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, "cmd/microfat/benchmark.go", strings.Join([]string{
+			testPkgMain,
+			`import "github.com/spf13/cobra"`,
+			"func newBenchmarkCmd() *cobra.Command {",
+			"\tcmd := &cobra.Command{Use: \"benchmark\"}",
+			"\taddExperimentCommands(cmd)",
+			testRetCmd,
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, "cmd/microfat/benchmark_experiment.go", strings.Join([]string{
+			testPkgMain,
+			`import "github.com/spf13/cobra"`,
+			"func addExperimentCommands(parent *cobra.Command) {",
+			"\tparent.AddCommand(newExperimentRunCmd())",
+			"\tparent.AddCommand(&cobra.Command{",
+			"\t\tUse:    \"observe <cfg>\",",
+			"\t\tHidden: true,",
+			"\t})",
+			"}",
+			"func newExperimentRunCmd() *cobra.Command {",
+			"\tvar cfg string",
+			"\tcmd := &cobra.Command{Use: \"run\"}",
+			"\tcmd.Flags().StringVarP(&cfg, \"config\", \"c\", \"\", \"config\")",
+			testRetCmd,
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			"#### Flags",
+			"| Flag | Shorthand | Type | Default | Description |",
+			testTableSep5,
+			"| `--json` | *(none)* | `bool` | `false` | JSON |",
+			testCLIPrewarm,
+			"### `microfat benchmark`",
+			"#### Paired server experiments",
+			"`microfat benchmark run --config -c`",
+			testEnvExecMode,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, report.OK(), report.Format())
+
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			"#### Flags",
+			"| Flag | Shorthand | Type | Default | Description |",
+			testTableSep5,
+			"| `--json` | *(none)* | `bool` | `false` | JSON |",
+			"| `--extra` | *(none)* | `bool` | `false` | Extra |",
+			testCLIPrewarm,
+			"### `microfat benchmark`",
+			testEnvExecMode,
+		}, "\n"))
+		failReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(failReport.Findings, "drift-cli-command"), failReport.Format())
+		assert.True(t, hasRule(failReport.Findings, ruleDriftCLIFlag), failReport.Format())
+	})
+
+	t.Run("flag_shorthand_and_default_mismatch_detected", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "cmd/microfat/main.go", strings.Join([]string{
+			testPkgMain,
+			`import "github.com/spf13/cobra"`,
+			"func newRootCmd() *cobra.Command {",
+			"\tcmd := &cobra.Command{Use: \"microfat\"}",
+			"\tcmd.AddCommand(newDetectCmd())",
+			testRetCmd,
+			"}",
+			"func newDetectCmd() *cobra.Command {",
+			"\tvar out string",
+			"\tcmd := &cobra.Command{Use: \"detect\"}",
+			"\tcmd.Flags().StringVarP(&out, \"output\", \"o\", \"stdout\", \"out\")",
+			testRetCmd,
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			"#### Flags",
+			"| Flag | Shorthand | Type | Default | Description |",
+			testTableSep5,
+			"| `--output` | *(none)* | `string` | `\"wrong\"` | out |",
+			testCLIPrewarm,
+			testEnvExecMode,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(report.Findings, ruleDriftCLIFlag), report.Format())
+	})
+
+	t.Run("meta_commands_and_builder_pprof_fortio_env_drift", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "rust/crates/microfat-stub-full/src/lib.rs", strings.Join([]string{
+			`const FLAG_INFO: &[u8] = b"--microfat:info";`,
+			`const FLAG_NEW: &[u8] = b"--microfat:new-meta";`,
+			`#[cfg(test)]`,
+			`mod tests { const IGNORED: &[u8] = b"--microfat:test-only"; }`,
+		}, "\n"))
+		writeFixtureFile(t, root, "cmd/microfat/extra_env.go", strings.Join([]string{
+			testPkgMain,
+			`var _ = "MICROFAT_PPROF_PORT"`,
+			`var _ = "MICROFAT_BENCH_FORTIO"`,
+		}, "\n"))
+		writeFixtureFile(t, root, "internal/builder/exec.go", strings.Join([]string{
+			"package builder",
+			`var _ = "MICROFAT_BUILD_OUTPUT"`,
+		}, "\n"))
+		writeFixtureFile(t, root, "internal/other/ignored.go", strings.Join([]string{
+			"package other",
+			`var _ = "MICROFAT_BUILD_IGNORED_OUTSIDE_BUILDER"`,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(report.Findings, "drift-meta-command"), report.Format())
+		assert.True(t, hasRule(report.Findings, "drift-env-var"), report.Format())
+
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			testCLIPrewarm,
+			"`--microfat:info` `--microfat:new-meta`",
+			"`MICROFAT_EXEC_MODE` `MICROFAT_PPROF_PORT` `MICROFAT_BENCH_FORTIO` `MICROFAT_BUILD_OUTPUT`",
+		}, "\n"))
+		okReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, okReport.OK(), okReport.Format())
+	})
+
+	t.Run("format_v3_constants_parity_and_drift", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "docs/specs/README.md", strings.Join([]string{
+			"# SPECs",
+			"",
+			"| Spec | Title | Status | Date | Related ADRs |",
+			testTableSep5,
+			"| [SPEC-0001](SPEC-0001-format-v2.md) | Format v2 | Normative | 2026-11-27 | [ADR-0012](../adr/ADR-0012-governance.md) |",
+			"| [SPEC-0010](SPEC-0010-format-v3-container.md) | Format v3 | Normative | 2026-11-27 | [ADR-0012](../adr/ADR-0012-governance.md) |",
+		}, "\n"))
+		writeFixtureFile(t, root, "internal/format/v3_bounds.go", strings.Join([]string{
+			"package format",
+			"const (",
+			"\tFormatVersion3 = 3",
+			"\tV3MaxIndexSize int64 = 16 * 1024 * 1024",
+			"\tV3MaxPayloadSize int64 = 1024 * 1024 * 1024",
+			"\tV3MaxDictionarySize int64 = 1024 * 1024",
+			"\tV3MaxBlockRawSize int64 = 4 * 1024 * 1024",
+			"\tV3MaxBlocks int64 = 65536",
+			"\tV3MaxVariants int64 = 32",
+			"\tV3MaxExtentsPerVariant int64 = 65536",
+			"\tV3CodecNone uint8 = 0",
+			"\tV3CodecZstd uint8 = 1",
+			"\tV3CodecLZ4 uint8 = 2",
+			"\tV3MachineNone uint16 = 0",
+			"\tV3MachineX86_64 uint16 = 62",
+			"\tV3MachineAArch64 uint16 = 183",
+			")",
+		}, "\n"))
+		writeFixtureFile(t, root, "internal/format/v3.go", strings.Join([]string{
+			"package format",
+			"const (",
+			"\tIndexMagicV3 = \"\\x00\\xFAM3\"",
+			"\tV3FlagHasDict uint8 = 0x01",
+			"\tV3VariantFlagFiltered uint8 = 0x01",
+			"\tV3VariantFlagHasFsVerity uint8 = 0x02",
+			"\tV3VariantFlagsAllowedMask uint8 = V3VariantFlagFiltered | V3VariantFlagHasFsVerity",
+			"\tV3ExtentFlagFiltered uint8 = 0x01",
+			"\tV3BlockMetaWireSize = 49",
+			")",
+		}, "\n"))
+		writeFixtureFile(t, root, "rust/crates/microfat-stub-core/src/format_v3.rs", strings.Join([]string{
+			`pub const INDEX_MAGIC_V3: &[u8; 4] = b"\x00\xFAM3";`,
+			`pub const FORMAT_VERSION_3: u16 = 3;`,
+			`pub const V3_MAX_INDEX_SIZE: u64 = 16 * 1024 * 1024;`,
+			`pub const V3_MAX_DICTIONARY_SIZE: u64 = 1024 * 1024;`,
+			`pub const V3_MAX_BLOCK_RAW_SIZE: u64 = 4 * 1024 * 1024;`,
+			`pub const V3_MAX_PAYLOAD_SIZE: u64 = 1024 * 1024 * 1024;`,
+			`pub const V3_MAX_BLOCKS: u64 = 65_536;`,
+			`pub const V3_MAX_VARIANTS: usize = 32;`,
+			`pub const V3_MAX_EXTENTS_PER_VARIANT: u32 = 65_536;`,
+			`pub const V3_FLAG_HAS_DICT: u8 = 0x01;`,
+			`pub const V3_VARIANT_FLAG_FILTERED: u8 = 0x01;`,
+			`pub const V3_VARIANT_FLAG_FSVERITY: u8 = 0x02;`,
+			`pub const V3_VARIANT_FLAGS_ALLOWED_MASK: u8 = V3_VARIANT_FLAG_FILTERED | V3_VARIANT_FLAG_FSVERITY;`,
+			`pub const V3_EXTENT_FLAG_FILTERED: u8 = 0x01;`,
+			`pub const V3_MACHINE_NONE: u16 = 0;`,
+			`pub const V3_MACHINE_X86_64: u16 = 62;`,
+			`pub const V3_MACHINE_AARCH64: u16 = 183;`,
+			`pub const V3_BLOCK_META_WIRE_SIZE: usize = 49;`,
+			"pub enum V3BlockCodec {",
+			"    None = 0,",
+			"    Zstd = 1,",
+			"    Lz4 = 2,",
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, spec0010RelPath, strings.Join([]string{
+			"# SPEC-0010: Format v3",
+			"- **Spec ID**: SPEC-0010",
+			"- **Status**: Normative",
+			testDateLine,
+			testSpecADRs,
+			testSpecVerBy,
+			testSpecScope,
+			"- `IndexMagicV3 = \"\\x00\\xFAM3\"`, `FormatVersion3 = 3`",
+			"- `V3MaxIndexSize = 16 MiB`, `V3MaxDictionarySize = 1 MiB`",
+			"- `V3MaxBlockRawSize = 4 MiB`, `V3MaxPayloadSize = 1 GiB`",
+			"- `V3MaxBlocks = 65536`, `V3MaxVariants = 32`, `V3MaxExtentsPerVariant = 65536`",
+			"- `0 = none`, `1 = zstd`, `2 = lz4`",
+			"- `V3FlagHasDict = 0x01`, `V3VariantFlagFiltered = 0x01`, `V3VariantFlagHasFsVerity = 0x02`, " +
+				"`V3VariantFlagsAllowedMask = 0x03`",
+			"- `V3ExtentFlagFiltered = 0x01`, `0=EM_NONE`, `62=EM_X86_64`, `183=EM_AARCH64`",
+			testSpecNormReq,
+			"- `REQ-0010-01`: Trailer.",
+			"## Traceability Matrix",
+		}, "\n"))
+
+		okReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, okReport.OK(), okReport.Format())
+
+		writeFixtureFile(t, root, "rust/crates/microfat-stub-core/src/format_v3.rs",
+			`pub const INDEX_MAGIC_V3: &[u8; 4] = b"\x00\xBAD3";`+"\npub const FORMAT_VERSION_3: u16 = 99;\n")
+		writeFixtureFile(t, root, spec0010RelPath, strings.Join([]string{
+			"# SPEC-0010: Format v3",
+			"- **Spec ID**: SPEC-0010",
+			"- **Status**: Normative",
+			testDateLine,
+			testSpecADRs,
+			testSpecVerBy,
+			testSpecScope,
+			"- `IndexMagicV3 = \"\\x00\\xFAM3\"`, `FormatVersion3 = 99`",
+			testSpecNormReq,
+			"- `REQ-0010-01`: Trailer.",
+			"## Traceability Matrix",
+		}, "\n"))
+		badReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(badReport.Findings, "drift-rust-format"), badReport.Format())
+		assert.True(t, hasRule(badReport.Findings, ruleDriftFmtDoc), badReport.Format())
+	})
+}
+
+func TestGovernanceSymmetryWorkflowsAndSpecTableParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("all_workflows_checked_for_ledger_steps", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, ".github/workflows/benchmarks.yml", "jobs:\n  bench:\n    steps:\n      - id: bench-proof\n")
+		writeFixtureFile(t, root, "docs/verification/README.md", strings.Join([]string{
+			"# Verification Ledger",
+			"",
+			"| `LAW-CGROUP-01` | [memory.go](../../internal/cgroup/memory.go) | `GOBRA_LINUX_AMD64` | " +
+				"`task verify-cgroup-memory` | `ci.yml:cgroup-memory-proof`, `benchmarks.yml:bench-proof` | Scope |",
+		}, "\n"))
+
+		okReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, okReport.OK(), okReport.Format())
+
+		writeFixtureFile(t, root, "docs/verification/README.md", strings.Join([]string{
+			"# Verification Ledger",
+			"",
+			"| `LAW-CGROUP-01` | [memory.go](../../internal/cgroup/memory.go) | `GOBRA_LINUX_AMD64` | " +
+				"`task verify-cgroup-memory` | `benchmarks.yml:missing-step`, `unknown.yml:step` | Scope |",
+		}, "\n"))
+		badReport, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(badReport.Findings, "ledger-unknown-ci-step"), badReport.Format())
+	})
+
+	t.Run("formal_law_symmetry_both_directions", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "docs/specs/SPEC-0001-format-v2.md", strings.Join([]string{
+			"# SPEC-0001: Format v2",
+			"- **Spec ID**: SPEC-0001",
+			"- **Status**: Normative",
+			testDateLine,
+			testSpecADRs,
+			testSpecVerBy,
+			testSpecScope,
+			testSpecNormReq,
+			"- `REQ-0001-01`: Trailer MUST be 56 bytes.",
+			"- `LAW-CGROUP-01`: Bounds.",
+			"- `LAW-VERUS-10`: Missing from ledger.",
+			"- `LAW-SUPPLY-01`: Non-formal law exempted.",
+			"## Traceability Matrix",
+		}, "\n"))
+
+		specMissingLedger, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(specMissingLedger.Findings, "spec-ledger-symmetry"), specMissingLedger.Format())
+
+		root2 := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root2, "docs/verification/README.md", strings.Join([]string{
+			"# Verification Ledger",
+			"",
+			"| `LAW-CGROUP-01` | [memory.go](../../internal/cgroup/memory.go) | `GOBRA_LINUX_AMD64` | " +
+				"`task verify-cgroup-memory` | `ci.yml:cgroup-memory-proof` | Scope |",
+			"| `LAW-VERUS-99` | [memory.go](../../internal/cgroup/memory.go) | `GOBRA_LINUX_AMD64` | " +
+				"`task verify-cgroup-memory` | `ci.yml:cgroup-memory-proof` | Scope |",
+		}, "\n"))
+		ledgerMissingSpec, err := Check(root2)
+		require.NoError(t, err)
+		assert.True(t, hasRule(ledgerMissingSpec.Findings, "ledger-spec-symmetry"), ledgerMissingSpec.Format())
+	})
+
+	t.Run("spec_index_table_date_and_adr_parity", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "docs/specs/README.md", strings.Join([]string{
+			"# SPECs",
+			"",
+			"| Spec | Title | Status | Date | Related ADRs |",
+			testTableSep5,
+			"| [SPEC-0001](SPEC-0001-format-v2.md) | Stale Title | Draft | 2026-01-01 | " +
+				"[ADR-0001](../design/adr-0001-formal-verification-and-v3-lab.md) |",
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(report.Findings, ruleSpecIndexParity), report.Format())
+	})
+}
+
+func TestSiteContentFrontmatterRedirectAndPortalRoutes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid_yaml_toml_frontmatter_redirect_and_mounted_portal_routes", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "site/hugo.toml", strings.Join([]string{
+			`baseURL = "https://example.com/"`,
+			`[module]`,
+			`  [[module.mounts]]`,
+			`    source = "../docs/architecture.md"`,
+			`    target = "content/concepts/architecture.md"`,
+			`  [[module.mounts]]`,
+			`    source = "../docs/adr"`,
+			`    target = "content/assurance/adr"`,
+			`    files = ["! README.md", "! TEMPLATE.md", "*.md"]`,
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/concepts/_index.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			`title: "Concepts"`,
+			frontmatterYAMLDelim,
+			"",
+			"See [Arch](architecture/#arch) and [ADR-0012](/assurance/adr/adr-0012-governance/#context).",
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/docs/architecture.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			"layout: redirect",
+			"redirect_to: /concepts/architecture/#arch",
+			frontmatterYAMLDelim,
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/toml-redirect.md", strings.Join([]string{
+			frontmatterTOMLDelim,
+			`redirect_to = "/assurance/adr/adr-0012-governance/"`,
+			frontmatterTOMLDelim,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, report.OK(), report.Format())
+	})
+
+	t.Run("broken_redirect_and_broken_portal_anchor_detected", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "site/hugo.toml", strings.Join([]string{
+			`[module]`,
+			`  [[module.mounts]]`,
+			`    source = "../docs/architecture.md"`,
+			`    target = "content/concepts/architecture.md"`,
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/bad-redirect.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			"redirect_to: /does-not-exist/",
+			frontmatterYAMLDelim,
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/bad-anchor.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			`title: "Bad"`,
+			frontmatterYAMLDelim,
+			"[Broken](/concepts/architecture/#missing-heading)",
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/relative-redirect.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			"redirect_to: relative-path/",
+			frontmatterYAMLDelim,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(report.Findings, "broken-link"), report.Format())
+		assert.True(t, hasRule(report.Findings, "broken-anchor"), report.Format())
+	})
+
+	t.Run("multiline_hugo_files_root_index_and_duration_helpers", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "site/hugo.toml", strings.Join([]string{
+			`[module]`,
+			`  [[module.mounts]]`,
+			`    source = "../docs/adr"`,
+			`    target = "content/assurance/adr"`,
+			`    files = [`,
+			`      "! README.md",`,
+			`      "*.md", # trailing comment`,
+			`    ]`,
+		}, "\n"))
+		writeFixtureFile(t, root, "site/content/_index.md", strings.Join([]string{
+			frontmatterYAMLDelim,
+			`title: "Home"`,
+			frontmatterYAMLDelim,
+			"[Home](/) [ADR](/assurance/adr/adr-0012-governance/) [Relative](assurance/adr/adr-0012-governance/)",
+		}, "\n"))
+		writeFixtureFile(t, root, "cmd/microfat/benchmark_experiment.go", strings.Join([]string{
+			testPkgMain,
+			`import (`,
+			"\t\"time\"",
+			"\t\"github.com/spf13/cobra\"",
+			`)`,
+			`const baseDur = 500 * time.Millisecond`,
+			`const maskVal = 3 - 1 | 4`,
+			"func newRunCmd() *cobra.Command {",
+			"\tvar w, z, n time.Duration",
+			"\tvar m int",
+			"\tcmd := &cobra.Command{Use: \"run\"}",
+			"\tcmd.Flags().DurationVar(&w, \"warmup\", baseDur, \"warmup\")",
+			"\tcmd.Flags().DurationVar(&z, \"zero\", 0, \"zero\")",
+			"\tcmd.Flags().DurationVar(&n, \"nano\", 100, \"nano\")",
+			"\tcmd.Flags().IntVar(&m, \"mask\", maskVal, \"mask\")",
+			testRetCmd,
+			"}",
+		}, "\n"))
+		writeFixtureFile(t, root, "docs/cli-reference.md", strings.Join([]string{
+			testCLIHeader,
+			testCLIDetect,
+			testCLIPrewarm,
+			"### `microfat benchmark`",
+			"`microfat benchmark run --warmup --zero --nano --mask`",
+			testEnvExecMode,
+		}, "\n"))
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, report.OK(), report.Format())
+
+		const testNanoSample = 100
+		const testKiBVal = 16
+		assert.Equal(t, "0s", formatDurationNS(0))
+		assert.Equal(t, "500ms", formatDurationNS(500*nsPerMS))
+		assert.Equal(t, "100ns", formatDurationNS(testNanoSample))
+		assert.Equal(t, "", firstWord("   "))
+		assert.Equal(t, "/", normalizePortalRoute(" / "))
+		assert.True(t, hugoFilesMatch("sub/a.md", "a.md", nil))
+		assert.True(t, hugoFilesMatch("sub/a.md", "a.md", []string{"**"}))
+		assert.False(t, hugoFilesMatch("sub/a.md", "a.md", []string{"*.txt"}))
+		kibVal, kibOK := evalSpecNumericExpr("16 KiB")
+		assert.True(t, kibOK)
+		assert.Equal(t, testKiBVal*kibMultiplier, kibVal)
+		_, _, _, fmShort := parseFrontmatter([]string{frontmatterYAMLDelim})
+		assert.False(t, fmShort)
+		_, hasRedirSkip := validatePortalRedirect(root, nil, &hugoPortal{}, &parsedMarkdown{redirectTo: "https://example.com"})
+		assert.False(t, hasRedirSkip)
+		relRoute, okRel := resolveRelativePortalRoute("site/content/a.md", "../sub")
+		assert.True(t, okRel)
+		assert.Equal(t, "/sub", relRoute)
+	})
+
+	t.Run("v3_parse_error_and_unclosed_frontmatter", func(t *testing.T) {
+		t.Parallel()
+		root := seedMinimalValidRepo(t)
+		writeFixtureFile(t, root, "internal/format/v3.go", "package format\n")
+		writeFixtureFile(t, root, "internal/format/v3_bounds.go", "package format\n")
+		writeFixtureFile(t, root, "site/content/unclosed.md", "---\n# Heading After Unclosed\n[ok](#heading-after-unclosed)\n")
+
+		report, err := Check(root)
+		require.NoError(t, err)
+		assert.True(t, hasRule(report.Findings, "drift-format-parse"), report.Format())
 	})
 }

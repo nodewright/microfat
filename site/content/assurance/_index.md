@@ -9,7 +9,7 @@ sidebar:
 Formal verification proofs, Architecture Decision Records (ADRs), normative RFC-2119 specifications, compliance attestations, release notes, and historical research studies.
 
 - [Formal Verification Ledger](verification/) — CI-enforced proof obligations across **Gobra**, **Z3**, **Lean 4**, **Kani**, **Verus**, and **Miri**.
-- [Architecture Decision Records (ADRs)](adr/) — Recorded architectural decisions (`ADR-0002` through `ADR-0016`).
+- [Architecture Decision Records (ADRs)](adr/) — Recorded architectural decisions (`ADR-0002` through `ADR-0018`).
 - [Normative Specifications (SPECs)](specs/) — Testable RFC-2119 `REQ-*` and `LAW-*` specifications (`SPEC-0001` through `SPEC-0011`).
 - [Formal Design Proofs](design/) — `ADR-0001` formal verification & Format v3 lab, cgroup memory laws, and format bounds proofs.
 - [Release Notes](releases/) — Release history, verified artifacts, and checksums (`v0.2.3` through `v0.6.0`).

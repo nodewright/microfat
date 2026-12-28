@@ -97,10 +97,10 @@ an RSS cap. Missing profile metadata does not imply a default was applied.
 
 `Configured.GOMEMLIMIT`, `.GOMAXPROCS` and `.GOGC` copy those exact environment
 keys. The remaining fields copy `MICROFAT_CPU_POLICY`, `MICROFAT_GC_PROFILE`,
-`MICROFAT_EXEC_MODE`, `MICROFAT_AUTOTUNE`, `MICROFAT_DRY_RUN`,
+`MICROFAT_EXEC_MODE`, `MICROFAT_EXPORT_META`, `MICROFAT_AUTOTUNE`, `MICROFAT_DRY_RUN`,
 `MICROFAT_MEM_RATIO` and `MICROFAT_LIVE_HEAP_ESTIMATE` into `CPUPolicy`,
-`GCProfile`, `ExecMode`, `Autotune`, `DryRun`, `MemoryRatio` and
-`LiveHeapEstimate`, respectively. All are opaque strings, with
+`GCProfile`, `ExecMode`, `ExportMeta` (`export_meta`), `Autotune`, `DryRun`,
+`MemoryRatio` and `LiveHeapEstimate`, respectively. All are opaque strings, with
 no parsing, validation or default resolution. A supplied live-heap estimate is not
 a measured heap. This reader does not recompute recommendations; doctor owns
 diagnostic tuning previews.
@@ -162,9 +162,10 @@ Operators can also suppress launcher telemetry emission at dispatch time by sett
 
 Rust binaries packaged inside `microfat` containers see `/memfd:<name> (deleted)` or the
 cache file path from `std::env::current_exe()` rather than the outer fat executable. The
-zero-external-dependency `#![forbid(unsafe_code)]` workspace crate at
-[`rust/crates/microfat-runtimeinfo`](../rust/crates/microfat-runtimeinfo/src/lib.rs) mirrors
-Go `runtimeinfo`:
+workspace crate at [`rust/crates/microfat-runtimeinfo`](../rust/crates/microfat-runtimeinfo/src/lib.rs)
+uses `libc::sysconf(libc::_SC_PAGESIZE)` on Unix under `#[deny(unsafe_op_in_unsafe_fn)]` and
+`#[cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]` (while delegating core policy
+and parsing to `#![forbid(unsafe_code)]` `microfat-stub-core`), mirroring Go `runtimeinfo`:
 
 - `read()` / `read_from(lookup)`: typed parsing of all `MICROFAT_*` launcher and configuration
   fields with `Status` (`present`, `missing`, `invalid`, `unsupported`).

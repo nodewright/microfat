@@ -161,12 +161,12 @@ Extracting `microfat_<version>_linux_<arch>.tar.gz` provides:
 
 2. **`microfat-stub-minimal` (Default Minimal Launcher Stub)**:
    - The default `#![no_std]` static-musl Rust launcher stitched to packaged fat executables (`--stub-profile=minimal`).
-   - Removes interactive meta-command handlers (`--microfat:*`) for a minimal ELF footprint (~217–225 KiB) while retaining container resource auto-tuning, environment controls (`MICROFAT_FORCE_LEVEL`, `MICROFAT_EXEC_MODE`, `MICROFAT_GC_PROFILE`), and cache-first/sealed `memfd` dispatch.
+   - Removes interactive meta-command handlers (`--microfat:*`) for a minimal ELF footprint (~219–232 KiB: `237,664 B` `amd64` / `224,480 B` `arm64` in `v0.6.0`) while retaining container resource auto-tuning, environment controls (`MICROFAT_FORCE_LEVEL`, `MICROFAT_EXEC_MODE`, `MICROFAT_GC_PROFILE`), and cache-first/sealed `memfd` dispatch.
    - See the [dispatch contract](architecture.md#7-cache-first-auto-dispatch--descriptor-bound-execution).
 
 3. **`microfat-stub` (Full Launcher Stub)**:
    - An opt-in `#![no_std]` static-musl Rust launcher selected via `--stub-profile=full` (or `--stub /path/to/microfat-stub`).
-   - Retains all runtime dispatch, cgroup auto-tuning, and Format v2 + v3 verification guarantees while adding interactive `--microfat:*` meta-commands (`--microfat:info`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:optimize-to`, `--microfat:specialize`).
+   - Retains all runtime dispatch, cgroup auto-tuning, and Format v2 + v3 verification guarantees (~300–324 KiB: `331,760 B` `amd64` / `307,560 B` `arm64` in `v0.6.0`) while adding interactive `--microfat:*` meta-commands (`--microfat:info`, `--microfat:verify`, `--microfat:prewarm`, `--microfat:trim`, `--microfat:optimize`, `--microfat:optimize-to`, `--microfat:specialize`).
 
 ---
 

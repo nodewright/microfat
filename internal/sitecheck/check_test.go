@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -1202,4 +1203,121 @@ func TestCheckExplorerAndBenchmarkCatalog(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestHugoContentMountsBidirectionalMappings(t *testing.T) {
+	t.Parallel()
+
+	repoRoot := filepath.Join("..", "..")
+	hugoBytes, err := os.ReadFile(filepath.Join(repoRoot, "site", "hugo.toml"))
+	require.NoError(t, err)
+	repoPathBytes, err := os.ReadFile(filepath.Join(repoRoot, "site", "layouts", "_partials", "utils", "repo-path.html"))
+	require.NoError(t, err)
+	renderLinkBytes, err := os.ReadFile(filepath.Join(repoRoot, "site", "layouts", "_markup", "render-link.html"))
+	require.NoError(t, err)
+
+	mounts := parseHugoContentMarkdownMounts(string(hugoBytes))
+	require.NotEmpty(t, mounts, "expected [[module.mounts]] targeting content/*.md in site/hugo.toml")
+
+	repoPathMap := parseHugoTemplateDict(t, string(repoPathBytes), "$exact := dict")
+	renderLinkMap := parseHugoTemplateDict(t, string(renderLinkBytes), "$repoToPortal := dict")
+
+	assurancePrefixDirs := []string{"adr", "specs", "design", "releases", "research"}
+	for _, m := range mounts {
+		repoRel := strings.TrimPrefix(m.source, "../")
+		virtualRel := strings.TrimPrefix(m.target, "content/")
+
+		wantPortal := "/" + strings.TrimSuffix(virtualRel, ".md")
+		if strings.HasSuffix(virtualRel, "/_index.md") {
+			wantPortal = "/" + strings.TrimSuffix(virtualRel, "/_index.md")
+		}
+		gotPortal, hasRenderLink := renderLinkMap[repoRel]
+		assert.True(t, hasRenderLink, "render-link.html missing mapping for mounted source %q", repoRel)
+		if hasRenderLink {
+			assert.Equal(t, wantPortal, gotPortal, "render-link.html portal route mismatch for %q", repoRel)
+		}
+
+		if gotRepo, hasExact := repoPathMap[virtualRel]; hasExact {
+			assert.Equal(t, repoRel, gotRepo, "repo-path.html mismatch for %q", virtualRel)
+			continue
+		}
+
+		coveredByPrefix := false
+		if !strings.HasSuffix(virtualRel, "/_index.md") {
+			for _, sub := range assurancePrefixDirs {
+				prefix := "assurance/" + sub + "/"
+				if strings.HasPrefix(virtualRel, prefix) {
+					expectedRepo := "docs/" + sub + "/" + strings.TrimPrefix(virtualRel, prefix)
+					assert.Equal(t, expectedRepo, repoRel, "repo-path.html prefix fallback mismatch for %q", virtualRel)
+					coveredByPrefix = true
+					break
+				}
+			}
+		}
+		assert.True(t, coveredByPrefix, "repo-path.html missing mapping for mounted target %q", virtualRel)
+	}
+}
+
+type hugoMount struct {
+	source string
+	target string
+}
+
+func parseHugoContentMarkdownMounts(tomlText string) []hugoMount {
+	var (
+		mounts  []hugoMount
+		inMount bool
+		cur     hugoMount
+	)
+	flush := func() {
+		if inMount && strings.HasPrefix(cur.source, "../") &&
+			strings.HasPrefix(cur.target, "content/") && strings.HasSuffix(cur.target, ".md") {
+			mounts = append(mounts, cur)
+		}
+	}
+
+	kvRe := regexp.MustCompile(`^(source|target)\s*=\s*"([^"]+)"`)
+	for _, rawLine := range strings.Split(tomlText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			flush()
+			cur = hugoMount{}
+			inMount = line == "[[module.mounts]]"
+			continue
+		}
+		if !inMount {
+			continue
+		}
+		if m := kvRe.FindStringSubmatch(line); len(m) == 3 {
+			switch m[1] {
+			case "source":
+				cur.source = m[2]
+			case "target":
+				cur.target = m[2]
+			}
+		}
+	}
+	flush()
+	return mounts
+}
+
+func parseHugoTemplateDict(t *testing.T, tmpl, marker string) map[string]string {
+	t.Helper()
+	_, after, ok := strings.Cut(tmpl, marker)
+	require.True(t, ok, "template missing dict marker %q", marker)
+	block, _, ok := strings.Cut(after, "-}}")
+	require.True(t, ok, "template dict %q missing closing delimiter", marker)
+
+	pairRe := regexp.MustCompile(`"([^"]+)"\s+"([^"]+)"`)
+	matches := pairRe.FindAllStringSubmatch(block, -1)
+	require.NotEmpty(t, matches, "template dict %q parsed zero entries", marker)
+
+	out := make(map[string]string, len(matches))
+	for _, m := range matches {
+		out[m[1]] = m[2]
+	}
+	return out
 }
