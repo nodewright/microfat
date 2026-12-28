@@ -31,6 +31,7 @@ use crate::extract::{
     hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_decompress_context,
     try_load_verified_dict, verify_variant_integrity,
 };
+use crate::fsverity::FsVerityHasher;
 use crate::io::{
     getenv_bytes, online_cpu_count, pread_exact, pwrite_all_fd, ByteCow, MappedFile,
     MappedWritableFile,
@@ -93,6 +94,10 @@ pub fn verify_v3_variant_integrity(
     let mut comp_buf: Vec<u8> = Vec::new();
     let mut zstd_ctx: Option<ZstdDecompressContext> = None;
     let mut orig_hasher = FastSha256::new();
+    let mut verity_hasher = index
+        .selected
+        .fsverity_sha256
+        .map(|_| FsVerityHasher::new());
     let mut emitted = 0u64;
 
     for ext_res in index.selected.extents(index.header.machine) {
@@ -121,6 +126,9 @@ pub fn verify_v3_variant_integrity(
             )?;
         }
         orig_hasher.update(&raw_buf[..raw_len]);
+        if let Some(vh) = verity_hasher.as_mut() {
+            vh.update(&raw_buf[..raw_len]);
+        }
         emitted = emitted
             .checked_add(raw_len as u64)
             .ok_or("Format v3 payload size overflow")?;
@@ -131,6 +139,11 @@ pub fn verify_v3_variant_integrity(
     }
     if orig_hasher.finalize() != index.selected.orig_sha256 {
         return Err("reconstructed Format v3 payload SHA-256 checksum mismatch");
+    }
+    if let (Some(expected_verity), Some(vh)) = (index.selected.fsverity_sha256, verity_hasher) {
+        if vh.finalize() != expected_verity {
+            return Err("reconstructed Format v3 payload fs-verity digest mismatch");
+        }
     }
     Ok(())
 }
@@ -2762,6 +2775,48 @@ mod tests {
             )
             .unwrap_err(),
             "zstd frame window exceeds maximum allowed size"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_v3_variant_integrity_checks_fsverity_sha256_on_unfiltered_payload() {
+        let dir = make_temp_dir("v3-verify-fsverity");
+        let built = build_synthetic_v3_container(V3_MACHINE_X86_64, false);
+        let (src_fd, mapped, mut validated) =
+            open_v3_test_archive(&dir, "verity.fat", &built, V3_MACHINE_X86_64, true);
+        let dict = load_verified_v3_dict(src_fd.as_raw_fd(), mapped.as_ref(), validated.dict);
+        let plan =
+            plan_v3_streaming_verification(None, src_fd.as_raw_fd(), mapped.as_ref(), &validated)
+                .expect("streaming plan");
+
+        let expected_verity = crate::fsverity::compute_fsverity_sha256(&built.orig);
+        validated.selected.fsverity_sha256 = Some(expected_verity);
+        verify_v3_variant_integrity(
+            src_fd.as_raw_fd(),
+            mapped.as_ref(),
+            &validated,
+            dict.as_ref().map(ByteCow::as_slice),
+            &plan,
+        )
+        .expect("matching fsverity_sha256 on unfiltered reconstructed payload must pass");
+
+        let mut corrupted = validated;
+        let mut bad_verity = expected_verity;
+        bad_verity[0] ^= 0xFF;
+        corrupted.selected.fsverity_sha256 = Some(bad_verity);
+        let err = verify_v3_variant_integrity(
+            src_fd.as_raw_fd(),
+            mapped.as_ref(),
+            &corrupted,
+            dict.as_ref().map(ByteCow::as_slice),
+            &plan,
+        )
+        .expect_err("corrupted fsverity_sha256 must fail closed even when orig_sha256 matches");
+        assert_eq!(
+            err,
+            "reconstructed Format v3 payload fs-verity digest mismatch"
         );
 
         let _ = fs::remove_dir_all(&dir);

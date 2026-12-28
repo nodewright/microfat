@@ -19,6 +19,11 @@ func IsFsVerityMissingOnFD(_ int) bool {
 	return false
 }
 
+// DirSupportsFsVerityEnable reports false on non-Linux platforms without kernel fs-verity.
+func DirSupportsFsVerityEnable(_ int) bool {
+	return false
+}
+
 func enableFsVerityBeforePublish(
 	_ int,
 	_, tmpPath string,

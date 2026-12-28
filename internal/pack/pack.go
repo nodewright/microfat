@@ -1115,11 +1115,38 @@ func prewarmVariantWithExtractor(
 	return prewarmVariantAtFD(dirFD, cleanDir, entry, extract)
 }
 
+type dirVerityProbeCache struct {
+	checked   bool
+	supported bool
+}
+
+func (p *dirVerityProbeCache) supportsEnable(dirFD int) bool {
+	if p == nil {
+		return cache.DirSupportsFsVerityEnable(dirFD)
+	}
+	if !p.checked {
+		p.supported = cache.DirSupportsFsVerityEnable(dirFD)
+		p.checked = true
+	}
+	return p.supported
+}
+
 func prewarmVariantAtFD(
 	dirFD int,
 	cleanDir string,
 	entry *format.VariantEntry,
 	extract func(io.Writer) error,
+) (cachedPath string, alreadyCached bool, duration time.Duration, err error) {
+	var verityProbe dirVerityProbeCache
+	return prewarmVariantAtFDWithProbe(dirFD, cleanDir, entry, extract, &verityProbe)
+}
+
+func prewarmVariantAtFDWithProbe(
+	dirFD int,
+	cleanDir string,
+	entry *format.VariantEntry,
+	extract func(io.Writer) error,
+	verityProbe *dirVerityProbeCache,
 ) (cachedPath string, alreadyCached bool, duration time.Duration, err error) {
 	cachedName := filepath.Clean(entry.SHA256)
 	cachedBinary := filepath.Join(cleanDir, cachedName)
@@ -1127,7 +1154,9 @@ func prewarmVariantAtFD(
 	if dirFD >= 0 {
 		vfd, openErr := cache.OpenAndValidateVariantAtFD(dirFD, cachedName, entry, false)
 		if openErr == nil {
-			needsUpgrade := entry.FsVeritySHA256 != "" && cache.IsFsVerityMissingOnFD(vfd)
+			needsUpgrade := entry.FsVeritySHA256 != "" &&
+				cache.IsFsVerityMissingOnFD(vfd) &&
+				verityProbe.supportsEnable(dirFD)
 			_ = cache.CloseFD(vfd)
 			if !needsUpgrade {
 				return cachedBinary, true, 0, nil
@@ -1273,6 +1302,7 @@ func prewarmSelectedAtFD(
 ) ([]format.PrewarmResult, error) {
 	results := make([]format.PrewarmResult, 0, len(selected))
 	seenDigests := make(map[verifyCacheDigestKey]string, len(selected))
+	var verityProbe dirVerityProbeCache
 	for _, entry := range selected {
 		key := verifyCacheDigestKey{
 			sha256:         entry.SHA256,
@@ -1289,7 +1319,7 @@ func prewarmSelectedAtFD(
 		}
 
 		extract := buildPrewarmExtractor(r, idx, entry, dictBytes)
-		path, alreadyCached, duration, pErr := prewarmVariantAtFD(dirFD, cleanDir, &entry, extract)
+		path, alreadyCached, duration, pErr := prewarmVariantAtFDWithProbe(dirFD, cleanDir, &entry, extract, &verityProbe)
 		if pErr != nil {
 			return results, fmt.Errorf("prewarming variant %s: %w", entry.Level, pErr)
 		}
