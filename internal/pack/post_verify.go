@@ -59,6 +59,33 @@ func verifyStagedArtifact(f *os.File) (*PostPackVerifyReport, error) {
 		Results:   results,
 		BuildInfo: buildInfo,
 	}
+	var goCount, rustCount int
+	for _, v := range buildInfo.Variants {
+		if v.RustDepsError != "" {
+			return report, fmt.Errorf("%w: variant %s has unreadable Rust dependency metadata: %s",
+				ErrPostPackVerificationFailed, EscapeMetadata(v.Level), EscapeMetadata(v.RustDepsError))
+		}
+		if v.FDOPackageError != "" {
+			return report, fmt.Errorf("%w: variant %s has unreadable FDO packaging metadata: %s",
+				ErrPostPackVerificationFailed, EscapeMetadata(v.Level), EscapeMetadata(v.FDOPackageError))
+		}
+		if v.HasBuildInfo {
+			goCount++
+		}
+		if v.HasRustDeps {
+			rustCount++
+		}
+	}
+	if len(buildInfo.Variants) > 1 {
+		if goCount > 0 && goCount < len(buildInfo.Variants) {
+			return report, fmt.Errorf("%w: asymmetric Go buildinfo across variants (%d of %d have buildinfo)",
+				ErrPostPackVerificationFailed, goCount, len(buildInfo.Variants))
+		}
+		if rustCount > 0 && rustCount < len(buildInfo.Variants) {
+			return report, fmt.Errorf("%w: asymmetric Rust dependency metadata across variants (%d of %d have .dep-v0)",
+				ErrPostPackVerificationFailed, rustCount, len(buildInfo.Variants))
+		}
+	}
 	if buildInfo.HasDrift {
 		return report, fmt.Errorf("%w: cross-variant dependency drift detected (%s)",
 			ErrPostPackVerificationFailed, formatPostVerifyDriftSummary(buildInfo.DependencyDrift))

@@ -278,6 +278,9 @@ func generateBinaryCycloneDXCatalogWithVersion(
 	default:
 		return nil, nil, fmt.Errorf("unsupported CycloneDX spec version %q", specVersion)
 	}
+	if meta.Created.IsZero() {
+		meta.Created = time.Now().UTC().Truncate(time.Second)
+	}
 	bom.SerialNumber = binarySerialUUID(artifact.BinarySHA256, meta)
 	bom.Metadata = buildBinaryMetadata(meta, root, firstParty, explicitSupplier)
 	topComponents := sortedBinaryComponents(modules)
@@ -609,9 +612,15 @@ func cargoCrateComponent(crate CrateDep) cdx.Component {
 		"microfat:crate_kind", crate.Kind,
 		"microfat:license_status", "not available in Rust binary provenance",
 	)
-	supplier := CargoCrateSupplier(crate.Name)
-	if crate.Source == "local" {
+	isCratesIO := crate.Source == "" || crate.Source == "crates.io"
+	var supplier *cdx.OrganizationalEntity
+	switch {
+	case isCratesIO:
+		supplier = CargoCrateSupplier(crate.Name)
+	case crate.Source == "local":
 		supplier = &cdx.OrganizationalEntity{Name: "local-workspace"}
+	default:
+		supplier = &cdx.OrganizationalEntity{Name: "cargo-source:" + crate.Source}
 	}
 	comp := cdx.Component{
 		BOMRef:     "crate-" + hex.EncodeToString(digest[:]),
@@ -621,7 +630,7 @@ func cargoCrateComponent(crate CrateDep) cdx.Component {
 		Supplier:   supplier,
 		Properties: &props,
 	}
-	if crate.Version != "" && crate.Source != "local" {
+	if crate.Version != "" && isCratesIO {
 		comp.PackageURL = "pkg:cargo/" + url.PathEscape(crate.Name) + "@" + url.PathEscape(crate.Version)
 	}
 	return comp

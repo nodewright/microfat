@@ -43,7 +43,9 @@ and Format v3 (--prune-redundant) containers inside a temporary directory and re
 deduplication, cold memfd / warm cache startup latency, and optional workload throughput.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := validateEvalFlags(cmd, startupRuns, benchRuns, timeout, benchCmd, baselineLevel); err != nil {
+			if err := validateEvalFlags(
+				cmd, startupRuns, benchRuns, timeout, benchCmd, baselineLevel, stubPath, stubProfile,
+			); err != nil {
 				return err
 			}
 			host := microarch.Detect()
@@ -133,7 +135,7 @@ func validateEvalFlags(
 	cmd *cobra.Command,
 	startupRuns, benchRuns int,
 	timeout time.Duration,
-	benchCmd, baselineLevel string,
+	benchCmd, baselineLevel, stubPath, stubProfile string,
 ) error {
 	flags := cmd.Flags()
 	if flags.Changed("startup-runs") && (startupRuns < 1 || startupRuns > eval.MaxStartupRuns) {
@@ -150,6 +152,12 @@ func validateEvalFlags(
 	}
 	if flags.Changed("baseline") && strings.TrimSpace(baselineLevel) == "" {
 		return errors.New("flag --baseline cannot be empty")
+	}
+	if flags.Changed("stub") && strings.TrimSpace(stubPath) == "" {
+		return errors.New("flag --stub cannot be empty")
+	}
+	if flags.Changed("stub-profile") && strings.TrimSpace(stubProfile) == "" {
+		return errors.New("flag --stub-profile cannot be empty")
 	}
 	return nil
 }

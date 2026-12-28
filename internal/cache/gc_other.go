@@ -8,6 +8,11 @@ import (
 	"github.com/nodewright/microfat/internal/format"
 )
 
+// SupportsGC reports whether cache status inspection and garbage collection are supported on this platform.
+func SupportsGC() bool {
+	return false
+}
+
 func statusImpl(_ string) (*format.CacheStatusReport, error) {
 	return nil, fmt.Errorf("%w: cache status is Unix-specific", ErrUnsupportedPlatform)
 }

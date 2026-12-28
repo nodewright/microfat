@@ -9,6 +9,13 @@ import (
 	cdx "github.com/CycloneDX/cyclonedx-go"
 )
 
+const (
+	spdxTypeAgent        = "Agent"
+	spdxTypeOrganization = "Organization"
+	spdxTypePerson       = "Person"
+	spdxAgentUnspecified = "unspecified"
+)
+
 // Catalog reconstructs the conversion's canonical component inventory from
 // native SPDX package/hash fields and preserved CycloneDX metadata. It is used
 // for independent archive verification, without requiring a companion SBOM.
@@ -73,6 +80,26 @@ func componentFromSPDX(ref string, node Object) (cdx.Component, error) {
 			return cdx.Component{}, err
 		}
 		component.Supplier = &supplier
+	}
+	if encoded := ext["manufacturer"]; encoded != "" {
+		var manufacturer cdx.OrganizationalEntity
+		if err := json.Unmarshal([]byte(encoded), &manufacturer); err != nil {
+			return cdx.Component{}, err
+		}
+		component.Manufacturer = &manufacturer
+	}
+	if encoded := ext["authors"]; encoded != "" {
+		var authors []cdx.OrganizationalContact
+		if err := json.Unmarshal([]byte(encoded), &authors); err != nil {
+			return cdx.Component{}, err
+		}
+		component.Authors = &authors
+	}
+	if author := ext["author"]; author != "" {
+		component.Author = author
+	}
+	if publisher := ext["publisher"]; publisher != "" {
+		component.Publisher = publisher
 	}
 	if encoded := ext["licenses"]; encoded != "" {
 		var licenses cdx.Licenses
@@ -212,6 +239,9 @@ func (g *SPDXGraph) ValidateAttribution(c *Catalog) error {
 }
 
 func (g *SPDXGraph) checkAgentReference(id, role, localPrefix string, attributed map[string]bool) error {
+	if id == "" {
+		return fmt.Errorf("SPDX %s reference must be a non-empty string IRI", role)
+	}
 	if node, ok := g.Nodes[id]; ok {
 		kind := text(node["type"])
 		if !isSPDXAgentType(kind) {
@@ -224,35 +254,178 @@ func (g *SPDXGraph) checkAgentReference(id, role, localPrefix string, attributed
 	return nil
 }
 
-func (g *SPDXGraph) markCustomLicenseTargets(licNode Object, used map[string]bool) error {
+func (g *SPDXGraph) markCustomLicenseTargets(compNode, licNode Object, used map[string]bool) error {
 	if text(licNode[spdxKeyType]) != spdxTypeLicenseExpression {
 		return nil
 	}
-	for _, raw := range array(licNode["simplelicensing_customIdToUri"]) {
-		targetID := text(object(raw)["value"])
-		target := g.Nodes[targetID]
-		if text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
-			return fmt.Errorf("SPDX custom license target %s is missing or has the wrong type", targetID)
+	rawCustom, hasCustom := licNode["simplelicensing_customIdToUri"]
+	if !hasCustom {
+		return nil
+	}
+	entries, ok := rawCustom.([]any)
+	if !ok || len(entries) != 1 {
+		return fmt.Errorf("SPDX custom license mapping must contain exactly one entry")
+	}
+	entry := object(entries[0])
+	if entry == nil {
+		return fmt.Errorf("SPDX custom license mapping entry must be an object")
+	}
+	expr := text(licNode["simplelicensing_licenseExpression"])
+	key := text(entry["key"])
+	if key == "" || key != expr {
+		return fmt.Errorf("SPDX custom license mapping key %q does not match expression %q", key, expr)
+	}
+	targetID := text(entry["value"])
+	target := g.Nodes[targetID]
+	if targetID == "" || text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
+		return fmt.Errorf("SPDX custom license target %s is missing or has the wrong type", targetID)
+	}
+	customTexts, err := componentCustomLicenseTexts(compNode)
+	if err != nil {
+		return err
+	}
+	licText := text(target["simplelicensing_licenseText"])
+	if licText == "" || !slices.Contains(customTexts, licText) {
+		return fmt.Errorf("SPDX custom license target %s does not match preserved CycloneDX license text", targetID)
+	}
+	used[targetID] = true
+	return nil
+}
+
+func componentCustomLicenseTexts(compNode Object) ([]string, error) {
+	ext, err := SPDXProperties(compNode)
+	if err != nil {
+		return nil, err
+	}
+	encoded := ext["licenses"]
+	if encoded == "" {
+		return nil, nil
+	}
+	var licenses cdx.Licenses
+	if err := json.Unmarshal([]byte(encoded), &licenses); err != nil {
+		return nil, err
+	}
+	var texts []string
+	for _, choice := range licenses {
+		if choice.Expression != "" || choice.License == nil || choice.License.ID != "" {
+			continue
 		}
-		used[targetID] = true
+		if choice.License.Text != nil && choice.License.Text.Content != "" {
+			texts = append(texts, choice.License.Text.Content)
+		}
+	}
+	return texts, nil
+}
+
+func (g *SPDXGraph) checkComponentAgents(localPrefix string, attributed map[string]bool) error {
+	for ref, comp := range g.Components {
+		rawSupplied, hasSupplied := comp["suppliedBy"]
+		rawOriginated, hasOriginated := comp["originatedBy"]
+		if !hasSupplied && !hasOriginated {
+			continue
+		}
+		cdxComp, err := componentFromSPDX(ref, comp)
+		if err != nil {
+			return err
+		}
+		if hasSupplied {
+			suppliedID := text(rawSupplied)
+			if err := g.checkAgentReference(suppliedID, "suppliedBy", localPrefix, attributed); err != nil {
+				return err
+			}
+			if err := g.matchComponentSupplierAgent(suppliedID, cdxComp.Supplier); err != nil {
+				return fmt.Errorf("component %s: %w", ref, err)
+			}
+		}
+		if hasOriginated {
+			originatedIDs, ok := rawOriginated.([]any)
+			if !ok {
+				return fmt.Errorf("component %s: SPDX originatedBy must be an array of string IRIs", ref)
+			}
+			for _, rawID := range originatedIDs {
+				id := text(rawID)
+				if err := g.checkAgentReference(id, "originatedBy", localPrefix, attributed); err != nil {
+					return err
+				}
+				if err := g.matchComponentOriginatorAgent(id, cdxComp); err != nil {
+					return fmt.Errorf("component %s: %w", ref, err)
+				}
+			}
+		}
 	}
 	return nil
 }
 
-func (g *SPDXGraph) checkComponentAgents(localPrefix string, attributed map[string]bool) error {
-	for _, comp := range g.Components {
-		if id := text(comp["suppliedBy"]); id != "" {
-			if err := g.checkAgentReference(id, "suppliedBy", localPrefix, attributed); err != nil {
-				return err
-			}
-		}
-		for _, rawID := range array(comp["originatedBy"]) {
-			if err := g.checkAgentReference(text(rawID), "originatedBy", localPrefix, attributed); err != nil {
-				return err
+func (g *SPDXGraph) matchComponentSupplierAgent(id string, supplier *cdx.OrganizationalEntity) error {
+	if supplier == nil {
+		return fmt.Errorf("SPDX suppliedBy %s has no preserved CycloneDX supplier", id)
+	}
+	if !matchEntityAgent(g.Nodes[id], id, supplier) {
+		return fmt.Errorf("SPDX suppliedBy %s does not match preserved CycloneDX supplier", id)
+	}
+	return nil
+}
+
+func (g *SPDXGraph) matchComponentOriginatorAgent(id string, comp cdx.Component) error {
+	node := g.Nodes[id]
+	if comp.Manufacturer != nil && matchEntityAgent(node, id, comp.Manufacturer) {
+		return nil
+	}
+	if pub := strings.TrimSpace(comp.Publisher); pub != "" && node != nil &&
+		text(node[spdxKeyType]) == spdxTypeOrganization && strings.TrimSpace(text(node[spdxKeyName])) == pub {
+		return nil
+	}
+	if comp.Authors != nil {
+		for _, author := range *comp.Authors {
+			if matchContactAgent(node, author) {
+				return nil
 			}
 		}
 	}
-	return nil
+	if author := strings.TrimSpace(comp.Author); author != "" && node != nil &&
+		text(node[spdxKeyType]) == spdxTypePerson && strings.TrimSpace(text(node[spdxKeyName])) == author {
+		return nil
+	}
+	return fmt.Errorf("SPDX originatedBy %s does not match preserved CycloneDX author or manufacturer metadata", id)
+}
+
+func matchEntityAgent(node Object, id string, entity *cdx.OrganizationalEntity) bool {
+	if entity == nil {
+		return false
+	}
+	if node == nil {
+		if entity.URL == nil {
+			return false
+		}
+		for _, rawURL := range *entity.URL {
+			if trimmed := strings.TrimSpace(rawURL); trimmed != "" && trimmed == id {
+				return true
+			}
+		}
+		return false
+	}
+	kind := text(node[spdxKeyType])
+	name := strings.TrimSpace(text(node[spdxKeyName]))
+	wantName := strings.TrimSpace(entity.Name)
+	if wantName != "" {
+		return kind == spdxTypeOrganization && name == wantName
+	}
+	return kind == spdxTypeAgent && name == spdxAgentUnspecified
+}
+
+func matchContactAgent(node Object, contact cdx.OrganizationalContact) bool {
+	if node == nil {
+		return false
+	}
+	kind := text(node[spdxKeyType])
+	name := strings.TrimSpace(text(node[spdxKeyName]))
+	if wantName := strings.TrimSpace(contact.Name); wantName != "" {
+		return kind == spdxTypePerson && name == wantName
+	}
+	if email := strings.TrimSpace(contact.Email); email != "" {
+		return kind == spdxTypePerson && name == email
+	}
+	return kind == spdxTypeAgent && name == spdxAgentUnspecified
 }
 
 // Every tool and license must be attributed, and licenses must describe actual
@@ -283,7 +456,7 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 		}
 		for _, id := range ids {
 			used[id] = true
-			if err := g.markCustomLicenseTargets(g.Nodes[id], used); err != nil {
+			if err := g.markCustomLicenseTargets(g.Nodes[from], g.Nodes[id], used); err != nil {
 				return err
 			}
 		}
@@ -312,11 +485,13 @@ func (g *SPDXGraph) resolveCustomLicenseText(node Object) (string, bool) {
 		return "", false
 	}
 	entry := object(entries[0])
-	if text(entry["key"]) != text(node["simplelicensing_licenseExpression"]) {
+	key := text(entry["key"])
+	if key == "" || key != text(node["simplelicensing_licenseExpression"]) {
 		return "", false
 	}
-	target := g.Nodes[text(entry["value"])]
-	if text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
+	targetID := text(entry["value"])
+	target := g.Nodes[targetID]
+	if targetID == "" || text(target[spdxKeyType]) != spdxTypeSimpleLicensingText {
 		return "", false
 	}
 	return text(target["simplelicensing_licenseText"]), true

@@ -637,12 +637,13 @@ type syntheticV3Extent struct {
 }
 
 type syntheticV3Variant struct {
-	level      string
-	flags      byte
-	uncompSize uint64
-	origSHA    [digestBytes]byte
-	execRanges []syntheticV3ExecRange
-	extents    []syntheticV3Extent
+	level       string
+	flags       byte
+	uncompSize  uint64
+	origSHA     [digestBytes]byte
+	fsVeritySHA [digestBytes]byte
+	execRanges  []syntheticV3ExecRange
+	extents     []syntheticV3Extent
 }
 
 type syntheticV3ContainerOpts struct {
@@ -711,6 +712,9 @@ func buildSyntheticV3Index(opts syntheticV3ContainerOpts) ([]byte, uint64) {
 		buf = append(buf, v.flags)
 		buf = binary.LittleEndian.AppendUint64(buf, v.uncompSize)
 		buf = append(buf, v.origSHA[:]...)
+		if (v.flags & exeV3VariantFlagHasFsVerity) != 0 {
+			buf = append(buf, v.fsVeritySHA[:]...)
+		}
 
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v.execRanges)))
 		for _, er := range v.execRanges {
@@ -864,6 +868,80 @@ func TestResolveVerifiedExecutableFormatV3(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, fat, got.Path)
 				assert.Equal(t, tc.wantOrigin, got.Origin)
+				assert.Equal(t, "v3", got.SelectedVariant)
+				assert.Equal(t, payloadHex, got.PayloadSHA256)
+				assert.Equal(t, payloadSize, got.PayloadSize)
+			})
+		}
+	})
+
+	t.Run("FsVerityVariantFlagsAccepted", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		var verityDigest [digestBytes]byte
+		for i := range verityDigest {
+			verityDigest[i] = byte(i + 1)
+		}
+
+		cases := []struct {
+			name string
+			opts syntheticV3ContainerOpts
+		}{
+			{
+				name: "fsverity-only-0x02",
+				opts: syntheticV3ContainerOpts{
+					appName:    "app-v3-verity",
+					targetOS:   testLinuxOS,
+					targetArch: runtime.GOARCH,
+					machine:    baseMachine,
+					blocks: []syntheticV3Block{
+						{offset: 64, compSize: uint32(payloadSize), rawSize: uint32(payloadSize), codec: exeV3CodecNone, sha: payloadSum},
+					},
+					variants: []syntheticV3Variant{
+						{
+							level:       "v3",
+							flags:       exeV3VariantFlagHasFsVerity,
+							uncompSize:  uint64(payloadSize),
+							origSHA:     payloadSum,
+							fsVeritySHA: verityDigest,
+							extents: []syntheticV3Extent{
+								{blockIdx: 0, variantOffset: 0, length: uint32(payloadSize)},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "filtered-and-fsverity-0x03",
+				opts: func() syntheticV3ContainerOpts {
+					o := validOpts()
+					o.variants[0].flags = exeV3VariantFlagsAllowedMask
+					o.variants[0].fsVeritySHA = verityDigest
+					return o
+				}(),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				fat := writeSyntheticV3Container(t, dir, tc.name+".fat", tc.opts)
+				deps := defaultResolverDeps()
+				deps.goos = testLinuxOS
+				deps.readlinkSelf = func() (string, error) { return testMemfdTarget, nil }
+				deps.hashSelfExe = func() (int64, string, error) { return payloadSize, payloadHex, nil }
+				deps.lookupEnv = testResolverEnv(map[string]string{
+					testOrigExeKey:         fat,
+					testDispatchModeKey:    string(OriginMemfd),
+					testSelectedVariantKey: "v3",
+					testSelectedSizeKey:    payloadSizeStr,
+					testDigestKey:          payloadHex,
+				})
+
+				got, err := resolveVerifiedExecutableWithDeps(deps)
+				require.NoError(t, err)
+				assert.Equal(t, fat, got.Path)
+				assert.Equal(t, OriginMemfd, got.Origin)
 				assert.Equal(t, "v3", got.SelectedVariant)
 				assert.Equal(t, payloadHex, got.PayloadSHA256)
 				assert.Equal(t, payloadSize, got.PayloadSize)
@@ -1064,8 +1142,28 @@ func TestResolveVerifiedExecutableFormatV3(t *testing.T) {
 				name: "reserved-variant-flags",
 				fatPath: func() string {
 					o := validOpts()
-					o.variants[0].flags = 0x02
+					o.variants[0].flags = exeV3VariantFlagsAllowedMask + 1
 					return writeSyntheticV3Container(t, dir, "v3-vflags.fat", o)
+				}(),
+				wantErr: ErrInvalidContainer,
+			},
+			{
+				name: "truncated-fsverity-digest",
+				fatPath: func() string {
+					o := validOpts()
+					o.variants[0].flags = exeV3VariantFlagHasFsVerity
+					raw, off := buildSyntheticV3Index(o)
+					// Truncate halfway through the 32-byte fs-verity digest.
+					tailAfterVerity := len(o.variants[0].extents)*exeV3MinExtentLen + exeUint32FieldSize +
+						exeUint32FieldSize + exeUint32FieldSize + len(o.variants[0].execRanges)*exeV3ExecRangeLen
+					truncOffset := len(raw) - (tailAfterVerity + digestBytes/2)
+					if truncOffset < 0 || truncOffset >= len(raw) {
+						truncOffset = len(raw) - 1
+					}
+					return writeSyntheticV3Container(t, dir, "v3-trunc-verity.fat", syntheticV3ContainerOpts{
+						indexOffset: off,
+						rawIndex:    raw[:truncOffset],
+					})
 				}(),
 				wantErr: ErrInvalidContainer,
 			},
@@ -1204,6 +1302,11 @@ func TestResolveVerifiedExecutableFormatV3(t *testing.T) {
 		require.ErrorIs(t, err, ErrInvalidContainer)
 		zeroSizeVar := append([]byte{1, 0, 0, 0, 2, 'v', '1', 0}, make([]byte, exeUint64FieldSize+digestBytes)...)
 		_, _, err = parseV3Variants(zeroSizeVar, 0, exeV3MachineNone, []uint32{16})
+		require.ErrorIs(t, err, ErrInvalidContainer)
+		// Variant with HasFsVerity flag set but truncated fs-verity digest (origSHA followed by digestBytes-1 bytes).
+		truncVerityVar := []byte{1, 0, 0, 0, 2, 'v', '1', exeV3VariantFlagHasFsVerity, 1, 0, 0, 0, 0, 0, 0, 0}
+		truncVerityVar = append(truncVerityVar, make([]byte, digestBytes+digestBytes-1)...)
+		_, _, err = parseV3Variants(truncVerityVar, 0, exeV3MachineNone, []uint32{16})
 		require.ErrorIs(t, err, ErrInvalidContainer)
 		_, err = parseV3VariantExecRanges([]byte{1}, 0, 16)
 		require.ErrorIs(t, err, ErrInvalidContainer)

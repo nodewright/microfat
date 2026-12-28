@@ -54,6 +54,7 @@ type CompressionConfig struct {
 // CargoConfig defines declarative Cargo build parameters when toolchain is "cargo".
 type CargoConfig struct {
 	ManifestPath      string   `json:"manifest_path,omitempty" yaml:"manifest_path,omitempty"`
+	Package           string   `json:"package,omitempty" yaml:"package,omitempty"`
 	Binary            string   `json:"binary,omitempty" yaml:"binary,omitempty"`
 	Target            string   `json:"target,omitempty" yaml:"target,omitempty"`
 	Profile           string   `json:"profile,omitempty" yaml:"profile,omitempty"`
@@ -287,16 +288,21 @@ func validateCargoManifest(m *Manifest) error {
 				ErrInvalidManifest, m.Cargo.Target, m.TargetArch)
 		}
 		for _, field := range []struct {
-			name string
-			val  string
+			name              string
+			val               string
+			rejectLeadingDash bool
 		}{
-			{"cargo.manifest_path", m.Cargo.ManifestPath},
-			{"cargo.binary", m.Cargo.Binary},
-			{"cargo.target", m.Cargo.Target},
-			{"cargo.profile", m.Cargo.Profile},
+			{name: "cargo.manifest_path", val: m.Cargo.ManifestPath},
+			{name: "cargo.package", val: m.Cargo.Package, rejectLeadingDash: true},
+			{name: "cargo.binary", val: m.Cargo.Binary, rejectLeadingDash: true},
+			{name: "cargo.target", val: m.Cargo.Target},
+			{name: "cargo.profile", val: m.Cargo.Profile, rejectLeadingDash: true},
 		} {
 			if strings.Contains(field.val, "\x00") {
 				return fmt.Errorf("%w: %s contains NUL", ErrInvalidManifest, field.name)
+			}
+			if field.rejectLeadingDash && strings.HasPrefix(strings.TrimSpace(field.val), "-") {
+				return fmt.Errorf("%w: %s must not start with '-'", ErrInvalidManifest, field.name)
 			}
 		}
 		for _, feat := range m.Cargo.Features {
@@ -350,11 +356,25 @@ func validateCargoDisallowedFlags(flags []string, contextStr string) error {
 }
 
 func isCargoControlledFlag(flag string) bool {
-	if !strings.HasPrefix(flag, "--") && (strings.HasPrefix(flag, "-p") || strings.HasPrefix(flag, "-m")) {
+	if isCargoControlledShortFlag(flag) {
 		return true
 	}
 	switch flag {
-	case "--message-format", "--target", "--target-dir", "--manifest-path", "--package", "--bin":
+	case "--message-format",
+		"--target",
+		"--target-dir",
+		"--manifest-path",
+		"--package",
+		"--bin",
+		"--config",
+		"--workspace",
+		"--all",
+		"--all-targets",
+		"--bins",
+		"--release",
+		"--profile",
+		"--features",
+		"--no-default-features":
 		return true
 	}
 	for _, prefix := range []string{
@@ -364,9 +384,29 @@ func isCargoControlledFlag(flag string) bool {
 		"--manifest-path=",
 		"--package=",
 		"--bin=",
+		"--config=",
+		"--profile=",
+		"--features=",
 	} {
 		if strings.HasPrefix(flag, prefix) {
 			return true
+		}
+	}
+	return false
+}
+
+func isCargoControlledShortFlag(flag string) bool {
+	if !strings.HasPrefix(flag, "-") || strings.HasPrefix(flag, "--") {
+		return false
+	}
+	for i := 1; i < len(flag); i++ {
+		switch flag[i] {
+		case 'p', 'm', 'r', 'F':
+			return true
+		case 'v', 'q':
+			continue
+		default:
+			return false
 		}
 	}
 	return false
