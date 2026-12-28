@@ -530,3 +530,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: go run ./internal/cmd/release-finalize ../evidence
+
+  publish-oci:
+    needs: publish-evidence
+    if: needs.publish-evidence.result == 'success' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && github.ref_name != vars.MICROFAT_DRAFT_ONLY_TAG
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/oci-image.yml
+    with:
+      version: "${{ github.ref_name }}"
+      push: true
+      tag_latest: true
