@@ -12,11 +12,12 @@ use microfat_stub_core::protocols::{cache_dir_safe, cache_hash_verified, CacheEn
 
 use crate::extract::{hash_fd_stream, DispatchVariant};
 use crate::fsverity::{
-    enable_fsverity, measure_fsverity, EnableVerityOutcome, MeasureVerityOutcome,
+    compute_fsverity_sha256, enable_fsverity, measure_fsverity, EnableVerityOutcome,
+    MeasureVerityOutcome,
 };
 use crate::io::{
-    bytes_to_cstr, clear_errno, fstat_fd, getenv_bytes, last_errno, random_bytes_8, CacheError,
-    MappedFile, OwnedFd,
+    bytes_to_cstr, clear_errno, fstat_fd, getenv_bytes, last_errno, random_bytes_8, write_all_fd,
+    CacheError, MappedFile, OwnedFd,
 };
 use crate::v3_extract::{extract_source_to_fd_with_mmap, ExtractionSource};
 
@@ -278,7 +279,6 @@ fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
         return libc::EINVAL;
     }
     let mut cur = Vec::with_capacity(dir_bytes.len() + 1);
-    let mut last_err = 0i32;
     for comp in dir_bytes[1..].split(|&b| b == b'/') {
         if comp.is_empty() {
             continue;
@@ -292,12 +292,12 @@ fn mkdir_p_0700(dir_bytes: &[u8], euid: libc::uid_t) -> i32 {
         } else {
             let err = last_errno();
             if err != libc::EEXIST {
-                last_err = err;
+                return err;
             }
         }
         cur.pop();
     }
-    last_err
+    0
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -942,6 +942,108 @@ fn preallocate_temp_cache_fd(fd: libc::c_int, size_off: libc::off_t) -> Result<b
     )
 }
 
+fn reopen_staged_ro_for_verity(
+    dir_fd: libc::c_int,
+    tmp_name: &[u8],
+    tmp_fd: OwnedFd,
+    euid: libc::uid_t,
+    staged_stat: libc::stat,
+) -> Result<OwnedFd, CacheMaterializeError> {
+    let ro_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let ro_raw = retry_eintr(|| {
+        // SAFETY: `dir_fd` is a validated open directory fd and `tmp_name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), ro_flags) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(last_errno())
+        }
+    })
+    .map_err(|errno| CacheMaterializeError::Extract {
+        msg: "cannot reopen temp cache file read-only for fs-verity",
+        errno,
+    })?;
+    let ro_fd = OwnedFd::from_raw(ro_raw);
+    let Some(ro_st) = fstat_fd(ro_fd.as_raw_fd()) else {
+        return Err(CacheMaterializeError::Extract {
+            msg: "cannot fstat read-only temp cache file for fs-verity",
+            errno: 0,
+        });
+    };
+    validate_stat_metadata(&ro_st, euid, false).map_err(|e| CacheMaterializeError::Extract {
+        msg: e.msg(),
+        errno: e.errno(),
+    })?;
+    #[allow(clippy::unnecessary_cast)]
+    let same_staged = (ro_st.st_dev as u64) == (staged_stat.st_dev as u64)
+        && (ro_st.st_ino as u64) == (staged_stat.st_ino as u64);
+    if !same_staged {
+        return Err(CacheMaterializeError::Extract {
+            msg: "staged temp cache file inode changed before fs-verity",
+            errno: 0,
+        });
+    }
+    // Drop writable descriptor so kernel `i_writecount == 0` before `FS_IOC_ENABLE_VERITY`.
+    drop(tmp_fd);
+    Ok(ro_fd)
+}
+
+/// Probes whether `FS_IOC_ENABLE_VERITY` can enable `fs-verity` on new regular files inside
+/// `dir_fd`, returning `false` cleanly on unsupported mounts (`ENOTTY`, `EOPNOTSUPP`,
+/// `EINVAL`, `EPERM`, `EROFS`, `EACCES`, `ENOSYS`) and always removing the probe file.
+pub fn supports_fsverity_enable_at_dir_fd(dir_fd: libc::c_int, euid: libc::uid_t) -> bool {
+    let mut tmp_name = [0u8; 33];
+    let mut created_fd: Option<OwnedFd> = None;
+    for _ in 0..64 {
+        let rnd = encode_hex_8(&random_bytes_8());
+        tmp_name[..12].copy_from_slice(b".exec-probe-");
+        tmp_name[12..28].copy_from_slice(&rnd);
+        tmp_name[28..32].copy_from_slice(b".tmp");
+        tmp_name[32] = 0;
+
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+        match retry_eintr(|| {
+            // SAFETY: `dir_fd` is a valid open directory fd and `tmp_name` is NUL-terminated.
+            let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), flags, 0o600) };
+            if fd >= 0 {
+                Ok(fd)
+            } else {
+                Err(last_errno())
+            }
+        }) {
+            Ok(fd) => {
+                created_fd = Some(OwnedFd::from_raw(fd));
+                break;
+            }
+            Err(libc::EEXIST) => {}
+            Err(_) => return false,
+        }
+    }
+    let Some(tmp_fd) = created_fd else {
+        return false;
+    };
+    let _guard = TempUnlinkGuard {
+        dir_fd,
+        tmp_cstr: &tmp_name,
+        armed: true,
+    };
+    if write_all_fd(tmp_fd.as_raw_fd(), &[0u8]).is_err() {
+        return false;
+    }
+    let Some(staged_stat) = fstat_fd(tmp_fd.as_raw_fd()) else {
+        return false;
+    };
+    let Ok(ro_fd) = reopen_staged_ro_for_verity(dir_fd, &tmp_name, tmp_fd, euid, staged_stat)
+    else {
+        return false;
+    };
+    let expected = compute_fsverity_sha256(&[0u8]);
+    matches!(
+        enable_fsverity(ro_fd.as_raw_fd(), &expected),
+        EnableVerityOutcome::Enabled
+    )
+}
+
 fn stage_and_rename_in_dir_fd(
     dir_fd: libc::c_int,
     euid: libc::uid_t,
@@ -1076,44 +1178,7 @@ fn stage_and_rename_in_dir_fd(
                 errno: 0,
             });
         };
-        let ro_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let ro_raw = retry_eintr(|| {
-            // SAFETY: `dir_fd` is a validated open directory fd and `tmp_name` is NUL-terminated.
-            let fd = unsafe { libc::openat(dir_fd, tmp_name.as_ptr().cast(), ro_flags) };
-            if fd >= 0 {
-                Ok(fd)
-            } else {
-                Err(last_errno())
-            }
-        })
-        .map_err(|errno| CacheMaterializeError::Extract {
-            msg: "cannot reopen temp cache file read-only for fs-verity",
-            errno,
-        })?;
-        let ro_fd = OwnedFd::from_raw(ro_raw);
-        let Some(ro_st) = fstat_fd(ro_fd.as_raw_fd()) else {
-            return Err(CacheMaterializeError::Extract {
-                msg: "cannot fstat read-only temp cache file for fs-verity",
-                errno: 0,
-            });
-        };
-        validate_stat_metadata(&ro_st, euid, false).map_err(|e| {
-            CacheMaterializeError::Extract {
-                msg: e.msg(),
-                errno: e.errno(),
-            }
-        })?;
-        #[allow(clippy::unnecessary_cast)]
-        let same_staged = (ro_st.st_dev as u64) == (staged_stat.st_dev as u64)
-            && (ro_st.st_ino as u64) == (staged_stat.st_ino as u64);
-        if !same_staged {
-            return Err(CacheMaterializeError::Extract {
-                msg: "staged temp cache file inode changed before fs-verity",
-                errno: 0,
-            });
-        }
-        // Drop writable descriptor so kernel `i_writecount == 0` before `FS_IOC_ENABLE_VERITY`.
-        drop(tmp_fd);
+        let ro_fd = reopen_staged_ro_for_verity(dir_fd, &tmp_name, tmp_fd, euid, staged_stat)?;
         match enable_fsverity(ro_fd.as_raw_fd(), &expected_verity) {
             EnableVerityOutcome::Enabled | EnableVerityOutcome::FallbackUnsupported => {}
             EnableVerityOutcome::Failed { msg, errno } => {
@@ -1374,7 +1439,7 @@ struct PendingPruneUnlink {
     reason: &'static str,
 }
 
-fn realtime_sec() -> i64 {
+fn realtime_ns() -> i64 {
     // SAFETY: `libc::timespec` is POD initialized by `clock_gettime`.
     let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
     // SAFETY: `CLOCK_REALTIME` writes into valid stack `ts`.
@@ -1383,7 +1448,9 @@ fn realtime_sec() -> i64 {
     }
     #[allow(clippy::unnecessary_cast)]
     let sec = ts.tv_sec as i64;
-    sec
+    #[allow(clippy::unnecessary_cast)]
+    let nsec = ts.tv_nsec as i64;
+    sec.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
 
 pub fn prune_cache_dir_at_fd(
@@ -1391,7 +1458,7 @@ pub fn prune_cache_dir_at_fd(
     euid: libc::uid_t,
     keep_sha256: &[[u8; 32]],
 ) -> Result<CachePruneReport, CacheError> {
-    prune_cache_dir_at_fd_at(dir_fd, euid, keep_sha256, realtime_sec())
+    prune_cache_dir_at_fd_at_ns(dir_fd, euid, keep_sha256, realtime_ns())
 }
 
 pub fn prune_cache_dir_at_fd_at(
@@ -1399,6 +1466,20 @@ pub fn prune_cache_dir_at_fd_at(
     euid: libc::uid_t,
     keep_sha256: &[[u8; 32]],
     now_sec: i64,
+) -> Result<CachePruneReport, CacheError> {
+    prune_cache_dir_at_fd_at_ns(
+        dir_fd,
+        euid,
+        keep_sha256,
+        now_sec.saturating_mul(1_000_000_000),
+    )
+}
+
+pub fn prune_cache_dir_at_fd_at_ns(
+    dir_fd: libc::c_int,
+    euid: libc::uid_t,
+    keep_sha256: &[[u8; 32]],
+    now_ns: i64,
 ) -> Result<CachePruneReport, CacheError> {
     let mut kept_digests: Vec<[u8; 64]> = Vec::with_capacity(keep_sha256.len());
     for sha in keep_sha256 {
@@ -1537,8 +1618,8 @@ pub fn prune_cache_dir_at_fd_at(
                 });
             }
         } else {
-            let age_sec = now_sec.saturating_sub(mtime_sec);
-            if age_sec >= STALE_STAGING_GRACE_SECS {
+            let age_ns = now_ns.saturating_sub(mtime_unix_nano);
+            if age_ns >= STALE_STAGING_GRACE_SECS.saturating_mul(1_000_000_000) {
                 pending_unlinks.push(PendingPruneUnlink {
                     name: name_bytes.to_vec(),
                     kind: "staging",
@@ -2236,7 +2317,7 @@ mod tests {
         let euid = unsafe { libc::geteuid() };
         let payload = b"#!/bin/sh\necho microfat-fsverity-materialize\n";
         let fixture = CacheV2Fixture::new("verity-mat", payload);
-        let verity = crate::fsverity::tests::compute_fsverity_sha256_for_test(payload);
+        let verity = crate::fsverity::compute_fsverity_sha256(payload);
         let mut summary = fixture.summary();
         summary.fsverity_sha256 = Some(verity);
 
@@ -2315,7 +2396,7 @@ mod tests {
         fs::write(&fresh_tmp, b"fresh-stage!").unwrap();
         fs::set_permissions(&fresh_tmp, Permissions::from_mode(0o700)).unwrap();
 
-        let now_sec = realtime_sec();
+        let now_sec = realtime_ns() / 1_000_000_000;
         let stale_mtime = now_sec - STALE_STAGING_GRACE_SECS;
         let fresh_mtime = now_sec - (STALE_STAGING_GRACE_SECS - 1);
         for (path, sec) in [(&stale_tmp, stale_mtime), (&fresh_tmp, fresh_mtime)] {
@@ -2392,6 +2473,119 @@ mod tests {
         let second = prune_cache_dir_at_fd(dir_fd.as_raw_fd(), euid, &[keep_sha_a]).unwrap();
         assert_eq!(second.kept_count, 1);
         assert_eq!(second.removed_count, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supports_fsverity_enable_probe_cleans_up_and_handles_invalid_fd() {
+        let euid = unsafe { libc::geteuid() };
+        assert!(!supports_fsverity_enable_at_dir_fd(-1, euid));
+
+        let dir = make_temp_dir("verity-probe");
+        let dir_fd = open_test_dir_fd(&dir);
+        let _supported = supports_fsverity_enable_at_dir_fd(dir_fd.as_raw_fd(), euid);
+
+        // Probe must never leave temporary files behind.
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert!(entries.is_empty(), "probe temp file leaked in cache dir");
+
+        if let Some(verity_dir) = std::env::var_os("MICROFAT_TEST_VERITY_DIR") {
+            let vp = PathBuf::from(verity_dir);
+            let vfd = open_test_dir_fd(&vp);
+            assert!(supports_fsverity_enable_at_dir_fd(vfd.as_raw_fd(), euid));
+            let leftover = fs::read_dir(&vp)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".exec-probe-"));
+            assert!(!leftover, "probe temp file leaked in verity dir");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_cache_dir_at_fd_at_preserves_subsecond_staging_grace_and_prunes_at_expiry() {
+        let euid = unsafe { libc::geteuid() };
+        let dir = make_temp_dir("prune-subsec");
+        let dir_fd = open_test_dir_fd(&dir);
+
+        let almost_expired = dir.join(".exec-00000000000000a1.tmp");
+        let exact_expired = dir.join(".exec-00000000000000a2.tmp");
+        fs::write(&almost_expired, b"keep-100ms-left").unwrap();
+        fs::write(&exact_expired, b"prune-expired").unwrap();
+        fs::set_permissions(&almost_expired, Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&exact_expired, Permissions::from_mode(0o700)).unwrap();
+
+        let now_sec = realtime_ns() / 1_000_000_000;
+        let expiry_sec = now_sec - STALE_STAGING_GRACE_SECS;
+        for (path, sec, nsec) in [
+            (&almost_expired, expiry_sec, 100_000_000i64),
+            (&exact_expired, expiry_sec, 0i64),
+        ] {
+            let c_p = bytes_to_cstr(path.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: nsec as libc::c_long,
+                },
+                libc::timespec {
+                    tv_sec: sec as libc::time_t,
+                    tv_nsec: nsec as libc::c_long,
+                },
+            ];
+            assert_eq!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, c_p.as_ptr().cast(), times.as_ptr(), 0) },
+                0
+            );
+        }
+
+        let report =
+            prune_cache_dir_at_fd_at(dir_fd.as_raw_fd(), euid, &[], now_sec).expect("prune");
+        assert_eq!(report.removed_count, 1);
+        assert_eq!(report.removed[0].name, b".exec-00000000000000a2.tmp");
+        assert!(almost_expired.exists(), "100ms before expiry must be kept");
+        assert!(!exact_expired.exists(), "at exact expiry must be pruned");
+
+        // Sub-second `now_ns` boundary: +100ms advance makes `almost_expired` reach exact expiry.
+        let report_ns = prune_cache_dir_at_fd_at_ns(
+            dir_fd.as_raw_fd(),
+            euid,
+            &[],
+            now_sec * 1_000_000_000 + 100_000_000,
+        )
+        .expect("prune ns");
+        assert_eq!(report_ns.removed_count, 1);
+        assert_eq!(report_ns.removed[0].name, b".exec-00000000000000a1.tmp");
+        assert!(!almost_expired.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mkdir_p_0700_returns_immediate_root_cause_errno_instead_of_enoent() {
+        let euid = unsafe { libc::geteuid() };
+        let dir = make_temp_dir("mkdir-errno");
+
+        let file_blocker = dir.join("not-a-dir");
+        fs::write(&file_blocker, b"blocker").unwrap();
+        let nested_under_file = file_blocker.join("sub/leaf");
+        assert_eq!(
+            mkdir_p_0700(nested_under_file.as_os_str().as_bytes(), euid),
+            libc::ENOTDIR
+        );
+
+        if euid != 0 {
+            let ro_parent = dir.join("ro-parent");
+            fs::create_dir(&ro_parent).unwrap();
+            fs::set_permissions(&ro_parent, Permissions::from_mode(0o500)).unwrap();
+            let nested_under_ro = ro_parent.join("sub/leaf");
+            assert_eq!(
+                mkdir_p_0700(nested_under_ro.as_os_str().as_bytes(), euid),
+                libc::EACCES
+            );
+            fs::set_permissions(&ro_parent, Permissions::from_mode(0o700)).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

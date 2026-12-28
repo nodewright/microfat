@@ -1168,3 +1168,118 @@ type shortReadAtStub struct{}
 func (shortReadAtStub) ReadAt([]byte, int64) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
+
+func TestELFNoteUnpaddedFinalDescriptorAndAlignFallback(t *testing.T) {
+	t.Parallel()
+	le := binary.LittleEndian
+
+	encodeUnpaddedNote := func(owner string, noteType uint32, desc []byte) []byte {
+		var buf bytes.Buffer
+		nameBytes := append([]byte(owner), 0)
+		_ = binary.Write(&buf, le, uint32(len(nameBytes)))
+		_ = binary.Write(&buf, le, uint32(len(desc)))
+		_ = binary.Write(&buf, le, noteType)
+		buf.Write(nameBytes)
+		for buf.Len()%4 != 0 {
+			buf.WriteByte(0)
+		}
+		buf.Write(desc)
+		return buf.Bytes()
+	}
+
+	t.Run("iterateELFNotes_unpadded_eof_and_partial_padding", func(t *testing.T) {
+		t.Parallel()
+		// 5-byte descriptor ending right at EOF (unpadded) succeeds for both align 4 and align 8.
+		desc := []byte{1, 2, 3, 4, 5}
+		unpadded := encodeUnpaddedNote("GNU", 1, desc)
+		for _, pAlign := range []uint64{elfNoteAlign, elfNoteAlign8} {
+			var gotDesc []byte
+			err := iterateELFNotes(unpadded, le, pAlign, func(owner string, noteType uint32, d []byte) (bool, error) {
+				assert.Equal(t, "GNU", owner)
+				assert.Equal(t, uint32(1), noteType)
+				gotDesc = append([]byte(nil), d...)
+				return false, nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, desc, gotDesc)
+		}
+
+		// Partial alignment padding (1 extra byte, < 4-byte aligned step) must still fail closed.
+		partial := append(append([]byte(nil), unpadded...), 0x00)
+		err := iterateELFNotes(partial, le, elfNoteAlign, func(string, uint32, []byte) (bool, error) {
+			return false, nil
+		})
+		require.ErrorContains(t, err, "truncated ELF note descriptor")
+	})
+
+	t.Run("x86_isa1_align8_to_4_fallback_and_non_isa_8byte_note", func(t *testing.T) {
+		t.Parallel()
+		// 4-byte aligned non-ISA note (descsz=4) followed by 4-byte aligned NT_GNU_PROPERTY_TYPE_0 inside p_align=8 PT_NOTE.
+		var mixed bytes.Buffer
+		mixed.Write(encodeELFNoteWithAlign(le, elfNoteAlign, "GNU", 3, []byte{1, 2, 3, 4}))
+		mixed.Write(encodeX86ISA1Note(le, elfNoteAlign, gnuPropX86ISA1NeededV3))
+		mixedELF := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: mixed.Bytes()},
+		})
+		mixedPath := writePlatformELF(t, mixedELF)
+		err := ValidateELFVariantTier("v1", mixedPath, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "requires x86-64 v3")
+		require.NoError(t, ValidateELFVariantTier("v3", mixedPath, microarch.ArchAMD64, TierValidationOptions{}))
+
+		// Valid 8-byte aligned non-ISA note (4-byte desc + 4 bytes 8-byte padding) must report !found, nil.
+		eightByteNonISA := encodeELFNoteWithAlign(le, elfNoteAlign8, "GNU", 3, []byte{1, 2, 3, 4})
+		ef, err := elf.NewFile(bytes.NewReader(buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: eightByteNonISA},
+		})))
+		require.NoError(t, err)
+		defer func() { _ = ef.Close() }()
+		mask, found, err := extractX86ISA1NeededReaderAt(bytes.NewReader(
+			buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+				{pAlign: elfNoteAlign8, payload: eightByteNonISA},
+			}),
+		), 4096, ef)
+		require.NoError(t, err)
+		assert.False(t, found)
+		assert.Zero(t, mask)
+
+		// 4-byte aligned preceding note followed by malformed GNU_PROPERTY_X86_ISA_1_NEEDED fails closed.
+		var badMixed bytes.Buffer
+		badMixed.Write(encodeELFNoteWithAlign(le, elfNoteAlign, "GNU", 3, []byte{1, 2, 3, 4}))
+		badMixed.Write(encodeELFNoteWithAlign(le, elfNoteAlign, gnuNoteOwner, ntGNUPropertyType0, []byte{1, 2, 3}))
+		badPath := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: badMixed.Bytes()},
+		}))
+		err = ValidateELFVariantTier("v1", badPath, microarch.ArchAMD64, TierValidationOptions{})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "truncated GNU property header")
+	})
+
+	t.Run("microfat_stub_note_align8_to_4_fallback_and_unpadded_eof", func(t *testing.T) {
+		t.Parallel()
+		var seg bytes.Buffer
+		seg.Write(encodeELFNoteWithAlign(le, elfNoteAlign, "GNU", 3, []byte{1, 2, 3, 4}))
+		seg.Write(encodeUnpaddedNote(microfatStubNoteName, microfatStubNoteType,
+			[]byte("target_triple=x86_64-unknown-linux-musl\nbaseline_tier=v3")))
+
+		stubBytes := buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: seg.Bytes()},
+		})
+		stubPath := writePlatformELF(t, stubBytes)
+		err := validateStubMicroarchTier(stubPath, microarch.ArchAMD64, []string{"v1"})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "baseline_tier v3")
+		require.NoError(t, validateStubMicroarchTier(stubPath, microarch.ArchAMD64, []string{"v3"}))
+
+		// Malformed MICROFAT note after 4-byte aligned note inside p_align=8 PT_NOTE fails closed.
+		var badSeg bytes.Buffer
+		badSeg.Write(encodeELFNoteWithAlign(le, elfNoteAlign, "GNU", 3, []byte{1, 2, 3, 4}))
+		badSeg.Write(encodeELFNoteWithAlign(le, elfNoteAlign, microfatStubNoteName, microfatStubNoteType, []byte("bad_line")))
+		badStubPath := writePlatformELF(t, buildMultiNoteDummyELF(t, elf.EM_X86_64, byte(elf.ELFDATA2LSB), []noteSegmentSpec{
+			{pAlign: elfNoteAlign8, payload: badSeg.Bytes()},
+		}))
+		err = validateStubMicroarchTier(badStubPath, microarch.ArchAMD64, []string{"v1"})
+		require.ErrorIs(t, err, ErrInvalidELF)
+		assert.Contains(t, err.Error(), "malformed key=value line")
+	})
+}

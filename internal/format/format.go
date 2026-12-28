@@ -119,7 +119,10 @@ const (
 	PrivateExecMode     = 0o700
 )
 
-var userHomeDirFunc = os.UserHomeDir
+var (
+	userHomeDirFunc = os.UserHomeDir
+	absCacheDirFunc = filepath.Abs
+)
 
 // Standard error definitions for binary format parsing and execution.
 var (
@@ -1151,34 +1154,48 @@ func ValidateCacheDirectorySecurity(dir string) error {
 	return validateCacheDirSecurity(dir)
 }
 
-func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) {
-	if customDir != "" {
-		cleanDir := filepath.Clean(customDir)
-		if err := prepareCacheDir(cleanDir, materialize); err != nil {
-			return -1, "", fmt.Errorf("creating custom cache directory %s: %w", cleanDir, err)
-		}
-		fd, err := OpenAndValidateCacheDirFD(cleanDir, false)
-		if err != nil {
-			return -1, "", wrapExplicitCacheDirErr(fmt.Sprintf("custom cache directory %s", cleanDir), err)
-		}
-		return fd, cleanDir, nil
+func checkCacheDirNotRoot(cleanDir string) error {
+	absDir, err := absCacheDirFunc(cleanDir)
+	if err != nil {
+		return fmt.Errorf("%w: unable to resolve cache directory %s: %w", ErrInsecureCacheDir, cleanDir, err)
 	}
-
-	if envDir := strings.TrimSpace(os.Getenv(EnvCacheDir)); envDir != "" {
-		cleanDir := filepath.Clean(envDir)
-		if err := prepareCacheDir(cleanDir, materialize); err != nil {
-			return -1, "", fmt.Errorf("creating cache directory from %s (%s): %w", EnvCacheDir, cleanDir, err)
-		}
-		fd, err := OpenAndValidateCacheDirFD(cleanDir, false)
-		if err != nil {
-			return -1, "", wrapExplicitCacheDirErr(fmt.Sprintf("cache directory from %s (%s)", EnvCacheDir, cleanDir), err)
-		}
-		return fd, cleanDir, nil
+	if absDir == string(filepath.Separator) {
+		return fmt.Errorf("%w: cache directory cannot be filesystem root: %s", ErrInsecureCacheDir, cleanDir)
 	}
+	return nil
+}
 
+func resolveExplicitCacheDirFD(rawDir, sourceDesc string, materialize bool) (int, string, error) {
+	cleanDir := filepath.Clean(rawDir)
+	if err := checkCacheDirNotRoot(cleanDir); err != nil {
+		return -1, "", wrapExplicitCacheDirErr(fmt.Sprintf("%s %s", sourceDesc, cleanDir), err)
+	}
+	if err := prepareCacheDir(cleanDir, materialize); err != nil {
+		return -1, "", fmt.Errorf("creating %s %s: %w", sourceDesc, cleanDir, err)
+	}
+	fd, err := OpenAndValidateCacheDirFD(cleanDir, false)
+	if err != nil {
+		return -1, "", wrapExplicitCacheDirErr(fmt.Sprintf("%s %s", sourceDesc, cleanDir), err)
+	}
+	return fd, cleanDir, nil
+}
+
+func resolveCacheDirCandidates() ([]string, error) {
 	var candidates []string
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
-		candidates = append(candidates, filepath.Join(xdg, "microfat"))
+		cand := filepath.Join(xdg, "microfat")
+		if !filepath.IsAbs(cand) {
+			absCand, err := absCacheDirFunc(cand)
+			if err != nil {
+				return nil, fmt.Errorf("%w: unable to resolve XDG_CACHE_HOME cache directory %s: %w",
+					ErrInsecureCacheDir, cand, err)
+			}
+			cand = absCand
+		}
+		if filepath.Clean(cand) == string(filepath.Separator) {
+			return nil, fmt.Errorf("%w: cache directory cannot be filesystem root: %s", ErrInsecureCacheDir, cand)
+		}
+		candidates = append(candidates, cand)
 	} else if userHomeDirFunc != nil {
 		if home, err := userHomeDirFunc(); err == nil {
 			if trimmedHome := strings.TrimSpace(home); trimmedHome != "" && filepath.IsAbs(trimmedHome) {
@@ -1191,6 +1208,21 @@ func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) 
 		tmpRoot = "/tmp"
 	}
 	candidates = append(candidates, filepath.Join(tmpRoot, fmt.Sprintf(".microfat-%d", geteuidFunc())))
+	return candidates, nil
+}
+
+func resolveCacheDirFD(customDir string, materialize bool) (int, string, error) {
+	if customDir != "" {
+		return resolveExplicitCacheDirFD(customDir, "custom cache directory", materialize)
+	}
+	if envDir := strings.TrimSpace(os.Getenv(EnvCacheDir)); envDir != "" {
+		return resolveExplicitCacheDirFD(envDir, fmt.Sprintf("cache directory from %s", EnvCacheDir), materialize)
+	}
+
+	candidates, err := resolveCacheDirCandidates()
+	if err != nil {
+		return -1, "", err
+	}
 
 	var attempted []string
 	seen := make(map[string]bool, len(candidates))

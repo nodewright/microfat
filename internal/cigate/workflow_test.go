@@ -39,15 +39,16 @@ func TestWorkflowsReadGoVersionFromCheckedOutModule(t *testing.T) {
 }
 
 const (
-	permissionRead        = "read"
-	permissionWrite       = "write"
-	permissionContents    = "contents"
-	relWorkflowFile       = "release.yml"
-	buildJobName          = "build"
-	runAttemptExpr        = "github.run_attempt"
-	nonPushCodeCondition  = "github.event_name != 'push' && needs.lint.outputs.run-code-checks == 'true'"
-	prTitleTimeoutMinutes = 5
-	ciTestShardsCondition = "!cancelled() && needs.lint.result == 'success' && " +
+	permissionRead         = "read"
+	permissionWrite        = "write"
+	permissionContents     = "contents"
+	relWorkflowFile        = "release.yml"
+	benchmarksWorkflowFile = "benchmarks.yml"
+	buildJobName           = "build"
+	runAttemptExpr         = "github.run_attempt"
+	nonPushCodeCondition   = "github.event_name != 'push' && needs.lint.outputs.run-code-checks == 'true'"
+	prTitleTimeoutMinutes  = 5
+	ciTestShardsCondition  = "!cancelled() && needs.lint.result == 'success' && " +
 		"needs.lint.outputs.run-code-checks == 'true' && " +
 		"((github.event_name == 'push' && needs.gitleaks.result == 'skipped') || " +
 		"(github.event_name != 'push' && needs.gitleaks.result == 'success'))"
@@ -562,7 +563,7 @@ func TestWorkflowsDoNotUseRetiredUbuntu24Runners(t *testing.T) {
 func TestBenchmarksAndReleaseHardeningContracts(t *testing.T) {
 	t.Parallel()
 
-	bench := readWorkflow(t, "benchmarks.yml")
+	bench := readWorkflow(t, benchmarksWorkflowFile)
 	pp, ok := bench.Jobs["parallel-pack"]
 	require.True(t, ok, "benchmarks.yml must define parallel-pack job")
 	var hasToolchain, hasRust bool
@@ -621,7 +622,7 @@ func TestSingleProducerArtifactHandoffsSurviveFailedJobReruns(t *testing.T) {
 			downloadExpr: "${{ needs.build.outputs.snapshot-artifact }}",
 		},
 		{
-			workflow:     "benchmarks.yml",
+			workflow:     benchmarksWorkflowFile,
 			producerJob:  "verify-release",
 			consumerJob:  "publish-evidence",
 			outputKey:    "evidence-artifact",
@@ -659,7 +660,7 @@ func TestSingleProducerArtifactHandoffsSurviveFailedJobReruns(t *testing.T) {
 		})
 	}
 
-	for _, wfName := range []string{docGateWorkflowCI, relWorkflowFile, "runtime-qualification.yml", "benchmarks.yml"} {
+	for _, wfName := range []string{docGateWorkflowCI, relWorkflowFile, "runtime-qualification.yml", benchmarksWorkflowFile} {
 		t.Run(wfName+"/no_attempt_scoped_single_downloads", func(t *testing.T) {
 			t.Parallel()
 			w := readWorkflow(t, wfName)
@@ -674,6 +675,65 @@ func TestSingleProducerArtifactHandoffsSurviveFailedJobReruns(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestReleasePublicationWiresOCIPublish(t *testing.T) {
+	t.Parallel()
+
+	expectedPermissions := map[string]string{
+		permissionContents: permissionRead,
+		"packages":         permissionWrite,
+		"id-token":         permissionWrite,
+		"attestations":     permissionWrite,
+	}
+
+	finalize := readWorkflow(t, "release-finalize.yml")
+	publishJob, ok := finalize.Jobs["publish"]
+	require.True(t, ok, "release-finalize.yml must define publish job")
+	assert.NotEmpty(t, publishJob.Outputs["release_tag"],
+		"release-finalize.yml publish job must export release_tag output")
+
+	for _, tc := range []struct {
+		workflow      string
+		needJob       string
+		stableGate    string
+		requireTagRef bool
+		versionExpr   string
+	}{
+		{
+			workflow:    "release-finalize.yml",
+			needJob:     "publish",
+			stableGate:  "!contains(needs.publish.outputs.release_tag, '-')",
+			versionExpr: "${{ needs.publish.outputs.release_tag }}",
+		},
+		{
+			workflow:      benchmarksWorkflowFile,
+			needJob:       "publish-evidence",
+			stableGate:    "!contains(github.ref_name, '-')",
+			requireTagRef: true,
+			versionExpr:   "${{ github.ref_name }}",
+		},
+	} {
+		t.Run(tc.workflow, func(t *testing.T) {
+			t.Parallel()
+			w := readWorkflow(t, tc.workflow)
+			job, exists := w.Jobs["publish-oci"]
+			require.True(t, exists, "%s must define publish-oci job", tc.workflow)
+			assert.Equal(t, []string{tc.needJob}, needs(t, job))
+			assert.Equal(t, "./.github/workflows/oci-image.yml", job.Uses)
+			assert.Contains(t, job.If, tc.stableGate)
+			if tc.requireTagRef {
+				assert.Contains(t, job.If, "startsWith(github.ref, 'refs/tags/v')")
+			}
+			assert.Equal(t, expectedPermissions, job.Permissions)
+			assert.Equal(t, tc.versionExpr, job.With["version"])
+			assert.Equal(t, true, job.With["push"])
+			tagLatest, hasTagLatest := job.With["tag_latest"]
+			require.True(t, hasTagLatest, "%s publish-oci must set tag_latest", tc.workflow)
+			assert.True(t, tagLatest == true || strings.Contains(fmt.Sprint(tagLatest), "!contains("),
+				"%s publish-oci tag_latest must be true or gated on stable tag, got %v", tc.workflow, tagLatest)
 		})
 	}
 }

@@ -1,8 +1,8 @@
 name: Publish Multi-Arch OCI Image
 
 # NOTE: GitHub does not fire `release: [published]` events for releases published with
-# the default GITHUB_TOKEN. Call this workflow via `workflow_call` from release.yml
-# (or trigger `workflow_dispatch` on main) after publishing an immutable release.
+# the default GITHUB_TOKEN. Call this workflow via `workflow_call` from release-finalize.yml
+# or benchmarks.yml (or trigger `workflow_dispatch` on main) after publishing an immutable release.
 on:
   release:
     types: [published]
@@ -98,6 +98,12 @@ jobs:
           git fetch --no-tags --depth=1 origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           revision="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
 
+          release_meta="$(gh release view "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --json isDraft,isImmutable)"
+          if ! jq -e '.isDraft == false and .isImmutable == true' >/dev/null <<< "${release_meta}"; then
+            echo "release '${RELEASE_TAG}' must be a published immutable release (got: ${release_meta})" >&2
+            exit 1
+          fi
+
           gh release download "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --dir "${dl_dir}" \
             --pattern 'checksums.txt' \
             --pattern 'checksums.txt.sig' \
@@ -107,13 +113,14 @@ jobs:
           cosign verify-blob \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             --certificate-identity "https://github.com/${RELEASE_REPO}/.github/workflows/release.yml@refs/tags/${RELEASE_TAG}" \
+            --certificate-github-workflow-sha "${revision}" \
             --bundle "${dl_dir}/checksums.txt.sig" \
             "${dl_dir}/checksums.txt"
 
           (
             cd "${dl_dir}"
             matched="$(awk -v a="microfat_${ver}_linux_amd64.tar.gz" -v b="microfat_${ver}_linux_arm64.tar.gz" \
-              '$2 == a || $2 == b || $2 == "*"a || $2 == "*"b { print; n++ } END { if (n != 2) exit 1 }' checksums.txt)"
+              '$2 == a || $2 == "*"a { print; seen_amd64++ } $2 == b || $2 == "*"b { print; seen_arm64++ } END { if (seen_amd64 != 1 || seen_arm64 != 1) exit 1 }' checksums.txt)"
             printf '%s\n' "${matched}" | sha256sum --check -
           )
 

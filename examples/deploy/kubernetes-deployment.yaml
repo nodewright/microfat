@@ -36,7 +36,6 @@ spec:
           command: ["/usr/local/bin/app"]
           args:
             - --microfat:prewarm
-            - --max-payload-bytes=33554432
           env:
             - name: MICROFAT_CACHE_DIR
               value: /var/cache/microfat/cache
