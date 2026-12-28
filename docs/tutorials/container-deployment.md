@@ -74,8 +74,8 @@ spec:
         - /bin/sh
         - -c
         - |
-          microfat prewarm --plan --max-payload-bytes=33554432 --cache-dir /var/cache/microfat /usr/local/bin/myapp && \
-          microfat prewarm --max-payload-bytes=33554432 --cache-dir /var/cache/microfat /usr/local/bin/myapp
+          microfat prewarm --plan --max-payload-bytes=33554432 --cache-dir /var/cache/microfat/cache /usr/local/bin/myapp && \
+          microfat prewarm --max-payload-bytes=33554432 --cache-dir /var/cache/microfat/cache /usr/local/bin/myapp
       volumeMounts:
         - name: microfat-cache
           mountPath: /var/cache/microfat
@@ -84,7 +84,7 @@ spec:
       image: ghcr.io/example/myapp:latest
       env:
         - name: MICROFAT_CACHE_DIR
-          value: /var/cache/microfat
+          value: /var/cache/microfat/cache
         - name: MICROFAT_GC_PROFILE
           value: latency_critical
       securityContext:

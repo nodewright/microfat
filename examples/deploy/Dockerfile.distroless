@@ -1,17 +1,35 @@
 # syntax=docker/dockerfile:1
 # Turnkey distroless deployment recipe with optional node-cache prewarming.
 # Requires microfat >= v0.7.0 for --verify.
-FROM ghcr.io/nodewright/microfat:latest AS microfat
+# Stage tools from digest-pinned base + checksum-verified v0.6.0 stubs until
+# ghcr.io/nodewright/microfat v0.7.0 publishes.
+FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS microfat
+ARG TARGETARCH
+RUN set -eu; \
+    : "${TARGETARCH:=amd64}"; \
+    case "${TARGETARCH}" in \
+      amd64) stub_sha256="42b25c04135a3b468d8f21861e011590e66dbab0fc18acfec1d9b04015850d45" ;; \
+      arm64) stub_sha256="597b8a9d7a7a78b801d54e9627a9fb0b5d67d50099ee3a9c5bf415fa62b5316f" ;; \
+      *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    GOBIN=/usr/local/bin CGO_ENABLED=0 go install github.com/nodewright/microfat/cmd/microfat@45ab12ddeceea32977dab33c2e3fcf4e6e0a6b9d; \
+    archive="microfat_0.6.0_linux_${TARGETARCH}.tar.gz"; \
+    curl -fsSL "https://github.com/nodewright/microfat/releases/download/v0.6.0/${archive}" -o "/tmp/${archive}"; \
+    printf '%s  %s\n' "${stub_sha256}" "/tmp/${archive}" | sha256sum -c -; \
+    tar -xzf "/tmp/${archive}" -C /usr/local/bin microfat-stub-minimal microfat-stub; \
+    chmod 0755 /usr/local/bin/microfat-stub-minimal /usr/local/bin/microfat-stub; \
+    rm -f "/tmp/${archive}"
 
-FROM golang:1.27 AS builder
+FROM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 WORKDIR /src
 COPY --from=microfat /usr/local/bin/microfat /usr/local/bin/microfat-stub-minimal /usr/local/bin/microfat-stub /usr/local/bin/
 COPY . .
 
-ARG TARGETARCH=amd64
+ARG TARGETARCH
 ARG APP_PKG=./cmd/app
 ARG SOURCE_DATE_EPOCH=0
 RUN set -eu; mkdir -p /out /cache; \
+    : "${TARGETARCH:=amd64}"; \
     if [ "${TARGETARCH}" = "amd64" ]; then \
       CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -o /out/app-v1 "${APP_PKG}"; \
       CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -trimpath -buildvcs=false -o /out/app-v3 "${APP_PKG}"; \
@@ -33,7 +51,7 @@ RUN set -eu; mkdir -p /out /cache; \
       -o /out/app && \
     microfat prewarm --all --cache-dir /cache /out/app
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=builder --chmod=0555 /out/app /usr/local/bin/app
 COPY --from=builder --chown=65532:65532 /cache /var/cache/microfat/cache
 USER 65532:65532
