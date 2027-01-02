@@ -229,7 +229,18 @@ pub fn plan_v3_extraction(
     index: &V3ValidatedIndex<'_>,
     for_memfd: bool,
 ) -> Result<V3ExtractionPlan, &'static str> {
-    plan_v3_extraction_with_options(
+    plan_v3_extraction_with_mmap(limits, self_fd, mapped, index, for_memfd, for_memfd)
+}
+
+pub fn plan_v3_extraction_with_mmap(
+    limits: Option<CgroupLimits>,
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    for_memfd: bool,
+    allow_mmap_dst: bool,
+) -> Result<V3ExtractionPlan, &'static str> {
+    plan_v3_extraction_with_options_and_mmap(
         limits,
         self_fd,
         mapped,
@@ -237,6 +248,7 @@ pub fn plan_v3_extraction(
         for_memfd,
         online_cpu_count(),
         getenv_bytes(b"MICROFAT_V3_WORKERS\0"),
+        allow_mmap_dst,
     )
 }
 
@@ -246,6 +258,7 @@ struct V3BlockScan {
     max_block_compressed_size: usize,
     uses_zstd: bool,
     uses_lz4: bool,
+    needs_unfilt_buf: bool,
     has_inspected_zstd_win: bool,
     has_uninspected_zstd: bool,
     max_inspected_win: u64,
@@ -259,6 +272,7 @@ impl V3BlockScan {
             max_block_compressed_size: 0,
             uses_zstd: false,
             uses_lz4: false,
+            needs_unfilt_buf: false,
             has_inspected_zstd_win: false,
             has_uninspected_zstd: false,
             max_inspected_win: 0,
@@ -319,6 +333,8 @@ fn scan_v3_variant_blocks(
 ) -> Result<V3BlockScan, &'static str> {
     let word_count = (index.block_count as usize).div_ceil(64);
     let mut seen = vec![0u64; word_count];
+    let mut dup = vec![0u64; word_count];
+    let mut filtered_blk = vec![0u64; word_count];
     let mut scan = V3BlockScan::new();
     for ext_res in index.selected.extents(index.header.machine) {
         let ext = ext_res.map_err(|_| "invalid Format v3 extent descriptor")?;
@@ -328,7 +344,11 @@ fn scan_v3_variant_blocks(
         }
         let word = blk_idx / 64;
         let bit = 1u64 << (blk_idx % 64);
+        if ext.filtered {
+            filtered_blk[word] |= bit;
+        }
         if (seen[word] & bit) != 0 {
+            dup[word] |= bit;
             continue;
         }
         seen[word] |= bit;
@@ -337,6 +357,10 @@ fn scan_v3_variant_blocks(
             .ok_or("invalid Format v3 block metadata")?;
         scan.inspect_block(self_fd, mapped, &meta)?;
     }
+    scan.needs_unfilt_buf = dup
+        .iter()
+        .zip(filtered_blk.iter())
+        .any(|(&d, &f)| (d & f) != 0);
     if scan.unique_blocks == 0
         || scan.max_block_raw_size == 0
         || (scan.max_block_raw_size as u64) > V3_MAX_BLOCK_RAW_SIZE
@@ -554,6 +578,29 @@ pub fn plan_v3_extraction_with_options(
     online_cpus: usize,
     workers_override_raw: Option<&[u8]>,
 ) -> Result<V3ExtractionPlan, &'static str> {
+    plan_v3_extraction_with_options_and_mmap(
+        limits,
+        self_fd,
+        mapped,
+        index,
+        for_memfd,
+        online_cpus,
+        workers_override_raw,
+        for_memfd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_v3_extraction_with_options_and_mmap(
+    limits: Option<CgroupLimits>,
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    for_memfd: bool,
+    online_cpus: usize,
+    workers_override_raw: Option<&[u8]>,
+    allow_mmap_dst: bool,
+) -> Result<V3ExtractionPlan, &'static str> {
     let payload_i64 = i64::try_from(index.selected.uncompressed_size)
         .map_err(|_| "payload size overflows i64")?;
     let dict_i64 = match index.dict {
@@ -573,6 +620,11 @@ pub fn plan_v3_extraction_with_options(
     let uses_zstd = scan.uses_zstd;
     let uses_lz4 = scan.uses_lz4;
     let max_inspected_win = scan.max_inspected_win;
+    let unfilt_buf_mem = if scan.needs_unfilt_buf && (!for_memfd || !allow_mmap_dst) {
+        max_block_raw_size as i64
+    } else {
+        0
+    };
 
     let ceiling_opt = limits.and_then(|l| l.extraction_ceiling(for_memfd));
     let finite_ceiling = ceiling_opt.filter(|&c| c < UNLIMITED_CGROUP_V1_THRESHOLD);
@@ -582,6 +634,7 @@ pub fn plan_v3_extraction_with_options(
     let v3_fixed_overhead = V3_COPY_BUFFER_ALLOWANCE
         .saturating_add(lz4_worker_mem)
         .saturating_add(max_block_raw_size as i64)
+        .saturating_add(unfilt_buf_mem)
         .saturating_add(unmapped_comp_mem);
     let auto_cpu_cap = match limits {
         Some(l) => compute_v3_worker_cpu_cap(l.quota_us, l.period_us, online_cpus),
@@ -625,6 +678,7 @@ pub fn plan_v3_extraction_with_options(
         let eff_base = v3_fixed_overhead.saturating_add(zstd_mem);
         let eff_extra = V3_WORKER_STACK_BYTES
             .saturating_add(max_block_raw_size as i64)
+            .saturating_add(unfilt_buf_mem)
             .saturating_add(unmapped_comp_mem)
             .saturating_add(zstd_mem)
             .saturating_add(lz4_worker_mem);
@@ -692,6 +746,7 @@ pub fn plan_v3_extraction_with_options(
     let base_decoder = v3_fixed_overhead.saturating_add(zstd_worker_mem);
     let extra_worker = V3_WORKER_STACK_BYTES
         .saturating_add(max_block_raw_size as i64)
+        .saturating_add(unfilt_buf_mem)
         .saturating_add(unmapped_comp_mem)
         .saturating_add(zstd_worker_mem)
         .saturating_add(lz4_worker_mem);
@@ -1150,6 +1205,18 @@ fn run_v3_frontier_hasher(
     Ok(())
 }
 
+fn v3_write_err_msg(errno: i32) -> &'static str {
+    match errno {
+        libc::ENOSPC => {
+            "failed writing reconstructed Format v3 extent: no space left on device (ENOSPC)"
+        }
+        libc::EROFS => {
+            "failed writing reconstructed Format v3 extent: read-only file system (EROFS)"
+        }
+        _ => "failed writing reconstructed Format v3 extent",
+    }
+}
+
 fn run_v3_worker_inner(
     shared: &V3WorkerShared<'_>,
     mut frontier: Option<(&[V3Extent], &mut FastSha256, &mut usize)>,
@@ -1300,7 +1367,7 @@ fn run_v3_worker_inner(
                     )?;
                 }
                 pwrite_all_fd(shared.target_fd, &raw_buf[..raw_len], ext.variant_offset)
-                    .map_err(|_| "failed writing reconstructed Format v3 extent")?;
+                    .map_err(v3_write_err_msg)?;
             } else {
                 for indexed in job_exts {
                     let ext = &indexed.ext;
@@ -1315,10 +1382,10 @@ fn run_v3_worker_inner(
                             ext.filter_base_pos,
                         )?;
                         pwrite_all_fd(shared.target_fd, &unfilt_buf[..raw_len], ext.variant_offset)
-                            .map_err(|_| "failed writing reconstructed Format v3 extent")?;
+                            .map_err(v3_write_err_msg)?;
                     } else {
                         pwrite_all_fd(shared.target_fd, &raw_buf[..raw_len], ext.variant_offset)
-                            .map_err(|_| "failed writing reconstructed Format v3 extent")?;
+                            .map_err(v3_write_err_msg)?;
                     }
                 }
             }
@@ -3003,5 +3070,150 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mapped_mid.workers, 2);
+    }
+
+    #[test]
+    fn plan_v3_extraction_charges_unfilt_buf_only_when_non_mmap_and_shared_filtered() {
+        const MB: usize = 1024 * 1024;
+        const BLK_RAW: usize = 4 * MB;
+        // 3 extents: blk 0 (4 MiB, filtered twice -> needs_unfilt_buf=true), blk 1 (4 MiB, unfiltered).
+        let orig = vec![0x90u8; BLK_RAW * 3];
+        let blk0_sha = FastSha256::digest(&orig[..BLK_RAW]);
+        let blk1_sha = FastSha256::digest(&orig[BLK_RAW..2 * BLK_RAW]);
+        let pool = [
+            V3TestPoolEntry {
+                offset: 0,
+                compressed_size: BLK_RAW,
+                raw_size: BLK_RAW,
+                codec: 0,
+                sha256: blk0_sha,
+            },
+            V3TestPoolEntry {
+                offset: BLK_RAW as u64,
+                compressed_size: BLK_RAW,
+                raw_size: BLK_RAW,
+                codec: 0,
+                sha256: blk1_sha,
+            },
+        ];
+        let extents = [
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: 0,
+                len: BLK_RAW,
+                filter_base_pos: Some(0x1000),
+            },
+            V3TestExtent {
+                block_idx: 1,
+                variant_offset: BLK_RAW as u64,
+                len: BLK_RAW,
+                filter_base_pos: None,
+            },
+            V3TestExtent {
+                block_idx: 0,
+                variant_offset: (2 * BLK_RAW) as u64,
+                len: BLK_RAW,
+                filter_base_pos: Some(0x2000),
+            },
+        ];
+        let built = build_v3_archive_with_index(
+            Vec::new(),
+            orig,
+            &V3TestArchiveSpec {
+                machine: V3_MACHINE_X86_64,
+                dict: None,
+                pool: &pool,
+                variant_flags: V3_VARIANT_FLAG_FILTERED,
+                extents: &extents,
+            },
+        );
+        let idx_bytes = &built.bytes;
+        let idx_off = (BLK_RAW * 2) as u64;
+        let file_len = idx_off + (idx_bytes.len() as u64) + 56;
+        // SAFETY: static NUL-terminated string passed to `libc::memfd_create`.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"microfat-v3-unfilt-budget".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let fd = OwnedFd::from_raw(raw_fd);
+        // SAFETY: `fd` is an owned memfd; sizing creates sparse backing without 8 MiB allocation.
+        assert_eq!(
+            unsafe { libc::ftruncate(fd.as_raw_fd(), file_len as libc::off_t) },
+            0
+        );
+        pwrite_all_fd(fd.as_raw_fd(), idx_bytes, idx_off).unwrap();
+        let tr = microfat_stub_core::format::TrailerInfo {
+            index_offset: idx_off,
+            index_size: idx_bytes.len(),
+            expected_index_sha256: FastSha256::digest(idx_bytes),
+        };
+        let validated = verify_and_select_v3(
+            &tr,
+            idx_bytes,
+            HostCaps::Amd64(1),
+            &SelectionPolicy::default_none(),
+        )
+        .unwrap();
+        let mapped = MappedFile::try_map_fd(fd.as_raw_fd(), file_len).unwrap();
+
+        // Payload = 12 MiB, headroom = 64 MiB, raw_buf = 4 MiB, copy = 32 KiB.
+        // Without unfilt_buf (for_memfd=true, allow_mmap_dst=true):
+        //   1 worker = 12 + 64 + 4 + 0.03125 = 80.03 MiB
+        //   2 workers = + (0.5 + 4) = 84.53 MiB
+        // With unfilt_buf (!for_memfd || !allow_mmap_dst):
+        //   1 worker = 80.03 + 4 = 84.03 MiB
+        //   2 workers = 84.03 + (0.5 + 4 + 4) = 92.53 MiB
+        let ceiling_86m = CgroupLimits {
+            version: 2,
+            memory_limit: Some((86 * MB) as i64),
+            memory_high: None,
+            effective_memory_limit: Some((86 * MB) as i64),
+            live_memfd_ceiling: Some((86 * MB) as i64),
+            quota_us: 400_000,
+            period_us: 100_000,
+        };
+
+        let mmap_plan = plan_v3_extraction_with_options_and_mmap(
+            Some(ceiling_86m),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+            true,
+            4,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(mmap_plan.workers, 2);
+
+        let non_mmap_plan = plan_v3_extraction_with_options_and_mmap(
+            Some(ceiling_86m),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+            true,
+            4,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(non_mmap_plan.workers, 1);
+
+        // Cache path (`for_memfd=false`) also conservatively charges `unfilt_buf`: 1 worker at 86 MiB.
+        let cache_plan = plan_v3_extraction_with_options(
+            Some(ceiling_86m),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &validated,
+            false,
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cache_plan.workers, 1);
+
+        // ENOSPC & EROFS visibility in `v3_write_err_msg`.
+        assert!(v3_write_err_msg(libc::ENOSPC).contains("ENOSPC"));
+        assert!(v3_write_err_msg(libc::EROFS).contains("EROFS"));
+        assert!(!v3_write_err_msg(libc::EIO).contains("ENOSPC"));
     }
 }

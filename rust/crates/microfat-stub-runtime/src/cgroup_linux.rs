@@ -161,6 +161,42 @@ fn compute_level_live_ceiling(
     )
 }
 
+fn read_parsed_limit<T>(
+    c_path: &[u8],
+    parse: fn(&[u8]) -> Option<Option<T>>,
+) -> Result<Option<T>, ()> {
+    match read_nul_bounded(c_path, 128) {
+        Err(libc::ENOENT) => Ok(None),
+        Err(_) => Err(()),
+        Ok(bytes) => match parse(&bytes) {
+            Some(v) => Ok(v),
+            None => Err(()),
+        },
+    }
+}
+
+fn read_v1_cpu_limit(qc: &[u8], pc: &[u8]) -> Result<Option<(i64, i64)>, ()> {
+    let qb = match read_nul_bounded(qc, 128) {
+        Err(libc::ENOENT) => return Ok(None),
+        Err(_) => return Err(()),
+        Ok(b) => b,
+    };
+    match read_nul_bounded(pc, 128) {
+        Err(libc::ENOENT) => {
+            if qb.trim_ascii() == b"-1" {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+        Err(_) => Err(()),
+        Ok(pb) => match parse_cgroup_v1_cpu_quota_and_period(&qb, &pb) {
+            Some(v) => Ok(v),
+            None => Err(()),
+        },
+    }
+}
+
 pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option<CgroupLimits> {
     let root_c = path_join_cstr(root, b"");
     if !cstr_exists(&root_c) {
@@ -175,7 +211,7 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
 
     if is_v2 {
         let rel = v2_rel_opt?;
-        if !validate_rel_cgroup_path(&rel) {
+        if rel.is_empty() || !validate_rel_cgroup_path(&rel) {
             return None;
         }
         let mut min_max: Option<i64> = None;
@@ -192,18 +228,14 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
             let mut level_max: Option<i64> = None;
             let mut level_high: Option<i64> = None;
             let max_c = path_join_cstr(root, &append_subpath(dir_rel, b"memory.max"));
-            if let Ok(bytes) = read_nul_bounded(&max_c, 128) {
-                if let Some(Some(v)) = parse_cgroup_v2_memory_bytes(&bytes) {
-                    level_max = Some(v);
-                    min_max = Some(min_max.map_or(v, |m| m.min(v)));
-                }
+            if let Some(v) = read_parsed_limit(&max_c, parse_cgroup_v2_memory_bytes).ok()? {
+                level_max = Some(v);
+                min_max = Some(min_max.map_or(v, |m| m.min(v)));
             }
             let high_c = path_join_cstr(root, &append_subpath(dir_rel, b"memory.high"));
-            if let Ok(bytes) = read_nul_bounded(&high_c, 128) {
-                if let Some(Some(v)) = parse_cgroup_v2_memory_bytes(&bytes) {
-                    level_high = Some(v);
-                    min_high = Some(min_high.map_or(v, |m| m.min(v)));
-                }
+            if let Some(v) = read_parsed_limit(&high_c, parse_cgroup_v2_memory_bytes).ok()? {
+                level_high = Some(v);
+                min_high = Some(min_high.map_or(v, |m| m.min(v)));
             }
             if let Some(level_ceiling) = effective_memory_limit(level_max, level_high) {
                 if level_ceiling < UNLIMITED_CGROUP_V1_THRESHOLD {
@@ -218,15 +250,13 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
                 }
             }
             let cpu_c = path_join_cstr(root, &append_subpath(dir_rel, b"cpu.max"));
-            if let Ok(bytes) = read_nul_bounded(&cpu_c, 128) {
-                if let Some(Some((q, p))) = parse_cgroup_v2_cpu_max(&bytes) {
-                    let tighter = match min_quota_ratio {
-                        None => true,
-                        Some((mq, mp)) => (q as i128) * (mp as i128) < (mq as i128) * (p as i128),
-                    };
-                    if tighter {
-                        min_quota_ratio = Some((q, p));
-                    }
+            if let Some((q, p)) = read_parsed_limit(&cpu_c, parse_cgroup_v2_cpu_max).ok()? {
+                let tighter = match min_quota_ratio {
+                    None => true,
+                    Some((mq, mp)) => (q as i128) * (mp as i128) < (mq as i128) * (p as i128),
+                };
+                if tighter {
+                    min_quota_ratio = Some((q, p));
                 }
             }
             cur = parent_rel_slice(r);
@@ -258,29 +288,32 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
         Vec::new()
     };
 
+    let mut mem_resolved = false;
     let mut eff_mem: Option<i64> = None;
     let mut min_live_memfd: Option<i64> = None;
     if let Some(ref mrel) = v1_mem_rel {
-        if !mem_base.is_empty() && validate_rel_cgroup_path(mrel) {
+        if !validate_rel_cgroup_path(mrel) {
+            return None;
+        }
+        if !mrel.is_empty() && !mem_base.is_empty() && cstr_exists(&path_join_cstr(&mem_base, mrel))
+        {
+            mem_resolved = true;
             let mut cur: Option<&[u8]> = Some(mrel.as_slice());
             while let Some(r) = cur {
                 if !cstr_exists(&path_join_cstr(&mem_base, r)) {
                     return None;
                 }
                 let mc = path_join_cstr(&mem_base, &append_subpath(r, b"memory.limit_in_bytes"));
-                if let Ok(bytes) = read_nul_bounded(&mc, 128) {
-                    if let Some(Some(v)) = parse_cgroup_v1_memory_bytes(&bytes) {
-                        eff_mem = Some(eff_mem.map_or(v, |m| m.min(v)));
-                        let level_live = compute_level_live_ceiling(
-                            &mem_base,
-                            r,
-                            v,
-                            b"memory.usage_in_bytes",
-                            parse_cgroup_v1_memory_stat_non_reclaimable,
-                        );
-                        min_live_memfd =
-                            Some(min_live_memfd.map_or(level_live, |m| m.min(level_live)));
-                    }
+                if let Some(v) = read_parsed_limit(&mc, parse_cgroup_v1_memory_bytes).ok()? {
+                    eff_mem = Some(eff_mem.map_or(v, |m| m.min(v)));
+                    let level_live = compute_level_live_ceiling(
+                        &mem_base,
+                        r,
+                        v,
+                        b"memory.usage_in_bytes",
+                        parse_cgroup_v1_memory_stat_non_reclaimable,
+                    );
+                    min_live_memfd = Some(min_live_memfd.map_or(level_live, |m| m.min(level_live)));
                 }
                 cur = parent_rel_slice(r);
             }
@@ -301,9 +334,15 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
         Vec::new()
     };
 
+    let mut cpu_resolved = false;
     let mut min_quota_ratio: Option<(i64, i64)> = None;
     if let Some(ref crel) = v1_cpu_rel {
-        if !cpu_base.is_empty() && validate_rel_cgroup_path(crel) {
+        if !validate_rel_cgroup_path(crel) {
+            return None;
+        }
+        if !crel.is_empty() && !cpu_base.is_empty() && cstr_exists(&path_join_cstr(&cpu_base, crel))
+        {
+            cpu_resolved = true;
             let mut cur: Option<&[u8]> = Some(crel.as_slice());
             while let Some(r) = cur {
                 if !cstr_exists(&path_join_cstr(&cpu_base, r)) {
@@ -311,22 +350,22 @@ pub fn resolve_cgroup_limits_custom(root: &[u8], proc_path_nul: &[u8]) -> Option
                 }
                 let qc = path_join_cstr(&cpu_base, &append_subpath(r, b"cpu.cfs_quota_us"));
                 let pc = path_join_cstr(&cpu_base, &append_subpath(r, b"cpu.cfs_period_us"));
-                if let (Ok(qb), Ok(pb)) = (read_nul_bounded(&qc, 128), read_nul_bounded(&pc, 128)) {
-                    if let Some(Some((q, p))) = parse_cgroup_v1_cpu_quota_and_period(&qb, &pb) {
-                        let tighter = match min_quota_ratio {
-                            None => true,
-                            Some((mq, mp)) => {
-                                (q as i128) * (mp as i128) < (mq as i128) * (p as i128)
-                            }
-                        };
-                        if tighter {
-                            min_quota_ratio = Some((q, p));
-                        }
+                if let Some((q, p)) = read_v1_cpu_limit(&qc, &pc).ok()? {
+                    let tighter = match min_quota_ratio {
+                        None => true,
+                        Some((mq, mp)) => (q as i128) * (mp as i128) < (mq as i128) * (p as i128),
+                    };
+                    if tighter {
+                        min_quota_ratio = Some((q, p));
                     }
                 }
                 cur = parent_rel_slice(r);
             }
         }
+    }
+
+    if !mem_resolved && !cpu_resolved {
+        return None;
     }
 
     let (quota_us, period_us) = min_quota_ratio.unwrap_or((0, 0));
@@ -508,5 +547,119 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&v1_dir);
+    }
+
+    #[test]
+    fn v1_partial_controller_preservation_trailing_bytes_and_corrupt_files() {
+        // 1. Missing cpu subpath preserves resolved memory limit (and vice versa).
+        let dir = make_temp_dir("v1-partial");
+        let mem_app = dir.join("memory").join("app");
+        let cpu_root = dir.join("cpu");
+        fs::create_dir_all(&mem_app).unwrap();
+        fs::create_dir_all(&cpu_root).unwrap();
+        fs::write(mem_app.join("memory.limit_in_bytes"), b"268435456\n").unwrap();
+        fs::write(cpu_root.join("cpu.cfs_quota_us"), b"200000\n").unwrap();
+        fs::write(cpu_root.join("cpu.cfs_period_us"), b"100000\n").unwrap();
+
+        let proc_miss_cpu = dir.join("proc_miss_cpu");
+        fs::write(&proc_miss_cpu, b"5:memory:/app\n4:cpu:/missing\n").unwrap();
+        let proc_miss_cpu_c = bytes_to_cstr(proc_miss_cpu.as_os_str().as_bytes()).unwrap();
+        let lim_mem_only =
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_miss_cpu_c).unwrap();
+        assert_eq!(lim_mem_only.version, 1);
+        assert_eq!(lim_mem_only.effective_memory_limit, Some(268_435_456));
+        assert_eq!(lim_mem_only.quota_us, 0);
+
+        let proc_miss_both = dir.join("proc_miss_both");
+        fs::write(&proc_miss_both, b"5:memory:/missing\n4:cpu:/missing\n").unwrap();
+        let proc_miss_both_c = bytes_to_cstr(proc_miss_both.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_miss_both_c),
+            None
+        );
+
+        let cpu_app = cpu_root.join("app");
+        fs::create_dir_all(&cpu_app).unwrap();
+        fs::write(cpu_app.join("cpu.cfs_quota_us"), b"150000\n").unwrap();
+        fs::write(cpu_app.join("cpu.cfs_period_us"), b"100000\n").unwrap();
+        let proc_miss_mem = dir.join("proc_miss_mem");
+        fs::write(&proc_miss_mem, b"5:memory:/missing\n4:cpu:/app\n").unwrap();
+        let proc_miss_mem_c = bytes_to_cstr(proc_miss_mem.as_os_str().as_bytes()).unwrap();
+        let lim_cpu_only =
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_miss_mem_c).unwrap();
+        assert_eq!(lim_cpu_only.version, 1);
+        assert_eq!(lim_cpu_only.effective_memory_limit, None);
+        assert_eq!(lim_cpu_only.quota_us, 150_000);
+        assert_eq!(lim_cpu_only.period_us, 100_000);
+
+        // Path-escape on one controller fails closed even when the other is valid.
+        let proc_esc = dir.join("proc_esc");
+        fs::write(&proc_esc, b"5:memory:/app\n4:cpu:/../escape\n").unwrap();
+        let proc_esc_c = bytes_to_cstr(proc_esc.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_esc_c),
+            None
+        );
+
+        // 2. Corrupt v1 limit files fail closed.
+        fs::write(mem_app.join("memory.limit_in_bytes"), b"corrupt\n").unwrap();
+        let proc_both = dir.join("proc_both");
+        fs::write(&proc_both, b"5:memory:/app\n4:cpu:/app\n").unwrap();
+        let proc_both_c = bytes_to_cstr(proc_both.as_os_str().as_bytes()).unwrap();
+        assert_eq!(
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_both_c),
+            None
+        );
+        fs::write(mem_app.join("memory.limit_in_bytes"), b"268435456\n").unwrap();
+        fs::write(cpu_app.join("cpu.cfs_quota_us"), b"bad\n").unwrap();
+        assert_eq!(
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_both_c),
+            None
+        );
+        // Finite quota with missing period fails closed; unlimited -1 with missing period succeeds.
+        fs::remove_file(cpu_app.join("cpu.cfs_period_us")).unwrap();
+        fs::write(cpu_app.join("cpu.cfs_quota_us"), b"200000\n").unwrap();
+        assert_eq!(
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_both_c),
+            None
+        );
+        fs::write(cpu_root.join("cpu.cfs_quota_us"), b"-1\n").unwrap();
+        fs::write(cpu_app.join("cpu.cfs_quota_us"), b"-1\n").unwrap();
+        let lim_unlim_cpu =
+            resolve_cgroup_limits_custom(dir.as_os_str().as_bytes(), &proc_both_c).unwrap();
+        assert_eq!(lim_unlim_cpu.effective_memory_limit, Some(268_435_456));
+        assert_eq!(lim_unlim_cpu.quota_us, 0);
+
+        // 3. Corrupt v2 limit files fail closed, and trailing `\r`/space/`\t` cgroupfs names resolve.
+        let v2_dir = make_temp_dir("v2-corrupt-ws");
+        let v2_root = v2_dir.join("sys");
+        let v2_ws = v2_root.join("app\r");
+        fs::create_dir_all(&v2_ws).unwrap();
+        fs::write(v2_root.join("cgroup.controllers"), b"memory cpu\n").unwrap();
+        fs::write(v2_ws.join("memory.max"), b"134217728\n").unwrap();
+        let v2_proc = v2_dir.join("proc");
+        fs::write(&v2_proc, b"0::/app\r\n").unwrap();
+        let v2_proc_c = bytes_to_cstr(v2_proc.as_os_str().as_bytes()).unwrap();
+        let v2_lim =
+            resolve_cgroup_limits_custom(v2_root.as_os_str().as_bytes(), &v2_proc_c).unwrap();
+        assert_eq!(v2_lim.effective_memory_limit, Some(134_217_728));
+
+        for (bad_file, bad_val) in [
+            ("memory.max", b"bogus\n".as_slice()),
+            ("memory.high", b"-5\n".as_slice()),
+            ("cpu.max", b"200000\n".as_slice()),
+        ] {
+            let p = v2_ws.join(bad_file);
+            fs::write(&p, bad_val).unwrap();
+            assert_eq!(
+                resolve_cgroup_limits_custom(v2_root.as_os_str().as_bytes(), &v2_proc_c),
+                None,
+                "corrupt v2 {bad_file} must fail closed"
+            );
+            let _ = fs::remove_file(&p);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&v2_dir);
     }
 }

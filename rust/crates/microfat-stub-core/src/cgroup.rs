@@ -939,10 +939,12 @@ mod parsers_and_policy {
     /// Slice tuple `(hid, controllers, relpath)` parsed from a `/proc/self/cgroup` line.
     pub type ProcCgroupLine<'a> = (&'a [u8], &'a [u8], &'a [u8]);
 
-    /// Parses one `/proc/self/cgroup` line (`hid:controllers:relpath`) without nested iterators.
+    /// Parses one `/proc/self/cgroup` line (`hid:controllers:relpath`) without nested iterators,
+    /// stripping only a single trailing `\n` and preserving trailing `\r`, space, and tab bytes in `relpath`.
     pub fn parse_proc_cgroup_line(raw_line: &[u8]) -> Option<ProcCgroupLine<'_>> {
-        let line = trim_ascii_ws(raw_line);
-        if line.is_empty() || line[0] == b'#' {
+        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let trimmed = trim_ascii_ws(line);
+        if trimmed.is_empty() || trimmed[0] == b'#' {
             return None;
         }
         let mut c1 = None;
@@ -964,7 +966,7 @@ mod parsers_and_policy {
         Some((
             trim_ascii_ws(&line[..first]),
             trim_ascii_ws(&line[first + 1..second]),
-            trim_ascii_ws(&line[second + 1..]),
+            &line[second + 1..],
         ))
     }
 
@@ -991,7 +993,7 @@ mod parsers_and_policy {
                 let ctrl = trim_ascii_ws(c);
                 if ctrl == b"memory" {
                     v1_mem = Some(rel);
-                } else if ctrl == b"cpu" || (ctrl == b"cpu,cpuacct" && v1_cpu.is_none()) {
+                } else if ctrl == b"cpu" {
                     v1_cpu = Some(rel);
                 }
             }
@@ -1333,13 +1335,42 @@ mod tests {
         assert_eq!(parse_cgroup_v1_cpu_quota_and_period(b"0", b"100"), None);
 
         let proc_raw =
-            b"# comment\n0::/user.slice\n1:memory:/m\n2:cpu,cpuacct:/c\n3:cpu:/c2\nbad\n";
+            b"# comment\n  # indented\r\n0::/user.slice\n1:memory:/m\n2:cpu,cpuacct:/c\n3:cpu:/c2\nbad\n";
         assert_eq!(
             parse_proc_cgroup_slices(proc_raw),
             (
                 Some(b"/user.slice".as_slice()),
                 Some(b"/m".as_slice()),
                 Some(b"/c2".as_slice())
+            )
+        );
+        assert_eq!(
+            parse_proc_cgroup_line(b"0::/app\r\n"),
+            Some((b"0".as_slice(), b"".as_slice(), b"/app\r".as_slice()))
+        );
+        assert_eq!(
+            parse_proc_cgroup_line(b"0::/app \n"),
+            Some((b"0".as_slice(), b"".as_slice(), b"/app ".as_slice()))
+        );
+        assert_eq!(
+            parse_proc_cgroup_line(b"0::/app\t\n"),
+            Some((b"0".as_slice(), b"".as_slice(), b"/app\t".as_slice()))
+        );
+        assert_eq!(
+            parse_proc_cgroup_line(b" 1 : cpu,cpuacct : /app\t\r\n"),
+            Some((
+                b"1".as_slice(),
+                b"cpu,cpuacct".as_slice(),
+                b" /app\t\r".as_slice()
+            ))
+        );
+        assert_eq!(parse_proc_cgroup_line(b"   \r\n"), None);
+        assert_eq!(
+            parse_proc_cgroup_slices(b"0::/app\r\n1:memory:/m \n2:cpu,cpuacct:/c\t\r\n"),
+            (
+                Some(b"/app\r".as_slice()),
+                Some(b"/m ".as_slice()),
+                Some(b"/c\t\r".as_slice())
             )
         );
 
@@ -1633,6 +1664,12 @@ mod kani_proofs {
         kani::cover!(parsed.is_none());
         if let Some((hid, ctrls, rel)) = parsed {
             assert!(hid.len() + ctrls.len() + rel.len() <= len);
+            let line = slice.strip_suffix(b"\n").unwrap_or(slice);
+            if let Some(&last) = line.last() {
+                if matches!(last, b'\r' | b' ' | b'\t') {
+                    assert_eq!(rel.last(), Some(&last));
+                }
+            }
         }
     }
 

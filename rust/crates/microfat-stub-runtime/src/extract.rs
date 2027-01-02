@@ -1011,11 +1011,34 @@ pub fn check_extraction_budget(
     dict: Option<DictMeta>,
     for_memfd: bool,
 ) -> Result<u64, &'static str> {
+    check_extraction_budget_with_mmap(limits, self_fd, mapped, variant, dict, for_memfd, true)
+}
+
+pub fn check_extraction_budget_with_mmap(
+    limits: Option<CgroupLimits>,
+    self_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    variant: &SelectedVariant<'_>,
+    dict: Option<DictMeta>,
+    for_memfd: bool,
+    allow_mmap_dst: bool,
+) -> Result<u64, &'static str> {
     const FALLBACK_MAX_WINDOW: u64 =
         ((ZSTD_FALLBACK_ALLOWANCE - DEFAULT_ZSTD_OVERHEAD_BYTES) / 2) as u64;
 
     let payload_i64 =
         i64::try_from(variant.uncompressed_size).map_err(|_| "payload size overflows i64")?;
+    // Non-mmap memfd extraction for Zstd/LZ4 allocates heap `full_dst` alongside tmpfs `memfd` pages.
+    let effective_payload = if for_memfd
+        && !allow_mmap_dst
+        && matches!(variant.compression, Compression::Lz4 | Compression::Zstd)
+    {
+        payload_i64
+            .checked_mul(2)
+            .ok_or("extraction memory budget overflow")?
+    } else {
+        payload_i64
+    };
     let dict_i64 = match dict {
         Some(d) => i64::try_from(d.size).map_err(|_| "dictionary size overflows i64")?,
         None => 0,
@@ -1053,7 +1076,7 @@ pub fn check_extraction_budget(
                 retained_for_zstd,
                 payload_i64,
                 dict_i64,
-                payload_i64,
+                effective_payload,
             ) {
                 Ok(w) => {
                     if inspected_win.is_none() {
@@ -1077,7 +1100,7 @@ pub fn check_extraction_budget(
                                 ),
                                 payload_i64,
                                 dict_i64,
-                                payload_i64,
+                                effective_payload,
                             ) {
                                 let bounded_eff_win = if inspected_win.is_none() {
                                     let payload_bound =
@@ -1103,7 +1126,7 @@ pub fn check_extraction_budget(
                                         .checked_add(extra_compressed)
                                         .and_then(|dec| {
                                             extraction_memory(
-                                                payload_i64,
+                                                effective_payload,
                                                 dict_i64,
                                                 dec,
                                                 DEFAULT_MIN_HEADROOM_BYTES,
@@ -1147,7 +1170,7 @@ pub fn check_extraction_budget(
     };
 
     let estimate = extraction_memory(
-        payload_i64,
+        effective_payload,
         dict_i64,
         decoder_i64,
         DEFAULT_MIN_HEADROOM_BYTES,
@@ -2085,6 +2108,99 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_extraction_budget_charges_double_payload_for_non_mmap_memfd_zstd_and_lz4() {
+        const MB: u64 = 1024 * 1024;
+        // Build a mapped memfd with a minimal single-segment Zstd frame header so window inspection succeeds.
+        let raw_fd =
+            unsafe { libc::memfd_create(c"microfat-2x-budget".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let fd = crate::io::OwnedFd::from_raw(raw_fd);
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 4096) }, 0);
+        write_all_fd(
+            fd.as_raw_fd(),
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x10, 0x01, 0x00, 0x00],
+        )
+        .unwrap();
+        let mapped = MappedFile::try_map_fd(fd.as_raw_fd(), 4096).unwrap();
+
+        let limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some((150 * MB) as i64),
+            memory_high: None,
+            effective_memory_limit: Some((150 * MB) as i64),
+            live_memfd_ceiling: Some((135 * MB) as i64),
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+
+        for codec in [Compression::Zstd, Compression::Lz4] {
+            let var = SelectedVariant {
+                level: b"v3",
+                offset: 0,
+                compressed_size: 4096,
+                uncompressed_size: 40 * MB,
+                sha256: [0; 32],
+                compression: codec,
+                rank: 3,
+            };
+            // Mmap memfd (1x = 40 + <=12 + 64 <= 116 MiB <= 135 MiB): allowed.
+            assert!(check_extraction_budget_with_mmap(
+                Some(limits),
+                fd.as_raw_fd(),
+                Some(&mapped),
+                &var,
+                None,
+                true,
+                true,
+            )
+            .is_ok());
+            // Non-mmap memfd (2x = 80 + <=12 + 64 >= 148 MiB > 135 MiB): rejected.
+            assert!(check_extraction_budget_with_mmap(
+                Some(limits),
+                fd.as_raw_fd(),
+                Some(&mapped),
+                &var,
+                None,
+                true,
+                false,
+            )
+            .is_err());
+            // Cache path (for_memfd=false, !allow_mmap_dst): uses 1x <= 150 MiB -> allowed.
+            assert!(check_extraction_budget_with_mmap(
+                Some(limits),
+                fd.as_raw_fd(),
+                Some(&mapped),
+                &var,
+                None,
+                false,
+                false,
+            )
+            .is_ok());
+        }
+
+        // Compression::None streams in 256 KiB chunks (no full_dst), so !allow_mmap_dst remains 1x.
+        let none_var = SelectedVariant {
+            level: b"v3",
+            offset: 0,
+            compressed_size: 60 * MB,
+            uncompressed_size: 60 * MB,
+            sha256: [0; 32],
+            compression: Compression::None,
+            rank: 3,
+        };
+        assert!(check_extraction_budget_with_mmap(
+            Some(limits),
+            fd.as_raw_fd(),
+            Some(&mapped),
+            &none_var,
+            None,
+            true,
+            false,
+        )
+        .is_ok());
     }
 
     fn zstd_compress_raw_uncompressed_frame(raw: &[u8]) -> Vec<u8> {
