@@ -1633,6 +1633,65 @@ where
     Ok(())
 }
 
+/// Computes and verifies the canonical `fs-verity` SHA-256 Merkle root digest over
+/// `[0, expected_size)` of an open readable descriptor (`mmap` fast path with `pread` fallback).
+pub fn verify_fd_fsverity(
+    fd: libc::c_int,
+    expected_size: u64,
+    expected_verity: &[u8; 32],
+) -> Result<(), &'static str> {
+    let actual = if let Some(st) = crate::io::fstat_fd(fd) {
+        #[allow(clippy::unnecessary_cast)]
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            let actual_sz = u64::try_from(st.st_size).map_err(|_| "cached entry truncated")?;
+            if actual_sz < expected_size {
+                return Err("cached entry truncated");
+            }
+            if actual_sz > expected_size {
+                return Err("cached entry exceeds expected size");
+            }
+            if let Some(m) = MappedFile::try_map_fd(fd, expected_size) {
+                let digest = crate::fsverity::compute_fsverity_sha256(m.as_slice());
+                if digest != *expected_verity {
+                    return Err("reconstructed Format v3 payload fs-verity digest mismatch");
+                }
+                return Ok(());
+            }
+        }
+        stream_fd_fsverity(fd, expected_size)?
+    } else {
+        stream_fd_fsverity(fd, expected_size)?
+    };
+    if actual != *expected_verity {
+        return Err("reconstructed Format v3 payload fs-verity digest mismatch");
+    }
+    Ok(())
+}
+
+fn stream_fd_fsverity(fd: libc::c_int, expected_size: u64) -> Result<[u8; 32], &'static str> {
+    let mut hasher = FsVerityHasher::new();
+    let mut buf = vec![0u8; V3_L1_COPY_CHUNK_SIZE];
+    let mut total = 0u64;
+    while total < expected_size {
+        let take = cmp::min(buf.len() as u64, expected_size - total) as usize;
+        let n = crate::io::pread_up_to(fd, &mut buf[..take], total)
+            .map_err(|_| "read error hashing fs-verity descriptor")?;
+        if n == 0 {
+            return Err("cached entry truncated");
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let mut extra = [0u8; 1];
+    if crate::io::pread_up_to(fd, &mut extra, expected_size)
+        .map_err(|_| "read error hashing fs-verity descriptor")?
+        > 0
+    {
+        return Err("cached entry exceeds expected size");
+    }
+    Ok(hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

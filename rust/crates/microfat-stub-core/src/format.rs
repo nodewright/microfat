@@ -138,6 +138,48 @@ pub fn validate_dict_bounds(
     }))
 }
 
+/// Rejects non-zero dictionary offset, ID, or SHA-256 digest length when `dict_size_i == 0`.
+#[inline]
+pub const fn validate_zero_size_dict_metadata(
+    dict_off_i: i64,
+    dict_size_i: i64,
+    dict_id: u32,
+    dict_sha_len: usize,
+) -> Result<(), FormatError> {
+    if dict_size_i == 0 && (dict_off_i != 0 || dict_id != 0 || dict_sha_len != 0) {
+        return Err(FormatError::InvalidDict);
+    }
+    Ok(())
+}
+
+/// Maps a canonical AMD64 (`1..=4`) or ARM64 (`80..=95`) rank to a unique bit in a `u32` mask.
+#[inline]
+pub const fn rank_bit_for_canonical_level(rank: u8) -> Option<u32> {
+    match rank {
+        1..=4 => Some(1u32 << (rank as u32)),
+        80..=95 => Some(1u32 << ((rank - 80) as u32)),
+        _ => None,
+    }
+}
+
+/// Validates one variant's byte bounds and enforces monotonic segment ordering (`offset >= last_end`
+/// when `has_prev` is true).
+#[inline]
+pub fn check_v2_monotonic_bounds(
+    off_i: i64,
+    comp_i: i64,
+    uncomp_i: i64,
+    index_offset: u64,
+    has_prev: bool,
+    last_end: u64,
+) -> Result<SegmentSpan, FormatError> {
+    let span = validate_variant_bounds(off_i, comp_i, uncomp_i, index_offset, None, &[])?;
+    if has_prev && span.start < last_end {
+        return Err(FormatError::OverlappingSegments);
+    }
+    Ok(span)
+}
+
 /// Validates one variant's byte bounds and checks disjointness against the optional dictionary
 /// and all previously validated variant segments.
 pub fn validate_variant_bounds(
@@ -301,20 +343,21 @@ impl<'a> Cursor<'a> {
 fn decode_one_variant<'a>(
     cur: &mut Cursor<'a>,
     index_offset: u64,
-    dict_span: Option<SegmentSpan>,
-    prev_spans: &[SegmentSpan],
+    has_prev: bool,
+    last_end: u64,
     arch: TargetArch,
-) -> Result<(SelectedVariant<'a>, SegmentSpan), FormatError> {
+) -> Result<(SelectedVariant<'a>, SegmentSpan, u32), FormatError> {
     let lvl_len = cur.u8()? as usize;
     let level = cur.take(lvl_len)?;
-    if level.is_empty() {
+    let rank = parse_level_rank(arch, level);
+    let Some(rank_bit) = rank_bit_for_canonical_level(rank) else {
         return Err(FormatError::InvalidVariantBounds);
-    }
+    };
     let off_i = cur.i64_le()?;
     let comp_i = cur.i64_le()?;
     let uncomp_i = cur.i64_le()?;
     let span =
-        validate_variant_bounds(off_i, comp_i, uncomp_i, index_offset, dict_span, prev_spans)?;
+        check_v2_monotonic_bounds(off_i, comp_i, uncomp_i, index_offset, has_prev, last_end)?;
     let offset = off_i as u64;
     let compressed_size = comp_i as u64;
     let uncompressed_size = uncomp_i as u64;
@@ -332,7 +375,6 @@ fn decode_one_variant<'a>(
         _ => return Err(FormatError::UnsupportedCompression),
     };
 
-    let rank = parse_level_rank(arch, level);
     Ok((
         SelectedVariant {
             level,
@@ -344,6 +386,7 @@ fn decode_one_variant<'a>(
             rank,
         },
         span,
+        rank_bit,
     ))
 }
 
@@ -391,6 +434,7 @@ fn parse_v2_index_internal<'a, F: FnMut(SelectedVariant<'a>)>(
 
     let dict_sha_len = cur.u8()? as usize;
     let dict_sha_ascii = cur.take(dict_sha_len)?;
+    validate_zero_size_dict_metadata(dict_off_i, dict_size_i, dict_id, dict_sha_len)?;
 
     let dict = if let Some(ds) = dict_span {
         let d_hash = decode_hex_digest(dict_sha_ascii).ok_or(FormatError::InvalidChecksum)?;
@@ -408,6 +452,11 @@ fn parse_v2_index_internal<'a, F: FnMut(SelectedVariant<'a>)>(
     let target_os = cur.take(os_len)?;
     let arch_len = cur.u8()? as usize;
     let target_arch = cur.take(arch_len)?;
+    let parsed_arch = match target_arch {
+        b"amd64" => TargetArch::Amd64,
+        b"arm64" => TargetArch::Arm64,
+        _ => return Err(FormatError::ArchMismatch),
+    };
     if !expected_arch.is_empty() && target_arch != expected_arch {
         return Err(FormatError::ArchMismatch);
     }
@@ -418,41 +467,20 @@ fn parse_v2_index_internal<'a, F: FnMut(SelectedVariant<'a>)>(
         return Err(FormatError::ZeroVariants);
     }
 
-    const FAST_SPANS: usize = 32;
-    let mut stack_spans = [SegmentSpan { start: 0, end: 0 }; FAST_SPANS];
-    let variants_start = cur.pos;
+    let rank_arch = rank_arch_opt.unwrap_or(parsed_arch);
+    let mut last_end = dict_span.map_or(0, |d| d.end);
+    let mut has_prev = dict_span.is_some();
+    let mut seen_ranks_mask: u32 = 0;
 
-    let rank_arch = rank_arch_opt.unwrap_or(match target_arch {
-        b"arm64" => TargetArch::Arm64,
-        _ => TargetArch::Amd64,
-    });
-    for i in 0..variant_count {
-        let check_slice = if i < FAST_SPANS {
-            &stack_spans[..i]
-        } else {
-            &[]
-        };
-        let (mut cand, span) =
-            decode_one_variant(&mut cur, index_offset, dict_span, check_slice, rank_arch)?;
-        if rank_arch_opt.is_none() && target_arch != b"amd64" && target_arch != b"arm64" {
-            cand.rank = 0;
+    for _ in 0..variant_count {
+        let (cand, span, rank_bit) =
+            decode_one_variant(&mut cur, index_offset, has_prev, last_end, rank_arch)?;
+        if (seen_ranks_mask & rank_bit) != 0 {
+            return Err(FormatError::InvalidVariantBounds);
         }
-        if i < FAST_SPANS {
-            stack_spans[i] = span;
-        } else {
-            // Re-scan prior entries without allocation when variant_count > 32.
-            let mut scan = Cursor {
-                data: index_bytes,
-                pos: variants_start,
-            };
-            for _ in 0..i {
-                let (_, prev_span) =
-                    decode_one_variant(&mut scan, index_offset, dict_span, &[], rank_arch)?;
-                if spans_overlap(span, prev_span) {
-                    return Err(FormatError::OverlappingSegments);
-                }
-            }
-        }
+        seen_ranks_mask |= rank_bit;
+        last_end = span.end;
+        has_prev = true;
         on_variant(cand);
     }
 
@@ -736,8 +764,13 @@ mod tests {
             validate_variant_bounds(95, 10, 10, 100, None, &[]),
             Err(FormatError::InvalidVariantBounds)
         );
+        let v_span = validate_variant_bounds(10, 10, 10, 100, None, &[]).unwrap();
         assert_eq!(
             validate_variant_bounds(15, 10, 10, 100, dspan, &[]),
+            Err(FormatError::OverlappingSegments)
+        );
+        assert_eq!(
+            validate_variant_bounds(15, 10, 10, 100, None, &[v_span]),
             Err(FormatError::OverlappingSegments)
         );
 
@@ -848,22 +881,152 @@ mod tests {
             parse_and_select_v2_index(&dict_idx, 2000, b"amd64", HostCaps::Amd64(1)).unwrap();
         assert_eq!(parsed_dict.dict.unwrap().id, 7);
 
-        // > 32 variants exercises the no-alloc re-scan path
-        let mut specs: Vec<TestVariantSpec<'_>> = Vec::new();
-        for k in 0..34i64 {
-            specs.push((b"v1", 100 + k * 10, 5, 10, b"zstd"));
+        // Up to 16 distinct canonical ARM64 levels are accepted cleanly in monotonic order.
+        let arm_levels: [&[u8]; 16] = [
+            b"v8.0", b"v8.1", b"v8.2", b"v8.3", b"v8.4", b"v8.5", b"v8.6", b"v8.7", b"v8.8",
+            b"v8.9", b"v9.0", b"v9.1", b"v9.2", b"v9.3", b"v9.4", b"v9.5",
+        ];
+        let mut arm_specs: Vec<TestVariantSpec<'_>> = Vec::new();
+        for (k, lvl) in arm_levels.iter().enumerate() {
+            arm_specs.push((lvl, 100 + (k as i64) * 10, 5, 10, b"zstd"));
         }
-        let many = build_valid_index(b"amd64", &specs);
+        let many_arm = build_valid_index(b"arm64", &arm_specs);
         assert_eq!(
-            parse_and_select_v2_index(&many, 5000, b"amd64", HostCaps::Amd64(1))
-                .unwrap()
-                .variant_count,
-            34
+            parse_and_select_v2_index(
+                &many_arm,
+                5000,
+                b"arm64",
+                HostCaps::Arm64(ARM_LVL_V8_0 | ARM_LVL_V8_5 | ARM_LVL_V9_0),
+            )
+            .unwrap()
+            .variant_count,
+            16
         );
-        specs[33] = (b"v1", 100, 5, 10, b"zstd");
-        let many_overlap = build_valid_index(b"amd64", &specs);
+        // Non-monotonic segment ordering (later variant before earlier variant) fails closed.
+        arm_specs.swap(14, 15);
+        let non_monotonic = build_valid_index(b"arm64", &arm_specs);
         assert_eq!(
-            parse_and_select_v2_index(&many_overlap, 5000, b"amd64", HostCaps::Amd64(1)),
+            parse_and_select_v2_index(
+                &non_monotonic,
+                5000,
+                b"arm64",
+                HostCaps::Arm64(ARM_LVL_V8_0),
+            ),
+            Err(FormatError::OverlappingSegments)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicates_noncanonical_levels_unknown_arch_and_zero_dict_metadata() {
+        assert!(rank_bit_for_canonical_level(0).is_none());
+        assert!(rank_bit_for_canonical_level(1).is_some());
+        assert!(rank_bit_for_canonical_level(80).is_some());
+
+        // 1. Duplicate canonical variant ranks fail in both parse_and_select_v2_index and parse_v2_index_all.
+        let dup_amd = build_valid_index(
+            b"amd64",
+            &[(b"v1", 100, 10, 20, b"zstd"), (b"v1", 120, 10, 20, b"zstd")],
+        );
+        assert_eq!(
+            parse_and_select_v2_index(&dup_amd, 500, b"amd64", HostCaps::Amd64(1)),
+            Err(FormatError::InvalidVariantBounds)
+        );
+        assert_eq!(
+            parse_v2_index_all(&dup_amd, 500, |_| {}),
+            Err(FormatError::InvalidVariantBounds)
+        );
+
+        let dup_arm = build_valid_index(
+            b"arm64",
+            &[
+                (b"v8.0", 100, 10, 20, b"zstd"),
+                (b"v8.0", 120, 10, 20, b"zstd"),
+            ],
+        );
+        assert_eq!(
+            parse_v2_index_all(&dup_arm, 500, |_| {}),
+            Err(FormatError::InvalidVariantBounds)
+        );
+
+        // 2. Non-canonical or unknown variant levels (`rank == 0`) fail closed.
+        for bad_lvl in [b"amd64_v3".as_slice(), b"V3", b"v5", b"v8.0-extra"] {
+            let non_canon = build_valid_index(b"amd64", &[(bad_lvl, 100, 10, 20, b"zstd")]);
+            assert_eq!(
+                parse_v2_index_all(&non_canon, 500, |_| {}),
+                Err(FormatError::InvalidVariantBounds)
+            );
+            assert_eq!(
+                parse_and_select_v2_index(&non_canon, 500, b"amd64", HostCaps::Amd64(4)),
+                Err(FormatError::InvalidVariantBounds)
+            );
+        }
+
+        // 3. Unrecognized target_arch fails before variant decoding in both parse_v2_index_all and select.
+        let bad_arch = build_valid_index(b"riscv64", &[(b"v1", 100, 10, 20, b"zstd")]);
+        assert_eq!(
+            parse_v2_index_all(&bad_arch, 500, |_| {}),
+            Err(FormatError::ArchMismatch)
+        );
+        assert_eq!(
+            parse_and_select_v2_index(&bad_arch, 500, b"amd64", HostCaps::Amd64(1)),
+            Err(FormatError::ArchMismatch)
+        );
+
+        // 4. Zero-size dictionary with non-zero offset, ID, or SHA-256 fails closed.
+        let base = build_valid_index(b"amd64", &[(b"v1", 100, 10, 20, b"zstd")]);
+        // dict_off at bytes 14..22
+        let mut nonzero_off = base.clone();
+        nonzero_off[14..22].copy_from_slice(&50u64.to_le_bytes());
+        assert_eq!(
+            parse_v2_index_all(&nonzero_off, 500, |_| {}),
+            Err(FormatError::InvalidDict)
+        );
+        // dict_id at bytes 30..34
+        let mut nonzero_id = base.clone();
+        nonzero_id[30..34].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            parse_v2_index_all(&nonzero_id, 500, |_| {}),
+            Err(FormatError::InvalidDict)
+        );
+        // dict_sha_len at byte 34 (insert 1-byte SHA with dict_size == 0)
+        let mut nonzero_sha = Vec::new();
+        nonzero_sha.extend_from_slice(&base[..34]);
+        nonzero_sha.push(1);
+        nonzero_sha.push(b'a');
+        nonzero_sha.extend_from_slice(&base[35..]);
+        assert_eq!(
+            parse_v2_index_all(&nonzero_sha, 500, |_| {}),
+            Err(FormatError::InvalidDict)
+        );
+
+        // 5. Variant placed before non-empty dictionary (non-monotonic relative to dict end) fails closed.
+        let mut dict_before_var = Vec::new();
+        dict_before_var.extend_from_slice(INDEX_MAGIC_V2);
+        dict_before_var.extend_from_slice(&FORMAT_VERSION_2.to_le_bytes());
+        dict_before_var.extend_from_slice(&0i64.to_le_bytes());
+        dict_before_var.extend_from_slice(&500i64.to_le_bytes());
+        dict_before_var.extend_from_slice(&100i64.to_le_bytes());
+        dict_before_var.extend_from_slice(&1u32.to_le_bytes());
+        dict_before_var.push(64);
+        dict_before_var.extend_from_slice(&encode_hex_lower(&Sha256::digest(b"dict")));
+        dict_before_var.push(5);
+        dict_before_var.extend_from_slice(b"linux");
+        dict_before_var.push(5);
+        dict_before_var.extend_from_slice(b"amd64");
+        dict_before_var.extend_from_slice(&4u16.to_le_bytes());
+        dict_before_var.extend_from_slice(b"demo");
+        dict_before_var.extend_from_slice(&1u16.to_le_bytes());
+        dict_before_var.push(2);
+        dict_before_var.extend_from_slice(b"v1");
+        dict_before_var.extend_from_slice(&200i64.to_le_bytes()); // < dict end (600)
+        dict_before_var.extend_from_slice(&50i64.to_le_bytes());
+        dict_before_var.extend_from_slice(&100i64.to_le_bytes());
+        dict_before_var.push(64);
+        dict_before_var.extend_from_slice(&encode_hex_lower(&Sha256::digest(b"p")));
+        dict_before_var.push(4);
+        dict_before_var.extend_from_slice(b"zstd");
+        assert_eq!(
+            parse_v2_index_all(&dict_before_var, 2000, |_| {}),
             Err(FormatError::OverlappingSegments)
         );
     }
@@ -1046,6 +1209,90 @@ mod kani_proofs {
                     assert!(!is_compatible_level(host, *r));
                 }
             }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_v2_zero_size_dict_metadata_and_monotonic_bounds() {
+        let index_offset: u64 = kani::any();
+        let dict_off: i64 = kani::any();
+        let dict_size: i64 = kani::any();
+        let dict_id: u32 = kani::any();
+        let dict_sha_len: usize = kani::any();
+
+        let dict_res = validate_dict_bounds(dict_off, dict_size, index_offset);
+        let meta_res = validate_zero_size_dict_metadata(dict_off, dict_size, dict_id, dict_sha_len);
+        if let (Ok(dict_span), Ok(())) = (dict_res, meta_res) {
+            if dict_size == 0 {
+                assert!(dict_span.is_none());
+                assert_eq!(dict_off, 0);
+                assert_eq!(dict_id, 0);
+                assert_eq!(dict_sha_len, 0);
+            } else {
+                let ds = dict_span.unwrap();
+                assert!(ds.start < ds.end && ds.end <= index_offset);
+            }
+
+            let mut last_end = dict_span.map_or(0, |d| d.end);
+            let mut has_prev = dict_span.is_some();
+
+            let off0: i64 = kani::any();
+            let comp0: i64 = kani::any();
+            let uncomp0: i64 = kani::any();
+            if let Ok(s0) =
+                check_v2_monotonic_bounds(off0, comp0, uncomp0, index_offset, has_prev, last_end)
+            {
+                assert!(!has_prev || s0.start >= last_end);
+                assert!(s0.start < s0.end && s0.end <= index_offset);
+                last_end = s0.end;
+                has_prev = true;
+
+                let off1: i64 = kani::any();
+                let comp1: i64 = kani::any();
+                let uncomp1: i64 = kani::any();
+                if let Ok(s1) = check_v2_monotonic_bounds(
+                    off1,
+                    comp1,
+                    uncomp1,
+                    index_offset,
+                    has_prev,
+                    last_end,
+                ) {
+                    assert!(s1.start >= s0.end);
+                    assert!(s1.start < s1.end && s1.end <= index_offset);
+                    assert!(!spans_overlap(s0, s1));
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_v2_unique_canonical_rank_mask() {
+        let is_arm64: bool = kani::any();
+        let arch = if is_arm64 {
+            TargetArch::Arm64
+        } else {
+            TargetArch::Amd64
+        };
+        let rank0: u8 = kani::any();
+        let rank1: u8 = kani::any();
+        let valid0 = match arch {
+            TargetArch::Amd64 => (1..=4).contains(&rank0),
+            TargetArch::Arm64 => (80..=95).contains(&rank0),
+        };
+        let valid1 = match arch {
+            TargetArch::Amd64 => (1..=4).contains(&rank1),
+            TargetArch::Arm64 => (80..=95).contains(&rank1),
+        };
+        kani::assume(valid0);
+        let b0 = rank_bit_for_canonical_level(rank0).unwrap();
+        let mask = b0;
+        if let Some(b1) = rank_bit_for_canonical_level(rank1) {
+            if valid1 {
+                assert_eq!((mask & b1) != 0, rank0 == rank1);
+            }
+        } else {
+            assert!(!valid1);
         }
     }
 }

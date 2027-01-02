@@ -200,6 +200,8 @@ type cachedV3BuildInfo struct {
 	info             VariantBuildInfo
 	uncompressedSize uint64
 	filtered         bool
+	hasFsVerity      bool
+	fsVeritySHA256   [format.HashLen]byte
 	extents          []format.V3Extent
 }
 
@@ -235,6 +237,10 @@ func inspectSingleV3VariantBuildInfo(
 		prev.uncompressedSize == v3Var.UncompressedSize &&
 		prev.filtered == v3Var.Filtered &&
 		slices.Equal(prev.extents, v3Var.Extents) {
+		if prev.hasFsVerity != v3Var.HasFsVerity || prev.fsVeritySHA256 != v3Var.FsVeritySHA256 {
+			return VariantBuildInfo{}, fmt.Errorf("%w: variant %s fs-verity digest mismatch across aliased payload",
+				format.ErrPayloadCorrupted, entry.Level)
+		}
 		if err := v3Cache.SkipVariant(entry.Level); err != nil {
 			return VariantBuildInfo{}, err
 		}
@@ -260,6 +266,8 @@ func inspectSingleV3VariantBuildInfo(
 		info:             vb,
 		uncompressedSize: v3Var.UncompressedSize,
 		filtered:         v3Var.Filtered,
+		hasFsVerity:      v3Var.HasFsVerity,
+		fsVeritySHA256:   v3Var.FsVeritySHA256,
 		extents:          v3Var.Extents,
 	}
 	return vb, nil

@@ -1044,6 +1044,7 @@ pub fn supports_fsverity_enable_at_dir_fd(dir_fd: libc::c_int, euid: libc::uid_t
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage_and_rename_in_dir_fd(
     dir_fd: libc::c_int,
     euid: libc::uid_t,
@@ -1051,6 +1052,7 @@ fn stage_and_rename_in_dir_fd(
     mapped: Option<&MappedFile>,
     variant: &DispatchVariant<'_>,
     source: ExtractionSource<'_>,
+    verify_verity_fallback: bool,
     name_buf: &mut [u8; 65],
 ) -> Result<Option<libc::stat>, CacheMaterializeError> {
     let hex_name = encode_hex_sha256(&variant.sha256);
@@ -1180,7 +1182,17 @@ fn stage_and_rename_in_dir_fd(
         };
         let ro_fd = reopen_staged_ro_for_verity(dir_fd, &tmp_name, tmp_fd, euid, staged_stat)?;
         match enable_fsverity(ro_fd.as_raw_fd(), &expected_verity) {
-            EnableVerityOutcome::Enabled | EnableVerityOutcome::FallbackUnsupported => {}
+            EnableVerityOutcome::Enabled => {}
+            EnableVerityOutcome::FallbackUnsupported => {
+                if verify_verity_fallback {
+                    crate::v3_extract::verify_fd_fsverity(
+                        ro_fd.as_raw_fd(),
+                        variant.uncompressed_size,
+                        &expected_verity,
+                    )
+                    .map_err(|msg| CacheMaterializeError::Extract { msg, errno: 0 })?;
+                }
+            }
             EnableVerityOutcome::Failed { msg, errno } => {
                 return Err(CacheMaterializeError::Extract { msg, errno });
             }
@@ -1231,8 +1243,16 @@ pub fn materialize_and_open_in_dir_fd(
     source: ExtractionSource<'_>,
 ) -> Result<OwnedFd, CacheMaterializeError> {
     let mut name_buf = [0u8; 65];
-    let _staged_st =
-        stage_and_rename_in_dir_fd(dir_fd, euid, src_fd, mapped, variant, source, &mut name_buf)?;
+    let _staged_st = stage_and_rename_in_dir_fd(
+        dir_fd,
+        euid,
+        src_fd,
+        mapped,
+        variant,
+        source,
+        false,
+        &mut name_buf,
+    )?;
 
     match validate_cache_entry_at_fd(
         dir_fd,
@@ -1268,8 +1288,16 @@ pub fn materialize_nonexec_in_dir_fd(
     source: ExtractionSource<'_>,
 ) -> Result<(), CacheMaterializeError> {
     let mut name_buf = [0u8; 65];
-    let staged_st =
-        stage_and_rename_in_dir_fd(dir_fd, euid, src_fd, mapped, variant, source, &mut name_buf)?;
+    let staged_st = stage_and_rename_in_dir_fd(
+        dir_fd,
+        euid,
+        src_fd,
+        mapped,
+        variant,
+        source,
+        true,
+        &mut name_buf,
+    )?;
 
     verify_nonexec_published_entry(
         dir_fd,
@@ -2342,6 +2370,50 @@ mod tests {
             ),
             CacheVerifyStatus::Valid
         );
+
+        // On non-verity mounts (FallbackUnsupported), cold prewarm (materialize_nonexec_in_dir_fd)
+        // must verify fsverity_sha256 strictly before renameat and refuse corrupt verity digests
+        // without publishing the cache entry, whereas hot runtime materialize_and_open_in_dir_fd
+        // skips fallback verity hashing per REQ-0010-08.
+        if !supports_fsverity_enable_at_dir_fd(fixture.dir_fd.as_raw_fd(), euid) {
+            let entry_path = fixture.dir.join(fixture.hex_name());
+            fs::remove_file(&entry_path).unwrap();
+
+            let mut bad_verity = verity;
+            bad_verity[0] ^= 0xff;
+            summary.fsverity_sha256 = Some(bad_verity);
+
+            let prewarm_err = materialize_nonexec_in_dir_fd(
+                fixture.dir_fd.as_raw_fd(),
+                euid,
+                fixture.src_fd.as_raw_fd(),
+                None,
+                &summary,
+                fixture.source(),
+            )
+            .expect_err("cold non-verity prewarm must reject corrupted fsverity_sha256");
+            assert!(
+                prewarm_err.msg().contains("fs-verity"),
+                "unexpected error: {}",
+                prewarm_err.msg()
+            );
+            assert!(
+                !entry_path.exists(),
+                "failed cold non-verity prewarm must not publish entry before renameat"
+            );
+
+            let hot_fd = materialize_and_open_in_dir_fd(
+                fixture.dir_fd.as_raw_fd(),
+                euid,
+                fixture.src_fd.as_raw_fd(),
+                None,
+                &summary,
+                fixture.source(),
+            )
+            .expect("hot runtime materialize_and_open skips fallback verity hash per REQ-0010-08");
+            drop(hot_fd);
+            assert!(entry_path.exists());
+        }
         let _ = fs::remove_dir_all(&fixture.dir);
     }
 

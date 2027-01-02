@@ -579,7 +579,16 @@ pub fn extract_v3_to_fd_with_limits(
     let allow_mmap_dst = preallocate_output_fd(out_fd, variant.uncompressed_size)?;
     let source = as_extraction_source(&selected, &budget, dict_cow.as_ref().map(ByteCow::as_slice));
     extract_source_to_fd_with_mmap(src_fd, mapped, source, out_fd, allow_mmap_dst)
-        .map_err(String::from)
+        .map_err(String::from)?;
+    if let Some(expected_verity) = variant.fsverity_sha256 {
+        microfat_stub_runtime::v3_extract::verify_fd_fsverity(
+            out_fd,
+            variant.uncompressed_size,
+            &expected_verity,
+        )
+        .map_err(String::from)?;
+    }
+    Ok(())
 }
 
 pub fn extract_v3_to_fd(
@@ -1463,6 +1472,95 @@ mod tests {
             out_vars[0].offset, v1_off,
             "stub_size must be min offset across all variants, not all_variants[0].offset"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_v3_to_fd_with_limits_verifies_fsverity_sha256() {
+        use microfat_stub_core::format_v3::parse_v3_index_all;
+        use microfat_stub_runtime::fsverity::compute_fsverity_sha256;
+        use microfat_stub_runtime::io::{bytes_to_cstr, open_nul_readonly};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::AsRawFd;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "microfat-optimize-verity-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let payload = b"#!/bin/sh\necho optimize-v3-fsverity-check\n";
+        let orig_sha = FastSha256::digest(payload);
+        let verity_sha = compute_fsverity_sha256(payload);
+
+        let src_path = dir.join("src.bin");
+        std::fs::write(&src_path, payload).unwrap();
+        let src_c = bytes_to_cstr(src_path.as_os_str().as_bytes()).unwrap();
+        let src_fd = open_nul_readonly(&src_c).unwrap();
+
+        let raw_v3 = crate::test_fixtures::synthetic_v3_single_block_index(
+            None,
+            0,
+            u32::try_from(payload.len()).unwrap(),
+            orig_sha,
+            b"v3",
+            orig_sha,
+        );
+        let mut vars = Vec::new();
+        let parsed = parse_v3_index_all(&raw_v3, payload.len() as u64, |v| vars.push(v)).unwrap();
+
+        let mut good_var = vars[0];
+        good_var.fsverity_sha256 = Some(verity_sha);
+        let good_out_path = dir.join("good.elf");
+        let good_out = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&good_out_path)
+            .unwrap();
+        extract_v3_to_fd_with_limits(
+            src_fd.as_raw_fd(),
+            None,
+            &parsed,
+            &good_var,
+            good_out.as_raw_fd(),
+            None,
+        )
+        .expect("matching fsverity_sha256 must pass optimize extraction");
+        assert_eq!(std::fs::read(&good_out_path).unwrap(), payload);
+
+        let mut bad_verity = verity_sha;
+        bad_verity[0] ^= 0xff;
+        let mut bad_var = vars[0];
+        bad_var.fsverity_sha256 = Some(bad_verity);
+        let bad_dest = dir.join("bad-dest.elf");
+        let res = crate::lifecycle::execute_transaction(
+            src_path.as_os_str().as_bytes(),
+            src_fd.as_raw_fd(),
+            bad_dest.as_os_str().as_bytes(),
+            microfat_stub_core::lifecycle::PublicationIntent::CreateOnly,
+            crate::lifecycle::LifecycleOptions::default(),
+            |staged| {
+                extract_v3_to_fd_with_limits(
+                    src_fd.as_raw_fd(),
+                    None,
+                    &parsed,
+                    &bad_var,
+                    staged,
+                    None,
+                )
+            },
+        );
+        let err = res.expect_err("corrupted fsverity_sha256 must fail optimize transaction");
+        assert!(err.contains("fs-verity"), "unexpected error: {err}");
+        assert!(!bad_dest.exists(), "failed optimize must not publish dest");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

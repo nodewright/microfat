@@ -9,7 +9,7 @@ use crate::cgroup::{
     retained_memory_limit, zstd_decoder_memory,
 };
 use crate::elffilter::{transform_arm64, transform_x86_64};
-use crate::format::{parse_and_select_v2_index, FormatError};
+use crate::format::{parse_and_select_v2_index, parse_v2_index_all, FormatError};
 use crate::microarch::{
     amd64_level_str, evaluate_amd64_rank, evaluate_arm64_mask, highest_arm64_level_str,
     parse_normalized_level_rank, should_replace_variant_with_policy, Arm64Features, HostCaps,
@@ -262,10 +262,18 @@ fn lean_conformance_format_v2() {
                         | FormatError::TrailingBytes
                         | FormatError::OverlappingSegments
                         | FormatError::InvalidDict
-                        | FormatError::InvalidVariantBounds)
+                        | FormatError::InvalidVariantBounds
+                        | FormatError::ArchMismatch)
                 ),
                 "{name}: expected rejection, got {res:?}"
             );
+            if name == "reject_unrecognized_target_arch" {
+                assert_eq!(
+                    parse_v2_index_all(&wire, index_offset, |_| {}),
+                    Err(FormatError::ArchMismatch),
+                    "{name}: parse_v2_index_all must reject unrecognized target_arch"
+                );
+            }
         }
     }
 }

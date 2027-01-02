@@ -207,6 +207,20 @@ def formatCases : List FormatCase :=
     { dictIdx with dictOffset := 900, dictSize := 200 }
   let varOobIdx : Index :=
     { amdIdx with variants := [ mkVariant "v1" 1950 100 200 'a' "zstd" ] }
+  let dupVariantIdx : Index :=
+    { amdIdx with variants :=
+        [ mkVariant "v1" 1000 100 200 'a' "zstd"
+        , mkVariant "v1" 1100 100 200 'b' "zstd"
+        ] }
+  let nonCanonLevelIdx : Index :=
+    { amdIdx with variants := [ mkVariant "amd64_v3" 1000 100 200 'a' "zstd" ] }
+  let badArchIdx : Index :=
+    { amdIdx with targetArch := strBytes "riscv64", variants := [ mkVariant "v1" 1000 100 200 'a' "zstd" ] }
+  let nonMonotonicIdx : Index :=
+    { amdIdx with variants :=
+        [ mkVariant "v1" 1200 100 200 'a' "zstd"
+        , mkVariant "v2" 1000 100 200 'b' "zstd"
+        ] }
 
   let amdBytes := (marshalBinaryIndex amdIdx).getD []
   let armBytes := (marshalBinaryIndex armIdx).getD []
@@ -216,6 +230,11 @@ def formatCases : List FormatCase :=
   let overlapBytes := (marshalBinaryIndex overlapIdx).getD []
   let dictOobBytes := (marshalBinaryIndex dictOobIdx).getD []
   let varOobBytes := (marshalBinaryIndex varOobIdx).getD []
+  let dupVariantBytes := (marshalBinaryIndex dupVariantIdx).getD []
+  let nonCanonLevelBytes := (marshalBinaryIndex nonCanonLevelIdx).getD []
+  let badArchBytes := (marshalBinaryIndex badArchIdx).getD []
+  let zeroDictNonzeroIdBytes := amdBytes.set 30 (UInt8.ofNat 1)
+  let nonMonotonicBytes := (marshalBinaryIndex nonMonotonicIdx).getD []
 
   let eval (name : String) (off : Nat) (wire : List UInt8) : FormatCase :=
     let parsed := unmarshalBinaryIndex wire
@@ -234,6 +253,11 @@ def formatCases : List FormatCase :=
   , eval "reject_overlapping_variants" 2000 overlapBytes
   , eval "reject_dict_past_index" 1000 dictOobBytes
   , eval "reject_variant_past_index" 2000 varOobBytes
+  , eval "reject_duplicate_variant_level" 2000 dupVariantBytes
+  , eval "reject_noncanonical_variant_level" 2000 nonCanonLevelBytes
+  , eval "reject_unrecognized_target_arch" 2000 badArchBytes
+  , eval "reject_zero_dict_nonzero_metadata" 2000 zeroDictNonzeroIdBytes
+  , eval "reject_nonmonotonic_variants" 2000 nonMonotonicBytes
   ]
 
 def renderFormatCase (c : FormatCase) : String :=
