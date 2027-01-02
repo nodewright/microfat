@@ -263,7 +263,7 @@ func openNamedVerityProbeROWithOps(dirFD int, ops verityProbeOps) (int, func(), 
 		if _, err := io.ReadFull(cryptoRandReader, rnd[:]); err != nil {
 			return -1, nil, fmt.Errorf("generating verity probe suffix: %w", err)
 		}
-		name := ".verity-probe-" + hex.EncodeToString(rnd[:]) + ".tmp"
+		name := ".exec-verity-probe-" + hex.EncodeToString(rnd[:]) + ".tmp"
 		tmpFD, err := ops.openat(dirFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, verityProbeFileMode)
 		if err != nil {
 			if errors.Is(err, unix.EEXIST) || errors.Is(err, syscall.EEXIST) {

@@ -389,7 +389,7 @@ func probeCache(customDir string) CacheReport {
 
 	permStr := fmt.Sprintf("%04o", info.Mode().Perm())
 
-	tmpFile, err := createTempFileFunc(resolved, ".microfat-doctor-probe-*.tmp")
+	tmpFile, err := createTempFileFunc(resolved, ".exec-doctor-probe-*.tmp")
 	if err != nil {
 		hint := format.DiagnoseError(format.StageCacheCreateTemp, err)
 		if hint == "" {

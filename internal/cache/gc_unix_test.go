@@ -202,12 +202,14 @@ func TestStatusAndGCAutoDiscoveryAndNoExec(t *testing.T) {
 		// Deduplicate when XDG_CACHE_HOME/microfat equals TMPDIR/.microfat-<uid>.
 		t.Setenv("XDG_CACHE_HOME", tmp)
 		t.Setenv("TMPDIR", filepath.Join(tmp, "microfat"))
-		cands := autoDiscoveryCacheCandidates()
+		cands, cErr := autoDiscoveryCacheCandidates()
+		require.NoError(t, cErr)
 		assert.NotEmpty(t, cands)
 
 		// Empty TMPDIR falls back to /tmp.
 		t.Setenv("TMPDIR", "")
-		cands = autoDiscoveryCacheCandidates()
+		cands, cErr = autoDiscoveryCacheCandidates()
+		require.NoError(t, cErr)
 		assert.Contains(t, cands, filepath.Join("/tmp", fmt.Sprintf(".microfat-%d", uid)))
 	})
 
@@ -722,14 +724,16 @@ func TestGCRealFilesystemSecurityAndErrors(t *testing.T) {
 		})
 		t.Setenv("TMPDIR", "relative-tmp")
 		t.Setenv("XDG_CACHE_HOME", "/tmp")
-		cands := autoDiscoveryCacheCandidates()
+		cands, cErr := autoDiscoveryCacheCandidates()
+		require.NoError(t, cErr)
 		assert.NotEmpty(t, cands)
 		assert.Contains(t, cands, filepath.Join("/tmp", fmt.Sprintf(".microfat-%d", gcGeteuidFunc())))
 
 		// Deduplicate identical explicit candidate paths when XDG matches HOME/.cache.
 		t.Setenv("XDG_CACHE_HOME", filepath.Join(sameParent, ".cache"))
 		gcUserHomeDirFunc = func() (string, error) { return sameParent, nil }
-		dupCands := autoDiscoveryCacheCandidates()
+		dupCands, dupErr := autoDiscoveryCacheCandidates()
+		require.NoError(t, dupErr)
 		seen := make(map[string]int, len(dupCands))
 		for _, c := range dupCands {
 			seen[c]++
@@ -825,7 +829,8 @@ func TestStatusAndGC_RootDotAndDotDotGuards(t *testing.T) {
 
 		t.Setenv(format.EnvCacheDir, "")
 		t.Setenv("XDG_CACHE_HOME", "rel-xdg")
-		cands := autoDiscoveryCacheCandidates()
+		cands, cErr := autoDiscoveryCacheCandidates()
+		require.NoError(t, cErr)
 		require.NotEmpty(t, cands)
 		assert.Equal(t, filepath.Join(work, "rel-xdg", "microfat"), cands[0])
 
@@ -849,9 +854,9 @@ func TestStatusAndGC_RootDotAndDotDotGuards(t *testing.T) {
 		_, _, probeErr := probeCacheDirReadOnly("rel-probe")
 		require.ErrorIs(t, probeErr, format.ErrInsecureCacheDir)
 
-		// autoDiscoveryCacheCandidates skips unresolvable relative XDG_CACHE_HOME cleanly.
-		candsOnErr := autoDiscoveryCacheCandidates()
-		assert.NotContains(t, candsOnErr, filepath.Join(work, "rel-xdg", "microfat"))
+		// autoDiscoveryCacheCandidates fails closed on unresolvable relative XDG_CACHE_HOME.
+		_, candsErr := autoDiscoveryCacheCandidates()
+		require.ErrorIs(t, candsErr, format.ErrInsecureCacheDir)
 	})
 
 	t.Run("fstatat_parent_error_and_same_dev_ino_rejected", func(t *testing.T) {

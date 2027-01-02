@@ -149,6 +149,29 @@ fn retry_eintr<T, F: FnMut() -> Result<T, i32>>(mut op: F) -> Result<T, i32> {
     }
 }
 
+fn check_dir_fd_not_root_with<F>(
+    fd: libc::c_int,
+    st: &libc::stat,
+    mut fstatat_parent: F,
+) -> Result<(), CacheError>
+where
+    F: FnMut(libc::c_int, &mut libc::stat) -> Result<(), i32>,
+{
+    // SAFETY: `libc::stat` is POD populated on success by `fstatat_parent`.
+    let mut parent_st: libc::stat = unsafe { core::mem::zeroed() };
+    if retry_eintr(|| fstatat_parent(fd, &mut parent_st)).is_err() {
+        return Err(CacheError::Unsafe(
+            "unable to stat parent of cache directory",
+        ));
+    }
+    if st.st_dev == parent_st.st_dev && st.st_ino == parent_st.st_ino {
+        return Err(CacheError::Unsafe(
+            "cache directory cannot be filesystem root",
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_secure_cache_dir(
     dir_bytes: &[u8],
     euid: libc::uid_t,
@@ -193,6 +216,14 @@ pub fn open_secure_cache_dir(
             "cache directory path is not a directory",
         ));
     }
+    check_dir_fd_not_root_with(fd.as_raw_fd(), &st, |dir_fd, parent_st| {
+        // SAFETY: `dir_fd` is a validated open directory fd and `c".."` is NUL-terminated.
+        if unsafe { libc::fstatat(dir_fd, c"..".as_ptr(), parent_st, 0) } == 0 {
+            Ok(())
+        } else {
+            Err(last_errno())
+        }
+    })?;
     if st.st_uid != euid {
         return Err(CacheError::Unsafe(
             "cache directory owned by unexpected uid",
@@ -611,20 +642,24 @@ fn resolve_relative_to_cwd(rel: &[u8]) -> Result<Vec<u8>, CacheError> {
     }
 }
 
-fn cache_dir_candidates_from(
+fn cache_dir_candidates_from_with<F>(
     euid: libc::uid_t,
     explicit_raw: Option<&[u8]>,
     xdg_raw: Option<&[u8]>,
     home_raw: Option<&[u8]>,
     tmpdir_raw: Option<&[u8]>,
-) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
+    mut resolve_rel: F,
+) -> Result<(Vec<Vec<u8>>, bool), CacheError>
+where
+    F: FnMut(&[u8]) -> Result<Vec<u8>, CacheError>,
+{
     if let Some(explicit) = explicit_raw {
         let trimmed = trim_ascii_bytes(explicit);
         if !trimmed.is_empty() {
             if trimmed.starts_with(b"/") {
                 return Ok((vec![normalize_abs_path(trimmed)], true));
             }
-            let abs = resolve_relative_to_cwd(trimmed)?;
+            let abs = resolve_rel(trimmed)?;
             return Ok((vec![abs], true));
         }
     }
@@ -633,8 +668,9 @@ fn cache_dir_candidates_from(
     if let Some(xdg) = xdg_raw.map(trim_ascii_bytes).filter(|s| !s.is_empty()) {
         if xdg.starts_with(b"/") {
             candidates.push(normalize_abs_path(&append_sub_dir(xdg, b"microfat")));
-        } else if let Ok(abs) = resolve_relative_to_cwd(xdg) {
-            candidates.push(append_sub_dir(&abs, b"microfat"));
+        } else {
+            let abs = resolve_rel(xdg)?;
+            candidates.push(normalize_abs_path(&append_sub_dir(&abs, b"microfat")));
         }
     } else if let Some(home) = home_raw
         .map(trim_ascii_bytes)
@@ -655,6 +691,23 @@ fn cache_dir_candidates_from(
     leaf.extend_from_slice(uid_dec);
     candidates.push(normalize_abs_path(&append_sub_dir(tmp_root, &leaf)));
     Ok((candidates, false))
+}
+
+fn cache_dir_candidates_from(
+    euid: libc::uid_t,
+    explicit_raw: Option<&[u8]>,
+    xdg_raw: Option<&[u8]>,
+    home_raw: Option<&[u8]>,
+    tmpdir_raw: Option<&[u8]>,
+) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
+    cache_dir_candidates_from_with(
+        euid,
+        explicit_raw,
+        xdg_raw,
+        home_raw,
+        tmpdir_raw,
+        resolve_relative_to_cwd,
+    )
 }
 
 fn cache_dir_candidates(euid: libc::uid_t) -> Result<(Vec<Vec<u8>>, bool), CacheError> {
@@ -2091,6 +2144,103 @@ mod tests {
         .unwrap();
         assert!(explicit_abs);
         assert_eq!(cands_abs, vec![b"/tmp/microfat-abs-cache".to_vec()]);
+
+        // 6. Relative XDG_CACHE_HOME resolves against CWD and propagates getcwd/NUL failures
+        let (cands_rel_xdg, explicit_rel_xdg) = cache_dir_candidates_from(
+            euid,
+            None,
+            Some(b"rel-xdg"),
+            Some(home_bytes),
+            Some(tmp_bytes),
+        )
+        .unwrap();
+        assert!(!explicit_rel_xdg);
+        let expected_rel_xdg = normalize_abs_path(&append_sub_dir(
+            &append_sub_dir(cwd.as_os_str().as_bytes(), b"rel-xdg"),
+            b"microfat",
+        ));
+        assert_eq!(cands_rel_xdg.first(), Some(&expected_rel_xdg));
+
+        assert!(matches!(
+            cache_dir_candidates_from(
+                euid,
+                None,
+                Some(b"rel\0xdg"),
+                Some(home_bytes),
+                Some(tmp_bytes),
+            ),
+            Err(CacheError::Unsafe(_))
+        ));
+
+        let cwd_err = cache_dir_candidates_from_with(
+            euid,
+            None,
+            Some(b"rel-xdg"),
+            Some(home_bytes),
+            Some(tmp_bytes),
+            |_| {
+                Err(CacheError::Os {
+                    msg: "cannot resolve working directory for relative cache path",
+                    errno: libc::ENOENT,
+                })
+            },
+        );
+        assert!(matches!(
+            cwd_err,
+            Err(CacheError::Os {
+                errno: libc::ENOENT,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn open_secure_cache_dir_rejects_root_via_fstatat_parent_guard() {
+        let euid = unsafe { libc::geteuid() };
+        for root_alias in [b"//".as_slice(), b"/.".as_slice()] {
+            let err = open_secure_cache_dir(root_alias, euid, false)
+                .expect_err("non-normalized root alias must be rejected by fstatat root guard");
+            assert!(matches!(err, CacheError::Unsafe(msg) if msg.contains("filesystem root")));
+        }
+
+        let dir = make_temp_dir("fstatat-root-guard");
+        let dir_fd = open_test_dir_fd(&dir);
+        let st = fstat_fd(dir_fd.as_raw_fd()).unwrap();
+
+        let err_fstatat =
+            check_dir_fd_not_root_with(dir_fd.as_raw_fd(), &st, |_, _| Err(libc::EACCES))
+                .expect_err("fstatat failure must fail closed");
+        assert!(matches!(
+            err_fstatat,
+            CacheError::Unsafe(msg) if msg.contains("unable to stat parent")
+        ));
+
+        let mut eintr_calls = 0usize;
+        let err_same_dev_ino =
+            check_dir_fd_not_root_with(dir_fd.as_raw_fd(), &st, |_, parent_st| {
+                eintr_calls += 1;
+                if eintr_calls == 1 {
+                    return Err(libc::EINTR);
+                }
+                *parent_st = st;
+                Ok(())
+            })
+            .expect_err("matching (st_dev, st_ino) must fail closed");
+        assert_eq!(eintr_calls, 2);
+        assert!(matches!(
+            err_same_dev_ino,
+            CacheError::Unsafe(msg) if msg.contains("filesystem root")
+        ));
+
+        let mut distinct = st;
+        distinct.st_ino = st.st_ino.wrapping_add(1);
+        check_dir_fd_not_root_with(dir_fd.as_raw_fd(), &st, |_, parent_st| {
+            *parent_st = distinct;
+            Ok(())
+        })
+        .expect("distinct parent (st_dev, st_ino) must pass");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
