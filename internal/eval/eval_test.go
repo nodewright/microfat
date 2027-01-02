@@ -104,7 +104,7 @@ func TestComputeTimingStatsAndOverrideEnv(t *testing.T) {
 	env := overrideEnv([]string{"A=1", "B=old"}, map[string]string{"B": "new", "C": "3"})
 	assert.Equal(t, []string{"A=1", "B=new", "C=3"}, env)
 
-	// Ambient dispatch/mode overrides and internal telemetry keys are scrubbed.
+	// Ambient dispatch/mode/autotune overrides and internal telemetry keys are scrubbed.
 	dirty := []string{
 		"PATH=/usr/bin",
 		"OP_KEY=keep",
@@ -120,13 +120,24 @@ func TestComputeTimingStatsAndOverrideEnv(t *testing.T) {
 		"MICROFAT_V3_WORKERS=4",
 		"MICROFAT_LOG=json",
 		"MICROFAT_DEBUG=1",
+		"MICROFAT_AUTOTUNE=0",
+		"MICROFAT_GC_PROFILE=batch",
+		"MICROFAT_CPU_POLICY=static",
+		"MICROFAT_MEM_RATIO=0.5",
+		"MICROFAT_LIVE_HEAP_ESTIMATE=100MiB",
+		"MICROFAT_EXPORT_META=0",
 	}
 	cleaned := baseEvalEnvFrom(dirty)
 	assert.Contains(t, cleaned, "PATH=/usr/bin")
 	assert.Contains(t, cleaned, "OP_KEY=keep")
 	assert.Contains(t, cleaned, "MICROFAT_LOG=")
 	assert.Contains(t, cleaned, "MICROFAT_DEBUG=0")
+	assert.NotContains(t, cleaned, "MICROFAT_LOG=json")
+	assert.NotContains(t, cleaned, "MICROFAT_DEBUG=1")
 	for _, k := range append([]string{"MICROFAT_SELECTED_VARIANT"}, ambientDispatchOverrideKeys...) {
+		if k == "MICROFAT_LOG" || k == "MICROFAT_DEBUG" {
+			continue
+		}
 		assert.False(t, slices.ContainsFunc(cleaned, func(e string) bool {
 			return strings.HasPrefix(e, k+"=")
 		}), "expected %s to be stripped", k)

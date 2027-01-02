@@ -371,9 +371,17 @@ func isCargoControlledFlag(flag string) bool {
 		"--all",
 		"--all-targets",
 		"--bins",
+		"--lib",
+		"--tests",
+		"--test",
+		"--examples",
+		"--example",
+		"--benches",
+		"--bench",
 		"--release",
 		"--profile",
 		"--features",
+		"--all-features",
 		"--no-default-features":
 		return true
 	}
@@ -384,6 +392,9 @@ func isCargoControlledFlag(flag string) bool {
 		"--manifest-path=",
 		"--package=",
 		"--bin=",
+		"--test=",
+		"--example=",
+		"--bench=",
 		"--config=",
 		"--profile=",
 		"--features=",

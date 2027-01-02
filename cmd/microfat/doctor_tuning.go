@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/nodewright/microfat/internal/cgroup"
@@ -106,7 +107,18 @@ func buildDoctorTuningPreview(
 			cgroup.GCProfile(inputs.GCProfile.Value), inputs.LiveHeapEstimateBytes.Value)
 		plan.ApplyCPUPolicy(preview.CPUPolicy)
 		if value, present := lookup("GOMEMLIMIT"); present {
-			plan.ResolveBatchGOGC(cgroup.RuntimeMemoryLimit(value))
+			effectiveLimit := cgroup.RuntimeMemoryLimit(value)
+			switch plan.GCProfile {
+			case cgroup.GCProfileBatchETL:
+				plan.ResolveBatchGOGC(effectiveLimit)
+			case cgroup.GCProfileAdaptive:
+				plan.GOGC, plan.GOGCStr, plan.GOGCApplied = 0, "", false
+				if gogc, ok := cgroup.CalculateAdaptiveGOGC(effectiveLimit, inputs.LiveHeapEstimateBytes.Value); ok {
+					plan.GOGC = gogc
+					plan.GOGCStr = strconv.Itoa(gogc)
+					plan.GOGCApplied = true
+				}
+			}
 		}
 	}
 	preview.Tuning = format.RuntimeTuningInfo{

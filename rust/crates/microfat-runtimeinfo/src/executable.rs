@@ -30,18 +30,6 @@ const SELF_EXE_PATH: &str = "/proc/self/exe";
 const PROC_STATUS_PATH: &str = "/proc/self/status";
 const HASH_BUF_SIZE: usize = 64 * 1024;
 
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm",
-        target_arch = "riscv64"
-    )
-))]
-const LINUX_O_NONBLOCK: i32 = 0o4000;
-
 /// Describes how the running executable image was launched.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ExecutionOrigin {
@@ -729,19 +717,10 @@ fn hash_reader_bounded(reader: &mut dyn Read) -> Result<(u64, [u8; 32]), Executa
 fn open_regular_nonblock(path: &Path) -> Result<File, ExecutableError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "arm",
-            target_arch = "riscv64"
-        )
-    ))]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(LINUX_O_NONBLOCK);
+        opts.custom_flags(libc::O_NONBLOCK);
     }
     let file = opts
         .open(path)
