@@ -12,7 +12,7 @@ RUN set -eu; \
       arm64) stub_sha256="597b8a9d7a7a78b801d54e9627a9fb0b5d67d50099ee3a9c5bf415fa62b5316f" ;; \
       *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    GOBIN=/usr/local/bin CGO_ENABLED=0 go install github.com/nodewright/microfat/cmd/microfat@45ab12ddeceea32977dab33c2e3fcf4e6e0a6b9d; \
+    GOBIN=/usr/local/bin CGO_ENABLED=0 go install github.com/nodewright/microfat/cmd/microfat@ca87647f6340f711c551ba9ce5ac90244859a1a1; \
     archive="microfat_0.6.0_linux_${TARGETARCH}.tar.gz"; \
     curl -fsSL "https://github.com/nodewright/microfat/releases/download/v0.6.0/${archive}" -o "/tmp/${archive}"; \
     printf '%s  %s\n' "${stub_sha256}" "/tmp/${archive}" | sha256sum -c -; \
