@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/nodewright/microfat/internal/cache"
 	"github.com/nodewright/microfat/internal/cgroup"
 	"github.com/nodewright/microfat/internal/format"
 	"github.com/nodewright/microfat/internal/memfd"
@@ -138,6 +139,36 @@ func TestProbeCache(t *testing.T) {
 			t.Errorf("expected cache probe to succeed with MICROFAT_CACHE_DIR, got: %+v", res)
 		}
 		t.Setenv(format.EnvCacheDir, "")
+	})
+
+	t.Run("probe temp file matches cache GC staging pattern", func(t *testing.T) {
+		probeDir := filepath.Join(tempDir, "gc_pattern_cache")
+		origTemp := createTempFileFunc
+		t.Cleanup(func() { createTempFileFunc = origTemp })
+
+		var gotPattern, gotBase string
+		createTempFileFunc = func(dir, pattern string) (*os.File, error) {
+			gotPattern = pattern
+			f, err := origTemp(dir, pattern)
+			if err == nil {
+				gotBase = filepath.Base(f.Name())
+			}
+			return f, err
+		}
+
+		res := probeCache(probeDir)
+		if !res.Ready || !res.Writable {
+			t.Fatalf("expected cache probe to succeed, got: %+v", res)
+		}
+		if gotPattern != ".exec-doctor-probe-*.tmp" {
+			t.Fatalf("unexpected probe temp pattern: %q", gotPattern)
+		}
+		if !strings.HasPrefix(gotBase, ".exec-doctor-probe-") || !strings.HasSuffix(gotBase, ".tmp") {
+			t.Fatalf("unexpected probe temp filename: %q", gotBase)
+		}
+		if !cache.IsStagingName(gotBase) {
+			t.Fatalf("doctor probe temp filename %q must satisfy cache.IsStagingName for GC", gotBase)
+		}
 	})
 }
 

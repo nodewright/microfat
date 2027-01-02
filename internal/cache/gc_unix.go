@@ -62,20 +62,19 @@ func resolveExplicitCacheDirReadOnly(cleanDir string, rejectNoExec bool) (int, s
 	return fd, cleanDir, mountExec, true, nil
 }
 
-func autoDiscoveryCacheCandidates() []string {
+func autoDiscoveryCacheCandidates() ([]string, error) {
 	var raw []string
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
 		cand := filepath.Join(xdg, "microfat")
 		if !filepath.IsAbs(cand) {
-			if absCand, err := gcAbsPathFunc(cand); err == nil && filepath.Clean(absCand) != string(filepath.Separator) {
-				cand = absCand
-			} else {
-				cand = ""
+			absCand, err := gcAbsPathFunc(cand)
+			if err != nil {
+				return nil, fmt.Errorf("%w: unable to resolve cache directory %s: %w",
+					format.ErrInsecureCacheDir, cand, err)
 			}
+			cand = absCand
 		}
-		if cand != "" {
-			raw = append(raw, cand)
-		}
+		raw = append(raw, cand)
 	} else if gcUserHomeDirFunc != nil {
 		if home, err := gcUserHomeDirFunc(); err == nil {
 			if trimmed := strings.TrimSpace(home); trimmed != "" && filepath.IsAbs(trimmed) {
@@ -99,7 +98,7 @@ func autoDiscoveryCacheCandidates() []string {
 		seen[clean] = struct{}{}
 		out = append(out, clean)
 	}
-	return out
+	return out, nil
 }
 
 func resolveCacheDirReadOnly(customDir string, rejectNoExec bool) (int, string, string, bool, error) {
@@ -117,16 +116,11 @@ func resolveCacheDirReadOnly(customDir string, rejectNoExec bool) (int, string, 
 		}
 		return resolveExplicitCacheDirReadOnly(cleanDir, rejectNoExec)
 	}
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
-		cand := filepath.Join(xdg, "microfat")
-		if !filepath.IsAbs(cand) {
-			if err := checkGCCacheDirNotRoot(cand); err != nil {
-				return -1, "", "", false, err
-			}
-		}
-	}
 
-	candidates := autoDiscoveryCacheCandidates()
+	candidates, err := autoDiscoveryCacheCandidates()
+	if err != nil {
+		return -1, "", "", false, err
+	}
 	primaryDir := candidates[0]
 	firstNoExecFD := -1
 	firstNoExecDir := ""

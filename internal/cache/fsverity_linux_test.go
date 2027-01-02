@@ -821,6 +821,21 @@ func TestVerityProbeHelpers_ErrorPaths(t *testing.T) {
 		_, _, mErr := openNamedVerityProbeROWithOps(dirFD, mismatchOps)
 		require.ErrorContains(t, mErr, "inode changed")
 
+		// Named probe uses a GC-compatible staging name (`.exec-verity-probe-*.tmp`).
+		var capturedProbeName string
+		captureOps := defaultVerityProbeOps()
+		captureOps.openat = func(dFD int, name string, flags int, mode uint32) (int, error) {
+			capturedProbeName = name
+			return unix.Openat(dFD, name, flags, mode)
+		}
+		probeFD, probeCleanup, probeErr := openNamedVerityProbeROWithOps(dirFD, captureOps)
+		require.NoError(t, probeErr)
+		probeCleanup()
+		require.GreaterOrEqual(t, probeFD, 0)
+		assert.True(t, strings.HasPrefix(capturedProbeName, ".exec-verity-probe-"), "got %q", capturedProbeName)
+		assert.True(t, strings.HasSuffix(capturedProbeName, ".tmp"), "got %q", capturedProbeName)
+		assert.True(t, IsStagingName(capturedProbeName), "probe temp name %q must satisfy IsStagingName", capturedProbeName)
+
 		entries, err := os.ReadDir(dir)
 		require.NoError(t, err)
 		assert.Empty(t, entries)
