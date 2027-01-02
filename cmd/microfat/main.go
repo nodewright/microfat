@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -69,10 +70,15 @@ func main() {
 }
 
 func startPprofServer(ctx context.Context, port string, logWriter io.Writer) error {
+	_, err := startPprofServerWithCleanup(ctx, port, logWriter)
+	return err
+}
+
+func startPprofServerWithCleanup(ctx context.Context, port string, logWriter io.Writer) (func(), error) {
 	addr := net.JoinHostPort("localhost", port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = fmt.Fprintf(logWriter, "[microfat:pprof] serving pprof endpoints at http://%s/debug/pprof/\n", ln.Addr().String())
 	server := &http.Server{
@@ -83,17 +89,24 @@ func startPprofServer(ctx context.Context, port string, logWriter io.Writer) err
 		_ = server.Serve(ln)
 		close(serverClosed)
 	}()
+	var closeOnce sync.Once
+	cleanup := func() {
+		closeOnce.Do(func() {
+			_ = server.Close()
+			_ = ln.Close()
+			<-serverClosed
+		})
+	}
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
 			select {
 			case <-ctx.Done():
-				_ = server.Close()
-				_ = ln.Close()
+				cleanup()
 			case <-serverClosed:
 			}
 		}()
 	}
-	return nil
+	return cleanup, nil
 }
 
 func newRootCmd() *cobra.Command {
@@ -102,6 +115,7 @@ func newRootCmd() *cobra.Command {
 		pprofPort          string
 		pprofBlockRate     int
 		pprofMutexFraction int
+		pprofCleanup       func()
 	)
 
 	cmd := &cobra.Command{
@@ -139,15 +153,26 @@ self-dispatching fat executable with zero persistent process overhead and payloa
 			}
 
 			if port != "" {
-				if err := startPprofServer(cmd.Context(), port, cmd.ErrOrStderr()); err != nil {
+				cleanup, err := startPprofServerWithCleanup(cmd.Context(), port, cmd.ErrOrStderr())
+				if err != nil {
 					return fmt.Errorf("starting pprof server on port %s: %w", port, err)
 				}
+				if cmd.Context() == nil || cmd.Context().Done() == nil {
+					pprofCleanup = cleanup
+				}
+			}
+			return nil
+		},
+		PersistentPostRunE: func(cmd *cobra.Command, args []string) error {
+			if pprofCleanup != nil {
+				pprofCleanup()
+				pprofCleanup = nil
 			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if showVersion {
-				fmt.Println(version.Info())
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), version.Info())
 				return nil
 			}
 			return cmd.Help()
@@ -188,18 +213,19 @@ func newDetectCmd() *cobra.Command {
 		Short: "Detect host CPU microarchitecture level and features",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			info := microarch.Detect()
+			out := cmd.OutOrStdout()
 			if jsonOutput {
-				if err := json.MarshalWrite(os.Stdout, info, jsontext.WithIndent("  ")); err != nil {
+				if err := json.MarshalWrite(out, info, jsontext.WithIndent("  ")); err != nil {
 					return fmt.Errorf("encoding json: %w", err)
 				}
-				fmt.Println()
+				_, _ = fmt.Fprintln(out)
 				return nil
 			}
 
-			fmt.Printf("OS:       %s\n", info.OS)
-			fmt.Printf("Arch:     %s\n", info.Arch)
-			fmt.Printf("Level:    %s\n", info.Level)
-			fmt.Printf("Features: %s\n", strings.Join(info.Features, ", "))
+			_, _ = fmt.Fprintf(out, "OS:       %s\n", info.OS)
+			_, _ = fmt.Fprintf(out, "Arch:     %s\n", info.Arch)
+			_, _ = fmt.Fprintf(out, "Level:    %s\n", info.Level)
+			_, _ = fmt.Fprintf(out, "Features: %s\n", strings.Join(info.Features, ", "))
 			return nil
 		},
 	}
@@ -433,7 +459,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 				return err
 			}
 			if cmd.Flags().Changed("output") {
-				if outputPath == "" {
+				if strings.TrimSpace(outputPath) == "" {
 					return errors.New("destination output path cannot be empty")
 				}
 			}
@@ -473,6 +499,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 			}
 			selectedLevel := policyRes.SelectedVariant
 
+			out := cmd.OutOrStdout()
 			intent := lifecycle.IntentReplaceSource
 			destPath := srcPath
 			if cmd.Flags().Changed("output") {
@@ -481,7 +508,7 @@ when unset, trim preserves the source binary's creation timestamp.`,
 			} else {
 				realPath, err := filepath.EvalSymlinks(srcPath)
 				if err == nil && realPath != srcPath {
-					fmt.Printf("[microfat] Notice: resolved symlink '%s' -> target '%s'\n", srcPath, realPath)
+					_, _ = fmt.Fprintf(out, "[microfat] Notice: resolved symlink '%s' -> target '%s'\n", srcPath, realPath)
 					destPath = realPath
 				}
 			}
@@ -516,11 +543,11 @@ when unset, trim preserves the source binary's creation timestamp.`,
 				newSize = newStat.Size()
 			}
 
-			fmt.Printf("Successfully trimmed '%s' to variant '%s':\n", destPath, selectedLevel)
-			fmt.Printf("  • Size: %d bytes -> %d bytes\n", stat.Size(), newSize)
-			fmt.Printf("  • Variants: %d embedded (%s)\n", len(newIdx.Variants), selectedLevel)
+			_, _ = fmt.Fprintf(out, "Successfully trimmed '%s' to variant '%s':\n", destPath, selectedLevel)
+			_, _ = fmt.Fprintf(out, "  • Size: %d bytes -> %d bytes\n", stat.Size(), newSize)
+			_, _ = fmt.Fprintf(out, "  • Variants: %d embedded (%s)\n", len(newIdx.Variants), selectedLevel)
 			if policyRes.PolicyApplied != "" {
-				fmt.Printf("  • Policy: %s (%s)\n", policyRes.PolicyApplied, policyRes.OverrideReason)
+				_, _ = fmt.Fprintf(out, "  • Policy: %s (%s)\n", policyRes.PolicyApplied, policyRes.OverrideReason)
 			}
 			return nil
 		},
@@ -861,17 +888,17 @@ func validateFormatVersionFlag(cmd *cobra.Command, version int) error {
 	return nil
 }
 
-func printPackV3Summary(diag format.V3Diagnostics) {
+func printPackV3Summary(out io.Writer, diag format.V3Diagnostics) {
 	if diag.ContainerFormat == "v3" {
-		fmt.Printf("  • Format v3: %d unique blocks / %d total extents (%d deduplicated, elffilter: %s)\n",
+		_, _ = fmt.Fprintf(out, "  • Format v3: %d unique blocks / %d total extents (%d deduplicated, elffilter: %s)\n",
 			diag.UniqueBlockCount, diag.TotalBlockCount, diag.DeduplicatedBlockCount, diag.ElfFilterVersion)
 	}
 }
 
-func printPackResultDetails(idx *format.Index, pgoApplied map[string]string, pruneReport *pack.V3PruneReport) {
+func printPackResultDetails(out io.Writer, idx *format.Index, pgoApplied map[string]string, pruneReport *pack.V3PruneReport) {
 	diag := idx.Diagnostics()
 	hasContrib := len(diag.VariantContributions) == len(idx.Variants)
-	printPackV3Summary(diag)
+	printPackV3Summary(out, diag)
 	for i, v := range idx.Variants {
 		pgoSegment := ""
 		if pgoApplied != nil {
@@ -883,14 +910,14 @@ func printPackResultDetails(idx *format.Index, pgoApplied map[string]string, pru
 			blockSegment = fmt.Sprintf(" | blocks: %d total, %d unique (+%d B marginal)",
 				c.TotalBlockCount, c.UniqueBlockCount, c.MarginalCompressedBytes)
 		}
-		fmt.Printf("  • %-6s [%s]%s -> uncompressed: %d B | compressed: %d B%s\n",
+		_, _ = fmt.Fprintf(out, "  • %-6s [%s]%s -> uncompressed: %d B | compressed: %d B%s\n",
 			v.Level, v.Compression, pgoSegment, v.UncompressedSize, v.CompressedSize, blockSegment)
 	}
 	if pruneReport != nil && len(pruneReport.Aliased) > 0 {
-		fmt.Printf("  • Format v3 --prune-redundant: %d variant(s) aliased (%d pool block(s) dropped, min-unique-blocks=%d)\n",
+		_, _ = fmt.Fprintf(out, "  • Format v3 --prune-redundant: %d variant(s) aliased (%d pool block(s) dropped, min-unique-blocks=%d)\n",
 			len(pruneReport.Aliased), pruneReport.DroppedBlocks, pruneReport.MinUniqueBlocks)
 		for _, a := range pruneReport.Aliased {
-			fmt.Printf("    - %s -> aliased to %s (%d unique block(s) before pruning)\n",
+			_, _ = fmt.Fprintf(out, "    - %s -> aliased to %s (%d unique block(s) before pruning)\n",
 				a.Level, a.AliasedTo, a.UniqueBlocksBefore)
 		}
 	}
@@ -906,15 +933,16 @@ func runManifestPack(cmd *cobra.Command, flags builder.BuildOptions, rawCompress
 		return err
 	}
 	opts := manifestBuildOptions(cmd, flags)
-	fmt.Printf("Compiling and packaging PGO matrix for '%s' (%s/%s)...\n", m.AppName, m.TargetOS, m.TargetArch)
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintf(out, "Compiling and packaging PGO matrix for '%s' (%s/%s)...\n", m.AppName, m.TargetOS, m.TargetArch)
 	res, err := builder.BuildAndPack(cmd.Context(), m, opts)
 	if err != nil {
 		return fmt.Errorf("packaging error: %w", err)
 	}
-	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
-	printPackResultDetails(res.Index, nil, res.V3PruneReport)
-	printPostPackVerifySummary(cmd.OutOrStdout(), res.VerifyReport)
-	if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
+	_, _ = fmt.Fprintf(out, "Successfully packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
+	printPackResultDetails(out, res.Index, nil, res.V3PruneReport)
+	printPostPackVerifySummary(out, res.VerifyReport)
+	if err := printABIReport(out, res.ABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 	}
 	return nil
@@ -1024,16 +1052,17 @@ func runDirectPack(
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "[microfat:warn] %s\n", msg)
 	}
 
-	fmt.Printf("Packaging fat binary '%s'...\n", flags.OutputPath)
+	out := cmd.OutOrStdout()
+	_, _ = fmt.Fprintf(out, "Packaging fat binary '%s'...\n", flags.OutputPath)
 	idx, err := pack.Pack(opts)
 	if err != nil {
 		return fmt.Errorf("packaging error: %w", err)
 	}
 
-	fmt.Printf("Successfully packaged %d variants into '%s':\n", len(idx.Variants), flags.OutputPath)
-	printPackResultDetails(idx, nil, pruneReport)
-	printPostPackVerifySummary(cmd.OutOrStdout(), verifyReport)
-	if err := printABIReport(cmd.OutOrStdout(), artifactABIReport); err != nil {
+	_, _ = fmt.Fprintf(out, "Successfully packaged %d variants into '%s':\n", len(idx.Variants), flags.OutputPath)
+	printPackResultDetails(out, idx, nil, pruneReport)
+	printPostPackVerifySummary(out, verifyReport)
+	if err := printABIReport(out, artifactABIReport); err != nil {
 		return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", flags.OutputPath, err)
 	}
 	return nil
@@ -1138,17 +1167,18 @@ Set SOURCE_DATE_EPOCH to signed integer Unix seconds to supply reproducible crea
 			}
 
 			opts := manifestBuildOptions(cmd, flags)
+			out := cmd.OutOrStdout()
 
-			fmt.Printf("Compiling and packaging PGO matrix for '%s' (%s/%s)...\n", m.AppName, m.TargetOS, m.TargetArch)
+			_, _ = fmt.Fprintf(out, "Compiling and packaging PGO matrix for '%s' (%s/%s)...\n", m.AppName, m.TargetOS, m.TargetArch)
 			res, err := builder.BuildAndPack(cmd.Context(), m, opts)
 			if err != nil {
 				return fmt.Errorf("PGO matrix packaging failed: %w", err)
 			}
 
-			fmt.Printf("\nSuccessfully built and packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
-			printPackResultDetails(res.Index, res.VariantPGOApplied, res.V3PruneReport)
-			printPostPackVerifySummary(cmd.OutOrStdout(), res.VerifyReport)
-			if err := printABIReport(cmd.OutOrStdout(), res.ABIReport); err != nil {
+			_, _ = fmt.Fprintf(out, "\nSuccessfully built and packaged %d variants into '%s':\n", len(res.Index.Variants), res.OutputPath)
+			printPackResultDetails(out, res.Index, res.VariantPGOApplied, res.V3PruneReport)
+			printPostPackVerifySummary(out, res.VerifyReport)
+			if err := printABIReport(out, res.ABIReport); err != nil {
 				return fmt.Errorf("artifact published successfully to %s, but printing ABI report failed: %w", res.OutputPath, err)
 			}
 			return nil

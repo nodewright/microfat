@@ -101,13 +101,16 @@ LOG="$(mktemp)"
 PID=""
 
 cleanup() {
-    trap - EXIT INT TERM HUP
     rm -f "${LOG}" 2>/dev/null || true
     if [ -n "${PID}" ]; then
         terminate_pid "${PID}"
+        PID=""
     fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Launch workload
 env MICROFAT_PPROF_PORT="${PORT}" \

@@ -680,9 +680,13 @@ tasks:
     - |-
       {{.TASK_ENV}}
       "$GO" mod tidy -diff
+      for module in examples/runtimeinfo/prometheus examples/runtimeinfo/opentelemetry; do
+        (cd "$module" && "$GO" mod tidy -diff && "$GO" mod verify)
+      done
     - |-
       {{.TASK_ENV}}
       "$GO" mod verify
+      (cd benchmarks/testdata && "$GO" mod verify)
   snapshot:
     desc: Build a local GoReleaser snapshot (with SBOMs when cdx-convert is installed) without publication or signing
     preconditions:

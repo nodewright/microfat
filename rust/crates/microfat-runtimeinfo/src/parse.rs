@@ -13,10 +13,10 @@ where
     text_field_os(&|k| lookup(k).map(OsString::from), key)
 }
 
-pub(crate) fn text_field_os<F>(lookup: &F, key: &'static str) -> Field<String>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn text_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+) -> Field<String> {
     match lookup(key) {
         Some(os) => match os.into_string() {
             Ok(raw) => Field {
@@ -48,18 +48,21 @@ where
     enum_field_os(&|k| lookup(k).map(OsString::from), key, supported)
 }
 
-pub(crate) fn enum_field_os<F>(lookup: &F, key: &'static str, supported: &[&str]) -> Field<String>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn enum_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+    supported: &[&str],
+) -> Field<String> {
     let mut field = text_field_os(lookup, key);
     if field.status != Status::Present {
         return field;
     }
-    if let Some(raw) = field.raw.as_deref() {
-        if supported.contains(&raw) {
-            return field;
-        }
+    if field
+        .raw
+        .as_deref()
+        .is_some_and(|raw| supported.contains(&raw))
+    {
+        return field;
     }
     field.value = None;
     field.status = Status::Unsupported;
@@ -73,10 +76,10 @@ where
     digest_field_os(&|k| lookup(k).map(OsString::from), key)
 }
 
-pub(crate) fn digest_field_os<F>(lookup: &F, key: &'static str) -> Field<String>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn digest_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+) -> Field<String> {
     let mut field = text_field_os(lookup, key);
     if field.status != Status::Present {
         return field;
@@ -88,19 +91,15 @@ where
     {
         Some(bytes) => {
             let lower = encode_hex_lower(&bytes);
-            if let Ok(hex_str) = core::str::from_utf8(&lower) {
-                field.value = Some(hex_str.to_string());
-                return field;
-            }
-            field.value = None;
-            field.status = Status::Invalid;
+            field.value = Some(lower.into_iter().map(char::from).collect());
+            field
         }
         None => {
             field.value = None;
             field.status = Status::Invalid;
+            field
         }
     }
-    field
 }
 
 pub fn integer_field<F>(lookup: &F, key: &'static str, minimum: i64) -> Field<i64>
@@ -110,10 +109,11 @@ where
     integer_field_os(&|k| lookup(k).map(OsString::from), key, minimum)
 }
 
-pub(crate) fn integer_field_os<F>(lookup: &F, key: &'static str, minimum: i64) -> Field<i64>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn integer_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+    minimum: i64,
+) -> Field<i64> {
     let Some(os) = lookup(key) else {
         return Field {
             value: None,
@@ -157,10 +157,10 @@ where
     gc_field_os(&|k| lookup(k).map(OsString::from), key)
 }
 
-pub(crate) fn gc_field_os<F>(lookup: &F, key: &'static str) -> Field<i64>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn gc_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+) -> Field<i64> {
     let mut field = integer_field_os(lookup, key, 0);
     if field.raw.as_deref() == Some("off") {
         field.value = Some(-1);
@@ -176,10 +176,10 @@ where
     quota_field_os(&|k| lookup(k).map(OsString::from), key)
 }
 
-pub(crate) fn quota_field_os<F>(lookup: &F, key: &'static str) -> Field<f64>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
+pub(crate) fn quota_field_os(
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+    key: &'static str,
+) -> Field<f64> {
     let Some(os) = lookup(key) else {
         return Field {
             value: None,
@@ -256,6 +256,8 @@ mod tests {
 
     #[test]
     fn parses_gc_field_and_off_sentinel() {
+        assert_eq!(gc_field(&single(None), "G").status, Status::Missing);
+        assert_eq!(gc_field(&single(Some("0")), "G").value, Some(0));
         assert_eq!(gc_field(&single(Some("off")), "G").value, Some(-1));
         assert_eq!(gc_field(&single(Some("off")), "G").status, Status::Present);
         assert_eq!(gc_field(&single(Some("100")), "G").value, Some(100));
@@ -263,11 +265,24 @@ mod tests {
     }
 
     #[test]
-    fn parses_quota_field_edge_cases() {
+    fn parses_text_and_quota_field_edge_cases() {
+        let present = text_field(&single(Some("demo")), "T");
+        assert_eq!(present.status, Status::Present);
+        assert_eq!(present.value.as_deref(), Some("demo"));
+        assert_eq!(text_field(&single(None), "T").status, Status::Missing);
+        assert_eq!(
+            enum_field(&single(None), "E", &["ok"]).status,
+            Status::Missing
+        );
         assert_eq!(quota_field(&single(None), "C").status, Status::Missing);
         assert_eq!(quota_field(&single(Some("0.00")), "C").value, Some(0.0));
         assert_eq!(quota_field(&single(Some("3")), "C").value, Some(3.0));
         assert_eq!(quota_field(&single(Some("1.75")), "C").value, Some(1.75));
+        let overflow = "9".repeat(400);
+        assert_eq!(
+            quota_field(&|_| Some(overflow.clone()), "C").status,
+            Status::Invalid
+        );
         for bad in ["", ".5", "1.", "1.2.3", "-1.0", "NaN", "inf", "1e2"] {
             assert_eq!(
                 quota_field(&single(Some(bad)), "C").status,

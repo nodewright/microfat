@@ -45,6 +45,7 @@ pub enum FormatError {
     TrailingBytes,
     InvalidDict,
     InvalidChecksum,
+    DuplicateVariant,
     InvalidVariantBounds,
     OverlappingSegments,
     UnsupportedCompression,
@@ -476,7 +477,7 @@ fn parse_v2_index_internal<'a, F: FnMut(SelectedVariant<'a>)>(
         let (cand, span, rank_bit) =
             decode_one_variant(&mut cur, index_offset, has_prev, last_end, rank_arch)?;
         if (seen_ranks_mask & rank_bit) != 0 {
-            return Err(FormatError::InvalidVariantBounds);
+            return Err(FormatError::DuplicateVariant);
         }
         seen_ranks_mask |= rank_bit;
         last_end = span.end;
@@ -929,11 +930,11 @@ mod tests {
         );
         assert_eq!(
             parse_and_select_v2_index(&dup_amd, 500, b"amd64", HostCaps::Amd64(1)),
-            Err(FormatError::InvalidVariantBounds)
+            Err(FormatError::DuplicateVariant)
         );
         assert_eq!(
             parse_v2_index_all(&dup_amd, 500, |_| {}),
-            Err(FormatError::InvalidVariantBounds)
+            Err(FormatError::DuplicateVariant)
         );
 
         let dup_arm = build_valid_index(
@@ -945,7 +946,7 @@ mod tests {
         );
         assert_eq!(
             parse_v2_index_all(&dup_arm, 500, |_| {}),
-            Err(FormatError::InvalidVariantBounds)
+            Err(FormatError::DuplicateVariant)
         );
 
         // 2. Non-canonical or unknown variant levels (`rank == 0`) fail closed.

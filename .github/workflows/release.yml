@@ -466,13 +466,14 @@ jobs:
           path: .work/draft
       - name: Authenticate exact signed draft bytes before executing the helper
         env:
+          RELEASE_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_ARCH: ${{ matrix.arch }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version=${RELEASE_TAG#v}
           cosign verify-blob \
-            --certificate-identity "https://github.com/nodewright/microfat/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" \
+            --certificate-identity "https://github.com/${RELEASE_REPO}/.github/workflows/release.yml@refs/tags/$RELEASE_TAG" \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
             --certificate-github-workflow-sha "$GITHUB_SHA" \
             --bundle .work/draft/checksums.txt.sig .work/draft/checksums.txt

@@ -143,7 +143,7 @@ jq -e --arg tag "${tag}" --arg source "${source}" --arg arch "${arch}" --arg hel
 ' "${verification}" >/dev/null || fail 'authentication evidence does not match the requested public release'
 mkdir -m 700 "${output}"
 private=$(mktemp -d "${output}/input.XXXXXXXXXX")
-container_id='' image_name="microfat-public-installer:${private##*/}"
+container_id='' image_name="microfat-public-installer:${private##*/}" image_built=0
 cleanup() {
     local status=$?
     trap - EXIT
@@ -151,7 +151,9 @@ cleanup() {
         if ! docker inspect "${container_id}" > "${output}/container-final.json"; then status=1; fi
         if ! docker rm --force "${container_id}" > "${output}/container-cleanup.log" 2>&1; then status=1; fi
     fi
-    if ! docker image rm "${image_name}" > "${output}/image-cleanup.log" 2>&1; then status=1; fi
+    if [[ ${image_built} -eq 1 ]]; then
+        if ! docker image rm "${image_name}" > "${output}/image-cleanup.log" 2>&1; then status=1; fi
+    fi
     exit "${status}"
 }
 trap cleanup EXIT
@@ -175,6 +177,7 @@ jq --arg head "${qualification_head}" --arg script_hash "${script_hash%% *}" --a
 mkdir "${output}/evidence"
 docker build --platform "linux/${arch}" --tag "${image_name}" --file "${fixture}" "${private}" \
     > "${output}/image-build.log" 2>&1
+image_built=1
 docker image inspect "${image_name}" > "${output}/image.json"
 image_arch=$(docker image inspect --format '{{.Architecture}}' "${image_name}")
 [[ ${image_arch} == "${arch}" ]]

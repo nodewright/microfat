@@ -315,7 +315,7 @@ checksum:
   name_template: "checksums.txt"
 
 snapshot:
-  version_template: "0.6.1-SNAPSHOT-{{ .ShortCommit }}"
+  version_template: "0.7.0-SNAPSHOT-{{ .ShortCommit }}"
 
 changelog:
   sort: asc

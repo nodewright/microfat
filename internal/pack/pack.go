@@ -1477,12 +1477,13 @@ func VerifyCacheBinaryAtFD(
 	for i := range selected {
 		v := selected[i]
 		hasKey := v.SHA256 != "" && format.ValidateChecksum(v.SHA256)
-		normVerity := strings.ToLower(v.FsVeritySHA256)
+		normSHA := strings.ToLower(v.SHA256)
+		normVerity := strings.ToLower(strings.TrimSpace(v.FsVeritySHA256))
 		if hasKey {
-			pairKey := verifyCachePairKey{sha256: v.SHA256, size: v.UncompressedSize}
+			pairKey := verifyCachePairKey{sha256: normSHA, size: v.UncompressedSize}
 			if prevVerity, ok := seenVerity[pairKey]; ok && prevVerity != normVerity {
 				return nil, fmt.Errorf("%w: SHA-256 %s (size %d) has conflicting fs-verity digests %q and %q",
-					ErrPrewarmAccounting, v.SHA256, v.UncompressedSize, prevVerity, normVerity)
+					ErrPrewarmAccounting, normSHA, v.UncompressedSize, prevVerity, normVerity)
 			}
 			seenVerity[pairKey] = normVerity
 		}
