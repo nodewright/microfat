@@ -748,12 +748,7 @@ func TestFsVerityRealKernelBtrfsSecurityAndUpgrade(t *testing.T) {
 				require.Equal(t, fsVerityDigestLen, size)
 				require.Equal(t, wantVerity, measured)
 
-				// Kernel fs-verity must deny O_WRONLY opens with EPERM.
-				wrFD, wrErr := unix.Open(entryPath, unix.O_WRONLY, 0)
-				if wrErr == nil {
-					_ = unix.Close(wrFD)
-				}
-				require.ErrorIs(t, wrErr, unix.EPERM, "verity-enabled cache entry must reject O_WRONLY")
+				assertFsVerityRejectsWriteOpen(t, entryPath)
 
 				// Warm auto execution succeeds from read-only cache dir via O(1) verity hit.
 				require.NoError(t, os.Chmod(entryPath, fsVerityReadOnlyPerm))
@@ -886,14 +881,24 @@ func TestFsVerityRealKernelBtrfsSecurityAndUpgrade(t *testing.T) {
 				require.Equal(t, fsVerityDigestLen, size)
 				require.Equal(t, wantVerity, upMeasured)
 
-				wrFD, wrErr := unix.Open(entryPath, unix.O_WRONLY, 0)
-				if wrErr == nil {
-					_ = unix.Close(wrFD)
-				}
-				require.ErrorIs(t, wrErr, unix.EPERM)
+				assertFsVerityRejectsWriteOpen(t, entryPath)
 			})
 		})
 	}
+}
+
+func assertFsVerityRejectsWriteOpen(t *testing.T, entryPath string) {
+	t.Helper()
+	// Kernel fs-verity must deny O_WRONLY opens with EPERM; retry transient ETXTBSY
+	// while delayed_fput finishes releasing i_writecount after child exit.
+	wrErr := retryFixtureBusy(func() error {
+		wrFD, openErr := unix.Open(entryPath, unix.O_WRONLY, 0)
+		if openErr == nil {
+			_ = unix.Close(wrFD)
+		}
+		return openErr
+	})
+	require.ErrorIs(t, wrErr, unix.EPERM, "verity-enabled cache entry must reject O_WRONLY")
 }
 
 func TestFsVerityTmpfsFallback(t *testing.T) {
