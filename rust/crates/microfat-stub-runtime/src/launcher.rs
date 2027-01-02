@@ -23,7 +23,8 @@ use crate::cgroup_linux::{resolve_cgroup_limits_custom, CgroupLimits};
 use crate::cpuid::{detect_host_caps, is_skylake_x_or_cascade_lake};
 use crate::env::{build_runtime_exec_env, resolve_selection_policy_full};
 use crate::extract::{
-    check_extraction_budget, format_err_msg, load_verified_dict, v3_format_err_msg, DispatchVariant,
+    check_extraction_budget, check_extraction_budget_with_mmap, format_err_msg, load_verified_dict,
+    v3_format_err_msg, DispatchVariant,
 };
 use crate::io::{
     argv_bytes, fstat_fd, getenv_bytes, open_cstr_readonly, readlink_proc_self_exe, try_read_range,
@@ -38,7 +39,7 @@ use crate::telemetry::{
 };
 use crate::v3_extract::{
     extract_source_to_fd_with_mmap, load_verified_v3_dict, plan_v3_extraction,
-    try_load_verified_v3_dict, ExtractionSource, V3ExtractionPlan,
+    plan_v3_extraction_with_mmap, try_load_verified_v3_dict, ExtractionSource, V3ExtractionPlan,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -196,6 +197,42 @@ pub fn prepare_extraction<'a>(
                 .unwrap_or_else(|msg| fatal(msg));
             let dict = load_verified_v3_dict(exe_fd, mapped, v3.dict);
             (PreparedBudget::V3(plan), dict)
+        }
+    }
+}
+
+pub(crate) fn should_fallback_on_memfd_prepare_err(exec_mode: ExecMode, msg: &str) -> bool {
+    exec_mode == ExecMode::Auto && msg == "estimated extraction memory exceeds live cgroup headroom"
+}
+
+pub(crate) fn should_fallback_on_non_mmap_extract_err(
+    exec_mode: ExecMode,
+    allow_mmap_dst: bool,
+    msg: &str,
+) -> bool {
+    exec_mode == ExecMode::Auto && !allow_mmap_dst && msg.contains("ENOSPC")
+}
+
+pub(crate) fn recheck_non_mmap_memfd_budget<'a>(
+    selected: &'a SelectedIndex<'a>,
+    cgroup_limits: Option<CgroupLimits>,
+    exe_fd: libc::c_int,
+    mapped: Option<&'a MappedFile>,
+) -> Result<PreparedBudget, &'static str> {
+    match selected {
+        SelectedIndex::V2(v2) => check_extraction_budget_with_mmap(
+            cgroup_limits,
+            exe_fd,
+            mapped,
+            &v2.selected,
+            v2.dict,
+            true,
+            false,
+        )
+        .map(PreparedBudget::V2),
+        SelectedIndex::V3(v3) => {
+            plan_v3_extraction_with_mmap(cgroup_limits, exe_fd, mapped, v3, true, false)
+                .map(PreparedBudget::V3)
         }
     }
 }
@@ -594,64 +631,130 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
         }
     }
 
-    let (budget, dict_bytes) =
-        try_prepare_extraction(validated, cgroup_limits, exe_fd, mapped, true).unwrap_or_else(
-            |msg| fatal_stage("extract_memfd", "preparing variant payload", msg, 0),
-        );
-    let source = as_extraction_source(
-        validated,
-        &budget,
-        dict_bytes.as_ref().map(ByteCow::as_slice),
-    );
-    let memfd_res = create_sealable_memfd(summary.uncompressed_size);
-    let (memfd_failed, memfd_err_stage, memfd_errno) = match memfd_res {
-        Ok((memfd, allow_mmap_dst)) => {
-            let ds = if diag_mode != DiagMode::Off {
-                monotonic_ns()
-            } else {
-                0
-            };
-            if let Err(msg) = extract_source_to_fd_with_mmap(
-                exe_fd,
-                mapped,
-                source,
-                memfd.as_raw_fd(),
-                allow_mmap_dst,
-            ) {
-                fatal_stage("extract_memfd", "decompressing variant payload", msg, 0);
+    let (memfd_failed, memfd_err_stage, memfd_err_detail, memfd_errno) =
+        match try_prepare_extraction(validated, cgroup_limits, exe_fd, mapped, true) {
+            Err(msg) => {
+                if should_fallback_on_memfd_prepare_err(exec_mode, msg) {
+                    emit_stage_error(
+                        diag_mode,
+                        "extract_memfd",
+                        "preparing variant payload",
+                        msg,
+                        0,
+                    );
+                    (true, "extract_memfd", msg, 0)
+                } else {
+                    fatal_stage("extract_memfd", "preparing variant payload", msg, 0);
+                }
             }
-            let decomp_ns = if diag_mode != DiagMode::Off {
-                monotonic_ns().saturating_sub(ds)
-            } else {
-                0
-            };
-            if let Err(seal_err) = seal_verified_memfd(&memfd, true, true) {
-                emit_stage_error(
-                    diag_mode,
-                    "memfd_seal",
-                    "sealing memfd failed",
-                    "",
-                    seal_err,
-                );
-                (true, "memfd_seal", seal_err)
-            } else {
-                let env_lines = prepare_dispatch_env(&dispatch_ctx, b"memfd", true, decomp_ns);
-                let exec_err = exec_verified_fd(memfd, argc, argv, &env_lines);
-                emit_stage_error(
-                    diag_mode,
-                    "execve_memfd",
-                    "execve failed on /proc/self/fd/memfd",
-                    "",
-                    exec_err,
-                );
-                (true, "execve_memfd", exec_err)
+            Ok((mut budget, dict_bytes)) => {
+                let memfd_res = create_sealable_memfd(summary.uncompressed_size);
+                match memfd_res {
+                    Ok((memfd, allow_mmap_dst)) => {
+                        let non_mmap_check = if !allow_mmap_dst {
+                            recheck_non_mmap_memfd_budget(validated, cgroup_limits, exe_fd, mapped)
+                                .map(|updated_budget| {
+                                    budget = updated_budget;
+                                })
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(msg) = non_mmap_check {
+                            drop(memfd);
+                            if exec_mode == ExecMode::Auto {
+                                emit_stage_error(
+                                    diag_mode,
+                                    "extract_memfd",
+                                    "preparing variant payload",
+                                    msg,
+                                    0,
+                                );
+                                (true, "extract_memfd", msg, 0)
+                            } else {
+                                fatal_stage("extract_memfd", "preparing variant payload", msg, 0);
+                            }
+                        } else {
+                            let source = as_extraction_source(
+                                validated,
+                                &budget,
+                                dict_bytes.as_ref().map(ByteCow::as_slice),
+                            );
+                            let ds = if diag_mode != DiagMode::Off {
+                                monotonic_ns()
+                            } else {
+                                0
+                            };
+                            if let Err(msg) = extract_source_to_fd_with_mmap(
+                                exe_fd,
+                                mapped,
+                                source,
+                                memfd.as_raw_fd(),
+                                allow_mmap_dst,
+                            ) {
+                                drop(memfd);
+                                if should_fallback_on_non_mmap_extract_err(
+                                    exec_mode,
+                                    allow_mmap_dst,
+                                    msg,
+                                ) {
+                                    emit_stage_error(
+                                        diag_mode,
+                                        "extract_memfd",
+                                        "decompressing variant payload",
+                                        msg,
+                                        libc::ENOSPC,
+                                    );
+                                    (true, "extract_memfd", msg, libc::ENOSPC)
+                                } else {
+                                    fatal_stage(
+                                        "extract_memfd",
+                                        "decompressing variant payload",
+                                        msg,
+                                        0,
+                                    );
+                                }
+                            } else {
+                                let decomp_ns = if diag_mode != DiagMode::Off {
+                                    monotonic_ns().saturating_sub(ds)
+                                } else {
+                                    0
+                                };
+                                if let Err(seal_err) = seal_verified_memfd(&memfd, true, true) {
+                                    emit_stage_error(
+                                        diag_mode,
+                                        "memfd_seal",
+                                        "sealing memfd failed",
+                                        "",
+                                        seal_err,
+                                    );
+                                    (true, "memfd_seal", "", seal_err)
+                                } else {
+                                    let env_lines = prepare_dispatch_env(
+                                        &dispatch_ctx,
+                                        b"memfd",
+                                        true,
+                                        decomp_ns,
+                                    );
+                                    let exec_err = exec_verified_fd(memfd, argc, argv, &env_lines);
+                                    emit_stage_error(
+                                        diag_mode,
+                                        "execve_memfd",
+                                        "execve failed on /proc/self/fd/memfd",
+                                        "",
+                                        exec_err,
+                                    );
+                                    (true, "execve_memfd", "", exec_err)
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        emit_stage_error(diag_mode, "memfd_create", "memfd_create failed", "", err);
+                        (true, "memfd_create", "", err)
+                    }
+                }
             }
-        }
-        Err(err) => {
-            emit_stage_error(diag_mode, "memfd_create", "memfd_create failed", "", err);
-            (true, "memfd_create", err)
-        }
-    };
+        };
 
     let next_action = auto_dispatch_step(
         mode_code,
@@ -675,6 +778,15 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
                 err.errno(),
             )
         });
+        let (cache_budget, cache_dict_bytes) =
+            try_prepare_extraction(validated, cgroup_limits, exe_fd, mapped, false).unwrap_or_else(
+                |msg| fatal_stage("cache_extract", "preparing variant payload", msg, 0),
+            );
+        let cache_source = as_extraction_source(
+            validated,
+            &cache_budget,
+            cache_dict_bytes.as_ref().map(ByteCow::as_slice),
+        );
         let ds = if diag_mode != DiagMode::Off {
             monotonic_ns()
         } else {
@@ -686,7 +798,7 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
             exe_fd,
             mapped,
             &summary,
-            source,
+            cache_source,
         )
         .unwrap_or_else(|err| {
             fatal_stage(
@@ -702,7 +814,7 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
             0
         };
         let env_lines = prepare_dispatch_env(&dispatch_ctx, b"cache", true, decomp_ns);
-        drop(dict_bytes);
+        drop(cache_dict_bytes);
         let err = exec_verified_fd(cached_fd, argc, argv, &env_lines);
         fatal_stage_errno("execve_cache", "cache fallback execve failed", err);
     }
@@ -712,6 +824,9 @@ pub unsafe fn exec_selected_binary(input: DispatchExecInput<'_>) -> ! {
             fatal_after_stage("execve failed on /proc/self/fd/memfd", "", memfd_errno)
         }
         "memfd_seal" => fatal_after_stage("sealing memfd failed", "", memfd_errno),
+        "extract_memfd" => {
+            fatal_after_stage("preparing variant payload", memfd_err_detail, memfd_errno)
+        }
         _ => fatal_after_stage("memfd_create failed", "", memfd_errno),
     }
 }
@@ -853,5 +968,99 @@ mod tests {
         let fd = make_memfd_with_bytes(b"12345678");
         let res = try_read_range(fd.as_raw_fd(), None, 4, 16);
         assert!(matches!(res, Err(libc::EIO)));
+    }
+
+    #[test]
+    fn auto_fallback_predicates_and_recheck_budget_contracts() {
+        assert!(should_fallback_on_memfd_prepare_err(
+            ExecMode::Auto,
+            "estimated extraction memory exceeds live cgroup headroom"
+        ));
+        assert!(!should_fallback_on_memfd_prepare_err(
+            ExecMode::Memfd,
+            "estimated extraction memory exceeds live cgroup headroom"
+        ));
+        assert!(!should_fallback_on_memfd_prepare_err(
+            ExecMode::Auto,
+            "estimated extraction memory exceeds cgroup ceiling"
+        ));
+
+        assert!(should_fallback_on_non_mmap_extract_err(
+            ExecMode::Auto,
+            false,
+            "failed writing decompressed zstd payload: no space left on device (ENOSPC)"
+        ));
+        assert!(should_fallback_on_non_mmap_extract_err(
+            ExecMode::Auto,
+            false,
+            "failed writing reconstructed Format v3 extent: no space left on device (ENOSPC)"
+        ));
+        assert!(!should_fallback_on_non_mmap_extract_err(
+            ExecMode::Auto,
+            true,
+            "failed writing decompressed zstd payload: no space left on device (ENOSPC)"
+        ));
+        assert!(!should_fallback_on_non_mmap_extract_err(
+            ExecMode::Memfd,
+            false,
+            "failed writing decompressed zstd payload: no space left on device (ENOSPC)"
+        ));
+        assert!(!should_fallback_on_non_mmap_extract_err(
+            ExecMode::Auto,
+            false,
+            "decompressed payload SHA-256 checksum mismatch"
+        ));
+
+        const MB: u64 = 1024 * 1024;
+        let v2_var = microfat_stub_core::format::SelectedVariant {
+            level: b"v3",
+            offset: 0,
+            compressed_size: 4096,
+            uncompressed_size: 40 * MB,
+            sha256: [0; 32],
+            compression: microfat_stub_core::format::Compression::Lz4,
+            rank: 3,
+        };
+        let v2_selected = SelectedIndex::V2(ValidatedIndex {
+            dict: None,
+            variant_count: 1,
+            selected: v2_var,
+        });
+        let limits = CgroupLimits {
+            version: 2,
+            memory_limit: Some((150 * MB) as i64),
+            memory_high: None,
+            effective_memory_limit: Some((150 * MB) as i64),
+            live_memfd_ceiling: Some((135 * MB) as i64),
+            quota_us: 200_000,
+            period_us: 100_000,
+        };
+        let dummy_fd = make_memfd_with_bytes(&[0u8; 4096]);
+        let dummy_map = MappedFile::try_map_fd(dummy_fd.as_raw_fd(), 4096).unwrap();
+
+        // for_memfd=true, mmap=true fits 135 MiB; non-mmap 2x recheck fails; cache for_memfd=false fits.
+        assert!(try_prepare_extraction(
+            &v2_selected,
+            Some(limits),
+            dummy_fd.as_raw_fd(),
+            Some(&dummy_map),
+            true
+        )
+        .is_ok());
+        assert!(recheck_non_mmap_memfd_budget(
+            &v2_selected,
+            Some(limits),
+            dummy_fd.as_raw_fd(),
+            Some(&dummy_map)
+        )
+        .is_err());
+        assert!(try_prepare_extraction(
+            &v2_selected,
+            Some(limits),
+            dummy_fd.as_raw_fd(),
+            Some(&dummy_map),
+            false
+        )
+        .is_ok());
     }
 }

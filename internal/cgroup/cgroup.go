@@ -285,9 +285,21 @@ func isSubpath(root, path string) bool {
 	return strings.HasPrefix(path, root+string(filepath.Separator))
 }
 
+func hasDotDotPathSegment(relPath string) bool {
+	for seg := range strings.SplitSeq(relPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveTargetDirectory(baseDir, relPath string) (string, error) {
 	if relPath == "" {
 		return "", fmt.Errorf("%w: relative path is empty or unresolved", ErrCgroupHierarchyNotFound)
+	}
+	if strings.ContainsRune(relPath, 0) || hasDotDotPathSegment(relPath) {
+		return "", fmt.Errorf("%w: relative path %q escapes base %q", ErrCgroupHierarchyNotFound, relPath, baseDir)
 	}
 	if relPath == "/" || relPath == "." {
 		return baseDir, nil
@@ -626,21 +638,29 @@ func readCgroupV1(root string, v1RelPaths map[string]string) (Limits, error) {
 	}
 
 	limits := Limits{CgroupVersion: VersionV1}
+	memResolved := false
+	cpuResolved := false
+	var firstHierarchyErr error
 
 	memBaseDir := resolveCgroupV1MemBase(root)
 	if hasMemPath && memRelPath != "" && cgroupV1ControllerAvailable(memBaseDir) {
 		targetMemDir, err := resolveTargetDirectory(memBaseDir, memRelPath)
 		if err != nil {
-			return Limits{CgroupVersion: VersionUnknown}, err
-		}
-		minMem, hasMem, memErr := traverseCgroupV1Memory(memBaseDir, targetMemDir)
-		if memErr != nil {
-			return Limits{CgroupVersion: VersionUnknown}, memErr
-		}
-		if hasMem {
-			limits.MemoryLimitBytes = minMem
-			limits.EffectiveMemoryLimitBytes = minMem
-			limits.MemoryLimitFinite = true
+			if !errors.Is(err, os.ErrNotExist) {
+				return Limits{CgroupVersion: VersionUnknown}, err
+			}
+			firstHierarchyErr = err
+		} else {
+			minMem, hasMem, memErr := traverseCgroupV1Memory(memBaseDir, targetMemDir)
+			if memErr != nil {
+				return Limits{CgroupVersion: VersionUnknown}, memErr
+			}
+			memResolved = true
+			if hasMem {
+				limits.MemoryLimitBytes = minMem
+				limits.EffectiveMemoryLimitBytes = minMem
+				limits.MemoryLimitFinite = true
+			}
 		}
 	}
 
@@ -648,18 +668,29 @@ func readCgroupV1(root string, v1RelPaths map[string]string) (Limits, error) {
 	if hasCPUPath && cpuRelPath != "" && cgroupV1ControllerAvailable(cpuBaseDir) {
 		targetCPUDir, err := resolveTargetDirectory(cpuBaseDir, cpuRelPath)
 		if err != nil {
-			return Limits{CgroupVersion: VersionUnknown}, err
-		}
-		minQuota, hasCPU, cpuErr := traverseCgroupV1CPU(cpuBaseDir, targetCPUDir)
-		if cpuErr != nil {
-			return Limits{CgroupVersion: VersionUnknown}, cpuErr
-		}
-		if hasCPU && minQuota > 0 {
-			limits.CPUQuota = minQuota
-			if cpus, ok := CalculateGOMAXPROCS(limits.CPUQuota); ok {
-				limits.CPUs = cpus
+			if !errors.Is(err, os.ErrNotExist) {
+				return Limits{CgroupVersion: VersionUnknown}, err
+			}
+			if firstHierarchyErr == nil {
+				firstHierarchyErr = err
+			}
+		} else {
+			minQuota, hasCPU, cpuErr := traverseCgroupV1CPU(cpuBaseDir, targetCPUDir)
+			if cpuErr != nil {
+				return Limits{CgroupVersion: VersionUnknown}, cpuErr
+			}
+			cpuResolved = true
+			if hasCPU && minQuota > 0 {
+				limits.CPUQuota = minQuota
+				if cpus, ok := CalculateGOMAXPROCS(limits.CPUQuota); ok {
+					limits.CPUs = cpus
+				}
 			}
 		}
+	}
+
+	if !memResolved && !cpuResolved {
+		return Limits{CgroupVersion: VersionUnknown}, firstHierarchyErr
 	}
 
 	return limits, nil
