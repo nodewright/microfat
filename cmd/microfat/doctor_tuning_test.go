@@ -16,6 +16,8 @@ const (
 	doctorTuningMiB         = int64(1024 * 1024)
 	doctorTuningGiB         = 1024 * doctorTuningMiB
 	doctorTuningDefault     = string(cgroup.GCProfileDefault)
+	doctorTuningAdaptive    = string(cgroup.GCProfileAdaptive)
+	doctorTuning128MiB      = "128MiB"
 	doctorTuningHeapFlag    = "--live-heap-estimate"
 	doctorTuningProfileFlag = "--gc-profile"
 	doctorTuningMemoryEnv   = "GOMEMLIMIT"
@@ -82,8 +84,8 @@ func TestResolveDoctorTuningInputs(t *testing.T) {
 			wantHeapSource: format.EnvLiveHeapEstimate, wantHeapStatus: runtimeinfo.StatusMissing,
 		},
 		{
-			name: "explicit zero heap is present", profile: "adaptive", profileSet: true, heap: "0B", heapSet: true,
-			wantProfile: "adaptive", wantProfileRaw: "adaptive", wantProfileSource: doctorTuningProfileFlag,
+			name: "explicit zero heap is present", profile: doctorTuningAdaptive, profileSet: true, heap: "0B", heapSet: true,
+			wantProfile: doctorTuningAdaptive, wantProfileRaw: doctorTuningAdaptive, wantProfileSource: doctorTuningProfileFlag,
 			wantHeapRaw: "0B", wantHeapSource: doctorTuningHeapFlag, wantHeapStatus: runtimeinfo.StatusPresent,
 		},
 		{
@@ -158,7 +160,7 @@ func TestDoctorTuningPreviewSharedProfiles(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(string(tc.profile), func(t *testing.T) {
 			t.Parallel()
-			inputs, err := resolveDoctorTuningInputs(string(tc.profile), "128MiB", true, true, doctorTuningLookup(nil))
+			inputs, err := resolveDoctorTuningInputs(string(tc.profile), doctorTuning128MiB, true, true, doctorTuningLookup(nil))
 			require.NoError(t, err)
 			preview := buildDoctorTuningPreview(limits, true, inputs, doctorTuningLookup(nil))
 			plan := cgroup.ResolveTuningPlanWithProfile(limits, "", cgroup.DefaultMemoryRatio,
@@ -261,7 +263,7 @@ func TestDoctorTuningPreviewBatchInheritedMemory(t *testing.T) {
 		name, memory string
 		wantGOGC     string
 	}{
-		{"finite runtime limit", "128MiB", doctorTuningGCOff},
+		{"finite runtime limit", doctorTuning128MiB, doctorTuningGCOff},
 		{"empty runtime limit", "", ""},
 		{"invalid runtime limit", doctorTuningInvalid, ""},
 		{"disabled runtime limit", doctorTuningGCOff, ""},
@@ -298,6 +300,56 @@ func TestDoctorTuningPreviewBatchInheritedMemory(t *testing.T) {
 					assert.Equal(t, tc.wantGOGC, preview.EffectiveEnvironment[doctorTuningGCEnv].Value)
 				}
 				assert.Equal(t, tc.wantGOGC == "", preview.Tuning.GOGCSkippedReason != "")
+			})
+		}
+	}
+}
+
+func TestDoctorTuningPreviewAdaptiveInheritedMemory(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, memory, heap, wantGOGC string
+	}{
+		{"tighter finite runtime limit", "200MiB", doctorTuning128MiB, "56"},
+		{"higher finite runtime limit clamps to 100", "512MiB", doctorTuning128MiB, "100"},
+		{"below heap clamps to 10", "64MiB", doctorTuning128MiB, "10"},
+		{"empty runtime limit", "", doctorTuning128MiB, ""},
+		{"invalid runtime limit", doctorTuningInvalid, doctorTuning128MiB, ""},
+		{"disabled runtime limit", doctorTuningGCOff, doctorTuning128MiB, ""},
+		{"zero runtime limit", "0B", doctorTuning128MiB, ""},
+		{"negative runtime limit", "-1B", doctorTuning128MiB, ""},
+		{"unlimited runtime sentinel", "9223372036854775807B", doctorTuning128MiB, ""},
+		{"overflowing runtime limit", "9223372036854775808B", doctorTuning128MiB, ""},
+	}
+	for _, tc := range tests {
+		for _, explicitGC := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: "/automatic GOGC", true: "/explicit GOGC"}[explicitGC], func(t *testing.T) {
+				t.Parallel()
+				env := map[string]string{
+					format.EnvGCProfile:        doctorTuningAdaptive,
+					format.EnvLiveHeapEstimate: tc.heap,
+					doctorTuningMemoryEnv:      tc.memory,
+				}
+				if explicitGC {
+					env[doctorTuningGCEnv] = "75"
+				}
+				inputs, err := resolveDoctorTuningInputs("", "", false, false, doctorTuningLookup(env))
+				require.NoError(t, err)
+				preview := buildDoctorTuningPreview(cgroup.Limits{MemoryLimitBytes: doctorTuningGiB},
+					true, inputs, doctorTuningLookup(env))
+				assert.Equal(t, tc.wantGOGC, preview.Tuning.GOGC)
+				assert.Equal(t, format.RuntimeEnvironmentValue{Present: true, Value: tc.memory, Source: doctorTuningInherited},
+					preview.EffectiveEnvironment[doctorTuningMemoryEnv])
+				if explicitGC {
+					assert.Equal(t, format.RuntimeEnvironmentValue{Present: true, Value: "75", Source: doctorTuningInherited},
+						preview.EffectiveEnvironment[doctorTuningGCEnv])
+				} else {
+					assert.Equal(t, tc.wantGOGC != "", preview.EffectiveEnvironment[doctorTuningGCEnv].Present)
+					assert.Equal(t, tc.wantGOGC, preview.EffectiveEnvironment[doctorTuningGCEnv].Value)
+					if tc.wantGOGC == "" {
+						assert.Contains(t, preview.Reasons[doctorTuningGCEnv], "positive supplied heap estimate and usable memory budget")
+					}
+				}
 			})
 		}
 	}
@@ -365,7 +417,7 @@ func TestDoctorTuningPreviewAdaptiveMissingAndZeroHeap(t *testing.T) {
 	for _, heap := range []string{"", "0B"} {
 		t.Run(map[bool]string{false: "missing", true: "explicit zero"}[heap != ""], func(t *testing.T) {
 			t.Parallel()
-			inputs, err := resolveDoctorTuningInputs("adaptive", heap, true, heap != "", doctorTuningLookup(nil))
+			inputs, err := resolveDoctorTuningInputs(doctorTuningAdaptive, heap, true, heap != "", doctorTuningLookup(nil))
 			require.NoError(t, err)
 			preview := buildDoctorTuningPreview(cgroup.Limits{MemoryLimitBytes: doctorTuningGiB},
 				true, inputs, doctorTuningLookup(nil))
@@ -393,7 +445,7 @@ func TestPrintDoctorTuningPreview(t *testing.T) {
 				`Candidate GOMEMLIMIT: "469762048B"`, "hard/throttle boundary: high", "Candidate GOGC: unavailable"},
 		},
 		{
-			name: "adaptive supplied estimate", env: map[string]string{format.EnvGCProfile: "adaptive"}, heap: "128MiB",
+			name: "adaptive supplied estimate", env: map[string]string{format.EnvGCProfile: doctorTuningAdaptive}, heap: doctorTuning128MiB,
 			wantText: []string{"GC Profile:     adaptive", "Supplied Heap:  134217728 B (128.00 MiB)", "not measured", `Candidate GOGC: "100"`},
 		},
 		{

@@ -1161,11 +1161,22 @@ func TestValidateManifest_CargoControlledShortFlagBypass(t *testing.T) {
 		"--all",
 		"--all-targets",
 		"--bins",
+		"--lib",
+		"--tests",
+		"--test",
+		"--test=unit_integration",
+		"--examples",
+		"--example",
+		"--example=demo",
+		"--benches",
+		"--bench",
+		"--bench=micro",
 		"--release",
 		"--profile",
 		"--profile=dist",
 		"--features",
 		"--features=simd,avx2",
+		"--all-features",
 		"--no-default-features",
 	} {
 		t.Run("root_"+flag, func(t *testing.T) {
@@ -1196,8 +1207,6 @@ func TestValidateManifest_CargoControlledShortFlagBypass(t *testing.T) {
 		"-q",
 		"-j4",
 		"--jobs=4",
-		"--lib",
-		"--all-features",
 	} {
 		t.Run("allowed_"+allowed, func(t *testing.T) {
 			t.Parallel()

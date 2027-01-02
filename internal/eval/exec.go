@@ -36,6 +36,14 @@ var ambientDispatchOverrideKeys = []string{
 	"MICROFAT_EXEC_MODE",
 	"MICROFAT_CACHE_DIR",
 	"MICROFAT_V3_WORKERS",
+	"MICROFAT_DEBUG",
+	"MICROFAT_LOG",
+	"MICROFAT_AUTOTUNE",
+	"MICROFAT_GC_PROFILE",
+	"MICROFAT_CPU_POLICY",
+	"MICROFAT_MEM_RATIO",
+	"MICROFAT_LIVE_HEAP_ESTIMATE",
+	"MICROFAT_EXPORT_META",
 }
 
 // CommandRunner executes a single binary invocation and returns its wall-clock elapsed duration.
