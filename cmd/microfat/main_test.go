@@ -86,12 +86,20 @@ func TestRootCmdAndSubcommands(t *testing.T) {
 	var detectBuf bytes.Buffer
 	detectText.SetOut(&detectBuf)
 	require.NoError(t, detectText.Execute(), "detect command failed")
+	assert.Contains(t, detectBuf.String(), "OS:")
+	assert.Contains(t, detectBuf.String(), "Arch:")
+	assert.Contains(t, detectBuf.String(), "Level:")
 
 	detectJSON := newDetectCmd()
 	detectJSON.SetArgs([]string{flagJSON})
 	var jsonBuf bytes.Buffer
 	detectJSON.SetOut(&jsonBuf)
 	require.NoError(t, detectJSON.Execute(), "detect --json command failed")
+	var detected microarch.Info
+	require.NoError(t, json.Unmarshal(jsonBuf.Bytes(), &detected))
+	assert.NotEmpty(t, detected.OS)
+	assert.NotEmpty(t, detected.Arch)
+	assert.NotEmpty(t, detected.Level)
 
 	// 3. Create real fat binary for testing inspect, verify, trim
 	stubPath := filepath.Join(tempDir, "stub")
@@ -1877,6 +1885,29 @@ func TestPprofServerContextCancellation(t *testing.T) {
 	}, 2*time.Second, 20*time.Millisecond, "expected port %s to be released after context cancellation", portStr)
 }
 
+func TestPprofServerNonCancelableContextCleanup(t *testing.T) {
+	ln, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	_, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	require.NoError(t, ln.Close())
+
+	rootCmd := newRootCmd()
+	var outBuf, errBuf bytes.Buffer
+	rootCmd.SetOut(&outBuf)
+	rootCmd.SetErr(&errBuf)
+	rootCmd.SetArgs([]string{"--pprof-port", portStr, subcmdDetect})
+
+	require.NoError(t, rootCmd.ExecuteContext(context.Background()))
+	assert.Contains(t, errBuf.String(), "[microfat:pprof] serving pprof endpoints")
+	assert.Contains(t, outBuf.String(), "Level:")
+
+	testLn, testErr := net.Listen("tcp", addr)
+	require.NoError(t, testErr, "expected port %s to be released after non-cancelable command exit", portStr)
+	_ = testLn.Close()
+}
+
 func TestPprofBlockAndMutexFlags(t *testing.T) {
 	previous := runtime.SetMutexProfileFraction(-1)
 	t.Cleanup(func() {
@@ -2078,11 +2109,13 @@ func TestValidateEmptyStubFlags(t *testing.T) {
 func TestTrimEmptyOutputPath(t *testing.T) {
 	t.Parallel()
 
-	trimCmd := newTrimCmd()
-	trimCmd.SetArgs([]string{"-o", "", "some_file"})
-	err := trimCmd.Execute()
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "destination output path cannot be empty")
+	for _, val := range []string{"", " \t ", "\t"} {
+		trimCmd := newTrimCmd()
+		trimCmd.SetArgs([]string{"-o", val, "some_file"})
+		err := trimCmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "destination output path cannot be empty")
+	}
 }
 
 func TestPackStubWithStubProfileNotice(t *testing.T) {

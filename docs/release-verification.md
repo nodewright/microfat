@@ -187,9 +187,9 @@ workflow/tag, issuer, signed checksum and archive rules before installation. No 
 verification failure selects a different release. Same-version and newer-than-latest no-ops do
 not claim fresh artifact authentication.
 
-Native qualification installs and reinstalls signed historical releases through v0.5.1 before
+Native qualification installs and reinstalls signed historical releases through v0.6.0 before
 installing the signed draft. It executes the updater from authenticated candidate bytes, performs
-explicit downgrades to v0.2.5, v0.5.0, and v0.5.1, and restores the candidate through the authenticated helper
+explicit downgrades to v0.2.5, v0.5.0, v0.5.1, and v0.6.0, and restores the candidate through the authenticated helper
 after each downgrade. The evidence records which installed CLI runs after each transition in both
 memfd and cache mode. Historical v0.2.x CLIs have no updater command. See the
 [release artifact guide](release-artifacts.md) for published release verification.

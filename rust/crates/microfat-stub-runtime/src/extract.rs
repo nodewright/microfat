@@ -132,6 +132,7 @@ pub fn format_err_msg(err: FormatError) -> &'static str {
         FormatError::TrailingBytes => "reading binary manifest: unexpected trailing bytes in index",
         FormatError::InvalidDict => "reading binary manifest: invalid dictionary metadata",
         FormatError::InvalidChecksum => "reading binary manifest: invalid SHA-256 digest string",
+        FormatError::DuplicateVariant => "validating variant boundaries: duplicate variant level",
         FormatError::InvalidVariantBounds => "validating variant boundaries: invalid bounds",
         FormatError::OverlappingSegments => {
             "validating variant boundaries: variant payloads overlap or are unsorted"
@@ -737,63 +738,85 @@ pub fn extract_variant_to_fd_with_mmap(
     target_fd: libc::c_int,
     allow_mmap_dst: bool,
 ) -> Result<(), &'static str> {
+    let dst_map = if allow_mmap_dst {
+        MappedWritableFile::try_map_fd(target_fd, variant.uncompressed_size)
+            .filter(|m| m.len() as u64 == variant.uncompressed_size)
+    } else {
+        None
+    };
+    extract_variant_to_fd_with_mapped_dst(
+        src_fd,
+        mapped,
+        variant,
+        dict_bytes,
+        zstd_max_window,
+        target_fd,
+        dst_map,
+    )
+}
+
+pub fn extract_variant_to_fd_with_mapped_dst(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    variant: &SelectedVariant<'_>,
+    dict_bytes: Option<&[u8]>,
+    zstd_max_window: u64,
+    target_fd: libc::c_int,
+    dst_map: Option<MappedWritableFile>,
+) -> Result<(), &'static str> {
     let mapped_slice = mapped_variant_slice(mapped, variant);
 
     // Zero-copy mmap fast path: decode & hash in L1/L2 cache with zero write() syscalls.
-    if allow_mmap_dst {
-        if let Some(mut dst_map) =
-            MappedWritableFile::try_map_fd(target_fd, variant.uncompressed_size)
-        {
-            let mut sha_hasher = FastSha256::new();
-            let dst = dst_map.as_mut_slice();
-            let written = match (variant.compression, mapped_slice) {
-                (Compression::None, Some(src)) => {
-                    if src.len() != dst.len() {
-                        return Err("uncompressed payload size mismatch");
-                    }
-                    for (in_chunk, out_chunk) in
-                        src.chunks(IO_BUF_SIZE).zip(dst.chunks_mut(IO_BUF_SIZE))
-                    {
-                        out_chunk.copy_from_slice(in_chunk);
-                        sha_hasher.update(in_chunk);
-                    }
-                    dst.len()
+    if let Some(mut dst_map) = dst_map {
+        let mut sha_hasher = FastSha256::new();
+        let dst = dst_map.as_mut_slice();
+        let written = match (variant.compression, mapped_slice) {
+            (Compression::None, Some(src)) => {
+                if src.len() != dst.len() {
+                    return Err("uncompressed payload size mismatch");
                 }
-                (Compression::None, None) => {
-                    if variant.compressed_size != variant.uncompressed_size {
-                        return Err("uncompressed payload size mismatch");
-                    }
-                    pread_exact(src_fd, dst, variant.offset)
-                        .map_err(|_| "failed reading uncompressed payload")?;
-                    for chunk in dst.chunks(IO_BUF_SIZE) {
-                        sha_hasher.update(chunk);
-                    }
-                    dst.len()
+                for (in_chunk, out_chunk) in
+                    src.chunks(IO_BUF_SIZE).zip(dst.chunks_mut(IO_BUF_SIZE))
+                {
+                    out_chunk.copy_from_slice(in_chunk);
+                    sha_hasher.update(in_chunk);
                 }
-                (Compression::Lz4, Some(src)) => decompress_lz4_slice(src, dst, &mut sha_hasher)?,
-                (Compression::Lz4, None) => {
-                    let raw = read_variant_bytes(src_fd, variant)?;
-                    decompress_lz4_slice(&raw, dst, &mut sha_hasher)?
+                dst.len()
+            }
+            (Compression::None, None) => {
+                if variant.compressed_size != variant.uncompressed_size {
+                    return Err("uncompressed payload size mismatch");
                 }
-                (Compression::Zstd, Some(src)) => {
-                    decompress_zstd_slice(src, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
+                pread_exact(src_fd, dst, variant.offset)
+                    .map_err(|_| "failed reading uncompressed payload")?;
+                for chunk in dst.chunks(IO_BUF_SIZE) {
+                    sha_hasher.update(chunk);
                 }
-                (Compression::Zstd, None) => {
-                    let raw = read_variant_bytes(src_fd, variant)?;
-                    decompress_zstd_slice(&raw, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
-                }
-            };
-            // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE`.
-            drop(dst_map);
+                dst.len()
+            }
+            (Compression::Lz4, Some(src)) => decompress_lz4_slice(src, dst, &mut sha_hasher)?,
+            (Compression::Lz4, None) => {
+                let raw = read_variant_bytes(src_fd, variant)?;
+                decompress_lz4_slice(&raw, dst, &mut sha_hasher)?
+            }
+            (Compression::Zstd, Some(src)) => {
+                decompress_zstd_slice(src, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
+            }
+            (Compression::Zstd, None) => {
+                let raw = read_variant_bytes(src_fd, variant)?;
+                decompress_zstd_slice(&raw, dst, dict_bytes, zstd_max_window, &mut sha_hasher)?
+            }
+        };
+        // CRITICAL: unmap writable `MAP_SHARED` view BEFORE caller applies `F_SEAL_WRITE`.
+        drop(dst_map);
 
-            if written as u64 != variant.uncompressed_size {
-                return Err("decompressed payload byte count mismatch");
-            }
-            if sha_hasher.finalize() != variant.sha256 {
-                return Err("decompressed payload SHA-256 checksum mismatch");
-            }
-            return Ok(());
+        if written as u64 != variant.uncompressed_size {
+            return Err("decompressed payload byte count mismatch");
         }
+        if sha_hasher.finalize() != variant.sha256 {
+            return Err("decompressed payload SHA-256 checksum mismatch");
+        }
+        return Ok(());
     }
 
     let mut sha_hasher = FastSha256::new();

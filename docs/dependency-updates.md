@@ -2,9 +2,9 @@
 
 The root `go.mod` selects the executable Go version. CI reads its `go` directive
 with `go-version-file`, and test fixtures derive their version from that
-toolchain. The Prometheus and OpenTelemetry runtimeinfo example modules carry
-matching directives because they replace the microfat module with the root
-checkout. Renovate updates all three directives in one patch PR.
+toolchain. The Prometheus and OpenTelemetry runtimeinfo example, benchmark testdata, docs,
+research evidence, formal, rust, and site modules carry matching directives.
+Renovate updates all nine synchronized directives in one patch PR.
 
 `.config/tool-versions.env` owns the developer, CI and release tool versions.
 The local CI composite reads that file and exports action inputs. Shell
@@ -18,8 +18,8 @@ with one tuple per supported platform.
 | Direct and indirect Go module requirements | Dependabot `gomod` | `go.sum`, including transitive modules |
 | Production Rust workspace crates (`/rust`) | Dependabot `cargo` | `rust/Cargo.lock`, all dependency types |
 | Workflow and composite action `uses:` references | Dependabot `github-actions` | Full upstream commit SHA and version comment |
-| Fixture Docker base images | Dependabot `docker` | Image tag and manifest digest |
-| Go patch in root, runtimeinfo example, and archive `go.mod` files | Renovate custom manager | Five synchronized Go directives, restricted to Go 1.27 |
+| Fixture and deployment Docker base images (`/scripts/fixtures`, `/examples/deploy`) | Dependabot `docker` | Image tag and manifest digest |
+| Go patch in root, runtimeinfo example, benchmark testdata, docs, research evidence, formal, rust, and site `go.mod` files | Renovate custom manager | Nine synchronized Go directives, restricted to Go 1.27 |
 | Task, GoReleaser, golangci-lint, govulncheck, actionlint, gotestsum, Codecov CLI, and Rust toolchain | Renovate custom manager | Exact release or module version in the shared environment file |
 | ShellCheck, Gitleaks, cdxgen, Cosign, Elan, `cargo-llvm-cov`, Hugo, and Kani downloads | Renovate release attachments | Exact release tag (`v*` or `kani-*`) and SHA-256 of each asset |
 | Z3, Verus, `cargo-audit`, and `cargo-deny` downloads | Renovate custom datasources (`custom.*`) | GitHub Releases API `assets[].digest` (`sha256:...`) with `pinDigests: true`, per-tool `amd64`/`arm64` grouping, rolling-prerelease/sidecar filtering, and atomic `Z3_LINUX_AMD64` + `Z3_LINUX_AMD64_GLIBC` replacement |

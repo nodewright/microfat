@@ -54,7 +54,7 @@ func TestTrimOutputPreservesPathBytes(t *testing.T) {
 
 func TestTrimOutputRelativePathBytes(t *testing.T) {
 	// Working-directory changes are process-wide, so these raw flag-value cases run serially.
-	for _, name := range []string{" leading", "trailing ", "   ", "=literal", "="} {
+	for _, name := range []string{" leading", "trailing ", "=literal", "="} {
 		for _, equals := range []bool{false, true} {
 			t.Run(name+map[bool]string{false: "/separate", true: "/equals"}[equals], func(t *testing.T) {
 				t.Chdir(t.TempDir())
@@ -81,6 +81,19 @@ func TestTrimOutputRelativePathBytes(t *testing.T) {
 				}
 			})
 		}
+	}
+
+	for _, equals := range []bool{false, true} {
+		t.Run("whitespace-only"+map[bool]string{false: "/separate", true: "/equals"}[equals], func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			args := []string{"source", flagLevel, "v1", flagOutput, " \t "}
+			if equals {
+				args = []string{"source", flagLevel, "v1", flagOutput + "= \t "}
+			}
+			cmd := newTrimCmd()
+			cmd.SetArgs(args)
+			require.ErrorContains(t, cmd.Execute(), "destination output path cannot be empty")
+		})
 	}
 }
 

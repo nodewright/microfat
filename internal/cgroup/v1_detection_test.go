@@ -58,11 +58,12 @@ func TestReadLimitsCustomCPUOnlyV1(t *testing.T) {
 func TestReadLimitsCustomV1ControllerDetection(t *testing.T) {
 	t.Parallel()
 	const (
-		quotaCPUs     = 2
-		cpuRootProc   = "4:cpu:/\n"
-		cpuPeriodPath = "cpu/cpu.cfs_period_us"
-		cpuQuotaPath  = "cpu/cpu.cfs_quota_us"
-		memLimitPath  = "memory/memory.limit_in_bytes"
+		quotaCPUs         = 2
+		cpuRootProc       = "4:cpu:/\n"
+		memAndCPURootProc = "5:memory:/\n4:cpu:/\n"
+		cpuPeriodPath     = "cpu/cpu.cfs_period_us"
+		cpuQuotaPath      = "cpu/cpu.cfs_quota_us"
+		memLimitPath      = "memory/memory.limit_in_bytes"
 	)
 	wantCPU := Limits{CgroupVersion: VersionV1, CPUQuota: quotaCPUs, CPUs: quotaCPUs}
 	wantMemory := Limits{
@@ -100,21 +101,21 @@ func TestReadLimitsCustomV1ControllerDetection(t *testing.T) {
 			files: map[string]string{"memory.limit_in_bytes": "1073741824"},
 		},
 		{
-			name: "combined memory and cpu", proc: "5:memory:/\n4:cpu:/\n", want: wantCombined,
+			name: "combined memory and cpu", proc: memAndCPURootProc, want: wantCombined,
 			files: map[string]string{
 				memLimitPath: "1073741824",
 				cpuQuotaPath: "200000", cpuPeriodPath: "100000",
 			},
 		},
 		{
-			name: "unlimited memory", proc: "5:memory:/\n4:cpu:/\n", want: wantCPU,
+			name: "unlimited memory", proc: memAndCPURootProc, want: wantCPU,
 			files: map[string]string{
 				memLimitPath: "-1",
 				cpuQuotaPath: "200000", cpuPeriodPath: "100000",
 			},
 		},
 		{
-			name: "missing memory data", proc: "5:memory:/\n4:cpu:/\n", want: wantCPU,
+			name: "missing memory data", proc: memAndCPURootProc, want: wantCPU,
 			files: map[string]string{cpuQuotaPath: "200000", cpuPeriodPath: "100000"},
 		},
 		{
@@ -155,11 +156,36 @@ func TestReadLimitsCustomV1ControllerDetection(t *testing.T) {
 			},
 		},
 		{
-			name: "corrupt memory limit fails closed despite valid cpu", proc: "5:memory:/\n4:cpu:/\n",
+			name: "path escape on memory controller fails closed despite valid cpu", proc: "5:memory:/../escape\n4:cpu:/app\n",
+			wantErr: ErrCgroupHierarchyNotFound,
+			files: map[string]string{
+				memLimitPath:               "1073741824",
+				"cpu/app/cpu.cfs_quota_us": "200000", "cpu/app/cpu.cfs_period_us": "100000",
+			},
+		},
+		{
+			name: "path escape on memory controller fails closed when memory controller absent", proc: "5:memory:/../escape\n4:cpu:/app\n",
+			wantErr: ErrCgroupHierarchyNotFound,
+			files: map[string]string{
+				cpuQuotaPath:               "-1",
+				cpuPeriodPath:              "100000",
+				"cpu/app/cpu.cfs_quota_us": "200000", "cpu/app/cpu.cfs_period_us": "100000",
+			},
+		},
+		{
+			name: "corrupt memory limit fails closed despite valid cpu", proc: memAndCPURootProc,
 			wantErr: ErrCgroupLimitCorrupted,
 			files: map[string]string{
 				memLimitPath: "not-a-limit",
 				cpuQuotaPath: "200000", cpuPeriodPath: "100000",
+			},
+		},
+		{
+			name: "corrupt cpu limit fails closed despite valid memory", proc: memAndCPURootProc,
+			wantErr: ErrCgroupLimitCorrupted,
+			files: map[string]string{
+				memLimitPath: "1073741824",
+				cpuQuotaPath: "bad-quota", cpuPeriodPath: "100000",
 			},
 		},
 		{

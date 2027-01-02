@@ -621,17 +621,7 @@ func traverseCgroupV1CPU(cpuBaseDir, targetCPUDir string) (float64, bool, error)
 
 func readCgroupV1(root string, v1RelPaths map[string]string) (Limits, error) {
 	memRelPath, hasMemPath := v1RelPaths["memory"]
-	cpuRelPath := ""
-	hasCPUPath := false
-	if v1RelPaths != nil {
-		if path, ok := v1RelPaths["cpu"]; ok {
-			cpuRelPath = path
-			hasCPUPath = true
-		} else if path, ok := v1RelPaths["cpu,cpuacct"]; ok {
-			cpuRelPath = path
-			hasCPUPath = true
-		}
-	}
+	cpuRelPath, hasCPUPath := v1RelPaths["cpu"]
 
 	if !hasMemPath && !hasCPUPath {
 		return Limits{CgroupVersion: VersionUnknown}, nil
@@ -643,14 +633,16 @@ func readCgroupV1(root string, v1RelPaths map[string]string) (Limits, error) {
 	var firstHierarchyErr error
 
 	memBaseDir := resolveCgroupV1MemBase(root)
-	if hasMemPath && memRelPath != "" && cgroupV1ControllerAvailable(memBaseDir) {
+	if hasMemPath && memRelPath != "" {
 		targetMemDir, err := resolveTargetDirectory(memBaseDir, memRelPath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return Limits{CgroupVersion: VersionUnknown}, err
 			}
-			firstHierarchyErr = err
-		} else {
+			if cgroupV1ControllerAvailable(memBaseDir) {
+				firstHierarchyErr = err
+			}
+		} else if cgroupV1ControllerAvailable(memBaseDir) {
 			minMem, hasMem, memErr := traverseCgroupV1Memory(memBaseDir, targetMemDir)
 			if memErr != nil {
 				return Limits{CgroupVersion: VersionUnknown}, memErr
@@ -665,16 +657,16 @@ func readCgroupV1(root string, v1RelPaths map[string]string) (Limits, error) {
 	}
 
 	cpuBaseDir := resolveCgroupV1CPUBase(root)
-	if hasCPUPath && cpuRelPath != "" && cgroupV1ControllerAvailable(cpuBaseDir) {
+	if hasCPUPath && cpuRelPath != "" {
 		targetCPUDir, err := resolveTargetDirectory(cpuBaseDir, cpuRelPath)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return Limits{CgroupVersion: VersionUnknown}, err
 			}
-			if firstHierarchyErr == nil {
+			if cgroupV1ControllerAvailable(cpuBaseDir) && firstHierarchyErr == nil {
 				firstHierarchyErr = err
 			}
-		} else {
+		} else if cgroupV1ControllerAvailable(cpuBaseDir) {
 			minQuota, hasCPU, cpuErr := traverseCgroupV1CPU(cpuBaseDir, targetCPUDir)
 			if cpuErr != nil {
 				return Limits{CgroupVersion: VersionUnknown}, cpuErr

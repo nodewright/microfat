@@ -27,9 +27,10 @@ use zrip_decode::DecompressContext as ZstdDecompressContext;
 
 use crate::cgroup_linux::CgroupLimits;
 use crate::extract::{
-    decompress_lz4_slice, decompress_zstd_slice_with_context, extract_variant_to_fd_with_mmap,
-    hash_fd_stream, inspect_zstd_frame_window_at, load_verified_dict, make_zstd_decompress_context,
-    try_load_verified_dict, verify_variant_integrity,
+    decompress_lz4_slice, decompress_zstd_slice_with_context,
+    extract_variant_to_fd_with_mapped_dst, hash_fd_stream, inspect_zstd_frame_window_at,
+    load_verified_dict, make_zstd_decompress_context, try_load_verified_dict,
+    verify_variant_integrity,
 };
 use crate::fsverity::FsVerityHasher;
 use crate::io::{
@@ -164,32 +165,46 @@ pub fn extract_source_to_fd_with_mmap(
     target_fd: libc::c_int,
     allow_mmap_dst: bool,
 ) -> Result<(), &'static str> {
+    let dst_map = if allow_mmap_dst {
+        let target_size = match source {
+            ExtractionSource::V2 { variant, .. } => variant.uncompressed_size,
+            ExtractionSource::V3 { index, .. } => index.selected.uncompressed_size,
+        };
+        MappedWritableFile::try_map_fd(target_fd, target_size)
+            .filter(|m| m.len() as u64 == target_size)
+    } else {
+        None
+    };
+    extract_source_to_fd_with_mapped_dst(src_fd, mapped, source, target_fd, dst_map)
+}
+
+pub fn extract_source_to_fd_with_mapped_dst(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    source: ExtractionSource<'_>,
+    target_fd: libc::c_int,
+    dst_map: Option<MappedWritableFile>,
+) -> Result<(), &'static str> {
     match source {
         ExtractionSource::V2 {
             variant,
             dict_bytes,
             zstd_max_window,
-        } => extract_variant_to_fd_with_mmap(
+        } => extract_variant_to_fd_with_mapped_dst(
             src_fd,
             mapped,
             variant,
             dict_bytes,
             zstd_max_window,
             target_fd,
-            allow_mmap_dst,
+            dst_map,
         ),
         ExtractionSource::V3 {
             index,
             dict_bytes,
             plan,
-        } => extract_v3_variant_to_fd_with_mmap(
-            src_fd,
-            mapped,
-            index,
-            dict_bytes,
-            plan,
-            target_fd,
-            allow_mmap_dst,
+        } => extract_v3_variant_to_fd_with_mapped_dst(
+            src_fd, mapped, index, dict_bytes, plan, target_fd, dst_map,
         ),
     }
 }
@@ -1486,6 +1501,27 @@ pub fn extract_v3_variant_to_fd_with_mmap(
     )
 }
 
+pub fn extract_v3_variant_to_fd_with_mapped_dst(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    dict_bytes: Option<&[u8]>,
+    plan: &V3ExtractionPlan,
+    target_fd: libc::c_int,
+    dst_map: Option<MappedWritableFile>,
+) -> Result<(), &'static str> {
+    extract_v3_variant_to_fd_with_mapped_dst_and_spawner(
+        src_fd,
+        mapped,
+        index,
+        dict_bytes,
+        plan,
+        target_fd,
+        dst_map,
+        spawn_pthread_worker,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_v3_variant_to_fd_with_spawner<F>(
     src_fd: libc::c_int,
@@ -1495,6 +1531,31 @@ fn extract_v3_variant_to_fd_with_spawner<F>(
     plan: &V3ExtractionPlan,
     target_fd: libc::c_int,
     allow_mmap_dst: bool,
+    spawner: F,
+) -> Result<(), &'static str>
+where
+    F: FnMut(&mut WorkerSlot) -> Option<libc::pthread_t>,
+{
+    let dst_map = if allow_mmap_dst {
+        MappedWritableFile::try_map_fd(target_fd, index.selected.uncompressed_size)
+            .filter(|m| m.len() as u64 == index.selected.uncompressed_size)
+    } else {
+        None
+    };
+    extract_v3_variant_to_fd_with_mapped_dst_and_spawner(
+        src_fd, mapped, index, dict_bytes, plan, target_fd, dst_map, spawner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_v3_variant_to_fd_with_mapped_dst_and_spawner<F>(
+    src_fd: libc::c_int,
+    mapped: Option<&MappedFile>,
+    index: &V3ValidatedIndex<'_>,
+    dict_bytes: Option<&[u8]>,
+    plan: &V3ExtractionPlan,
+    target_fd: libc::c_int,
+    mut dst_map: Option<MappedWritableFile>,
     mut spawner: F,
 ) -> Result<(), &'static str>
 where
@@ -1506,12 +1567,6 @@ where
         grouped_extents,
         orig_extents,
     } = schedule;
-    let mut dst_map = if allow_mmap_dst {
-        MappedWritableFile::try_map_fd(target_fd, index.selected.uncompressed_size)
-            .filter(|m| m.len() as u64 == index.selected.uncompressed_size)
-    } else {
-        None
-    };
 
     let use_mmap = dst_map.is_some();
     let extent_ready = if use_mmap {

@@ -38,13 +38,16 @@ LOG="$(mktemp)"
 PID=""
 
 cleanup() {
-    trap - EXIT INT TERM HUP
     rm -f "${LOG}" 2>/dev/null || true
     if [ -n "${PID}" ]; then
         terminate_pid "${PID}"
+        PID=""
     fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 MICROFAT_PPROF_PORT="${PORT}" "${BIN_DIR}/microfat" benchmark --trials "${TRIALS}" --trial-time "${DURATION}" --warmup 200ms >"${LOG}" 2>&1 &
 PID=$!

@@ -142,12 +142,16 @@ func (d *Detector) detectCgroupV2(root, relPath string) (schema.CgroupInfo, []st
 
 	targetDir := root
 	if relPath != "" && relPath != "/" && relPath != "." {
-		candidate := filepath.Join(root, filepath.Clean("/"+relPath))
-		if isSafeSubpath(root, candidate) {
-			if _, err := os.Stat(candidate); err == nil {
-				targetDir = candidate
-			}
+		resolved, err := resolveCgroupTargetDir(root, relPath)
+		if err != nil {
+			return schema.CgroupInfo{
+				Version:        cgroupVersionUnavailable,
+				MemoryMaxBytes: schema.NewUnavailableLimit[int64](),
+				CPUQuotaUs:     schema.NewUnavailableLimit[int64](),
+				CPUPeriodUs:    nil,
+			}, []string{fmt.Sprintf("failed to resolve cgroup v2 hierarchy: %v", err)}
 		}
+		targetDir = resolved
 	}
 
 	// Read Memory Limit
@@ -281,26 +285,22 @@ func (d *Detector) detectCgroupV1(root string, v1RelPaths map[string]string) (sc
 		memBase = root
 	}
 	memRel := v1RelPaths["memory"]
-	targetMem := memBase
-	if memRel != "" && memRel != "/" && memRel != "." {
-		candidate := filepath.Join(memBase, filepath.Clean("/"+memRel))
-		if isSafeSubpath(memBase, candidate) {
-			if _, err := os.Stat(candidate); err == nil {
-				targetMem = candidate
-			}
-		}
-	}
-
-	memLimit, memFound, memErr := traverseCgroupV1Memory(memBase, targetMem)
 	var memMaxLimit schema.ResourceLimit[int64]
-	switch {
-	case memErr != nil:
-		memMaxLimit = schema.NewUnavailableLimit[int64]()
-		warnings = append(warnings, fmt.Sprintf("failed to read cgroup v1 memory limit: %v", memErr))
-	case memFound:
-		memMaxLimit = schema.NewFiniteLimit(memLimit)
-	default:
-		memMaxLimit = schema.NewUnlimitedLimit[int64]()
+	memResolved := false
+	if memRel != "" && memRel != "/" && memRel != "." {
+		targetMem, targetErr := resolveCgroupTargetDir(memBase, memRel)
+		if targetErr != nil {
+			memMaxLimit = schema.NewUnavailableLimit[int64]()
+			warnings = append(warnings, fmt.Sprintf("failed to resolve cgroup v1 memory hierarchy: %v", targetErr))
+		} else {
+			memResolved = true
+			memLimit, memFound, memErr := traverseCgroupV1Memory(memBase, targetMem)
+			memMaxLimit, warnings = classifyV1MemoryLimit(memLimit, memFound, memErr, warnings)
+		}
+	} else {
+		memResolved = true
+		memLimit, memFound, memErr := traverseCgroupV1Memory(memBase, memBase)
+		memMaxLimit, warnings = classifyV1MemoryLimit(memLimit, memFound, memErr, warnings)
 	}
 
 	cpuBase := filepath.Join(root, "cpu")
@@ -313,37 +313,64 @@ func (d *Detector) detectCgroupV1(root string, v1RelPaths map[string]string) (sc
 		}
 	}
 	cpuRel := v1RelPaths["cpu"]
-	if cpuRel == "" {
-		cpuRel = v1RelPaths["cpu,cpuacct"]
-	}
-	targetCPU := cpuBase
+	var cpuQuotaLimit schema.ResourceLimit[int64]
+	var cpuPeriod *int64
+	cpuResolved := false
 	if cpuRel != "" && cpuRel != "/" && cpuRel != "." {
-		candidate := filepath.Join(cpuBase, filepath.Clean("/"+cpuRel))
-		if isSafeSubpath(cpuBase, candidate) {
-			if _, err := os.Stat(candidate); err == nil {
-				targetCPU = candidate
-			}
+		targetCPU, targetErr := resolveCgroupTargetDir(cpuBase, cpuRel)
+		if targetErr != nil {
+			cpuQuotaLimit = schema.NewUnavailableLimit[int64]()
+			warnings = append(warnings, fmt.Sprintf("failed to resolve cgroup v1 cpu hierarchy: %v", targetErr))
+		} else {
+			cpuResolved = true
+			var cpuQuota int64
+			var cpuFound bool
+			var cpuErr error
+			cpuQuota, cpuPeriod, cpuFound, cpuErr = traverseCgroupV1CPU(cpuBase, targetCPU)
+			cpuQuotaLimit, warnings = classifyV1CPULimit(cpuQuota, cpuFound, cpuErr, warnings)
 		}
+	} else {
+		cpuResolved = true
+		var cpuQuota int64
+		var cpuFound bool
+		var cpuErr error
+		cpuQuota, cpuPeriod, cpuFound, cpuErr = traverseCgroupV1CPU(cpuBase, cpuBase)
+		cpuQuotaLimit, warnings = classifyV1CPULimit(cpuQuota, cpuFound, cpuErr, warnings)
 	}
 
-	cpuQuota, cpuPeriod, cpuFound, cpuErr := traverseCgroupV1CPU(cpuBase, targetCPU)
-	var cpuQuotaLimit schema.ResourceLimit[int64]
-	switch {
-	case cpuErr != nil:
-		cpuQuotaLimit = schema.NewUnavailableLimit[int64]()
-		warnings = append(warnings, fmt.Sprintf("failed to read cgroup v1 cpu quota: %v", cpuErr))
-	case cpuFound:
-		cpuQuotaLimit = schema.NewFiniteLimit(cpuQuota)
-	default:
-		cpuQuotaLimit = schema.NewUnlimitedLimit[int64]()
+	version := cgroupVersionV1
+	if !memResolved && !cpuResolved {
+		version = cgroupVersionUnavailable
 	}
 
 	return schema.CgroupInfo{
-		Version:        cgroupVersionV1,
+		Version:        version,
 		MemoryMaxBytes: memMaxLimit,
 		CPUQuotaUs:     cpuQuotaLimit,
 		CPUPeriodUs:    cpuPeriod,
 	}, warnings
+}
+
+func classifyV1MemoryLimit(limit int64, found bool, err error, warnings []string) (schema.ResourceLimit[int64], []string) {
+	switch {
+	case err != nil:
+		return schema.NewUnavailableLimit[int64](), append(warnings, fmt.Sprintf("failed to read cgroup v1 memory limit: %v", err))
+	case found:
+		return schema.NewFiniteLimit(limit), warnings
+	default:
+		return schema.NewUnlimitedLimit[int64](), warnings
+	}
+}
+
+func classifyV1CPULimit(quota int64, found bool, err error, warnings []string) (schema.ResourceLimit[int64], []string) {
+	switch {
+	case err != nil:
+		return schema.NewUnavailableLimit[int64](), append(warnings, fmt.Sprintf("failed to read cgroup v1 cpu quota: %v", err))
+	case found:
+		return schema.NewFiniteLimit(quota), warnings
+	default:
+		return schema.NewUnlimitedLimit[int64](), warnings
+	}
 }
 
 func traverseCgroupV1Memory(base, target string) (int64, bool, error) {
@@ -451,6 +478,25 @@ func tighterCPUQuota(quota, period, previousQuota, previousPeriod int64) bool {
 	return hi < previousHi || hi == previousHi && lo < previousLo
 }
 
+func resolveCgroupTargetDir(baseDir, relPath string) (string, error) {
+	if strings.ContainsRune(relPath, 0) {
+		return "", fmt.Errorf("relative path %q contains NUL byte", relPath)
+	}
+	for seg := range strings.SplitSeq(relPath, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("relative path %q escapes base %q", relPath, baseDir)
+		}
+	}
+	candidate := filepath.Join(baseDir, filepath.Clean("/"+relPath))
+	if !isSafeSubpath(baseDir, candidate) {
+		return "", fmt.Errorf("relative path %q escapes base %q", relPath, baseDir)
+	}
+	if _, err := os.Stat(candidate); err != nil {
+		return "", fmt.Errorf("target directory %q not found: %w", candidate, err)
+	}
+	return candidate, nil
+}
+
 func isSafeSubpath(root, path string) bool {
 	if root == path || root == string(filepath.Separator) {
 		return true
@@ -467,7 +513,11 @@ func readTrimmedLine(path string) (string, error) {
 
 	scanner := bufio.NewScanner(f)
 	if scanner.Scan() {
-		return strings.TrimSpace(scanner.Text()), nil
+		trimmed := strings.TrimSpace(scanner.Text())
+		if trimmed == "" {
+			return "", errors.New("empty or whitespace-only file")
+		}
+		return trimmed, nil
 	}
 	if err := scanner.Err(); err != nil {
 		return "", err

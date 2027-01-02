@@ -262,6 +262,7 @@ fn lean_conformance_format_v2() {
                         | FormatError::TrailingBytes
                         | FormatError::OverlappingSegments
                         | FormatError::InvalidDict
+                        | FormatError::DuplicateVariant
                         | FormatError::InvalidVariantBounds
                         | FormatError::ArchMismatch)
                 ),

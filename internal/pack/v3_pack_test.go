@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3891,6 +3892,18 @@ func TestPrewarmAndVerifyFsVerityDeduplicationAndConflicts(t *testing.T) {
 
 	require.ErrorIs(t, ValidatePrewarmAdmission(conflictIdx, nil, PrewarmOptions{}), ErrPrewarmAccounting)
 	_, err := VerifyCacheBinaryAtFD(conflictIdx, nil, 0, t.TempDir())
+	require.ErrorIs(t, err, ErrPrewarmAccounting)
+
+	mixedCaseConflictIdx := &format.Index{
+		Version:    format.FormatVersion3,
+		TargetOS:   testOSLinux,
+		TargetArch: testArchAMD64,
+		Variants: []format.VariantEntry{
+			{Level: "v1", UncompressedSize: int64(len(payload)), SHA256: origHex, FsVeritySHA256: verityHex},
+			{Level: "v3", UncompressedSize: int64(len(payload)), SHA256: strings.ToUpper(origHex), FsVeritySHA256: otherVerityHex},
+		},
+	}
+	_, err = VerifyCacheBinaryAtFD(mixedCaseConflictIdx, nil, 0, t.TempDir())
 	require.ErrorIs(t, err, ErrPrewarmAccounting)
 
 	invalidVerityIdx := &format.Index{

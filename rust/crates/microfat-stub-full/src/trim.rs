@@ -304,41 +304,60 @@ pub fn encode_v3_trimmed_index(
     kept_blocks: &[V3BlockMeta],
     variant: &V3SelectedVariant<'_>,
     reindexed_extents_bytes: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
+    let app_name_len = u16::try_from(parsed.header.app_name.len())
+        .map_err(|_| String::from("trimmed format v3 app_name exceeds u16::MAX"))?;
+    let target_os_len = u8::try_from(parsed.header.target_os.len())
+        .map_err(|_| String::from("trimmed format v3 target_os exceeds u8::MAX"))?;
+    let target_arch_len = u8::try_from(parsed.header.target_arch.len())
+        .map_err(|_| String::from("trimmed format v3 target_arch exceeds u8::MAX"))?;
+    let kept_blocks_len = u32::try_from(kept_blocks.len())
+        .map_err(|_| String::from("trimmed format v3 kept_blocks count exceeds u32::MAX"))?;
+    let level_len = u8::try_from(variant.level.len())
+        .map_err(|_| String::from("trimmed format v3 variant level exceeds u8::MAX"))?;
+
+    let dict = if keep_dict {
+        Some(
+            parsed
+                .dict
+                .ok_or_else(|| String::from("trimmed format v3 missing dictionary metadata"))?,
+        )
+    } else {
+        None
+    };
+
     let mut buf = Vec::with_capacity(512);
     buf.extend_from_slice(INDEX_MAGIC_V3);
     write_u16_le(&mut buf, FORMAT_VERSION_3);
-    write_u16_le(&mut buf, parsed.header.app_name.len() as u16);
+    write_u16_le(&mut buf, app_name_len);
     buf.extend_from_slice(parsed.header.app_name);
-    buf.push(parsed.header.target_os.len() as u8);
+    buf.push(target_os_len);
     buf.extend_from_slice(parsed.header.target_os);
-    buf.push(parsed.header.target_arch.len() as u8);
+    buf.push(target_arch_len);
     buf.extend_from_slice(parsed.header.target_arch);
     write_u64_le(&mut buf, created_unix as u64);
     write_u16_le(&mut buf, parsed.header.machine);
 
-    let flags = if keep_dict { V3_FLAG_HAS_DICT } else { 0 };
+    let flags = if dict.is_some() { V3_FLAG_HAS_DICT } else { 0 };
     buf.push(flags);
-    if keep_dict {
-        if let Some(d) = parsed.dict {
-            write_u64_le(&mut buf, dict_offset);
-            write_u32_le(&mut buf, d.size);
-            write_u32_le(&mut buf, d.id);
-            buf.extend_from_slice(&d.sha256);
-        }
+    if let Some(d) = dict {
+        write_u64_le(&mut buf, dict_offset);
+        write_u32_le(&mut buf, d.size);
+        write_u32_le(&mut buf, d.id);
+        buf.extend_from_slice(&d.sha256);
     }
 
-    write_u32_le(&mut buf, kept_blocks.len() as u32);
+    write_u32_le(&mut buf, kept_blocks_len);
     for blk in kept_blocks {
         write_u64_le(&mut buf, blk.offset);
         write_u32_le(&mut buf, blk.compressed_size);
         write_u32_le(&mut buf, blk.raw_size);
-        buf.push(blk.codec as u8);
+        buf.push(blk.codec.to_byte());
         buf.extend_from_slice(&blk.sha256);
     }
 
     write_u32_le(&mut buf, 1);
-    buf.push(variant.level.len() as u8);
+    buf.push(level_len);
     buf.extend_from_slice(variant.level);
     let mut v_flags = 0u8;
     if variant.filtered {
@@ -357,7 +376,7 @@ pub fn encode_v3_trimmed_index(
     buf.extend_from_slice(variant.exec_ranges_bytes);
     write_u32_le(&mut buf, variant.extent_count);
     buf.extend_from_slice(reindexed_extents_bytes);
-    buf
+    Ok(buf)
 }
 
 pub fn trim_v3_to_fd_with_limits(
@@ -454,7 +473,7 @@ pub fn trim_v3_to_fd_with_limits(
         &kept_blocks,
         selected,
         &reindexed_extents,
-    );
+    )?;
     write_index_and_trailer(out_fd, &index_bytes, current_off)
 }
 
@@ -694,7 +713,8 @@ mod tests {
             &compacted.kept_blocks,
             &vars[1],
             &compacted.reindexed_extents,
-        );
+        )
+        .expect("encode v3 trimmed index");
         let mut vars2 = Vec::new();
         let parsed2 =
             parse_v3_index_all(&out, 4096 + 128, |v| vars2.push(v)).expect("roundtrip trimmed v3");
@@ -1242,7 +1262,8 @@ mod tests {
             &compacted.kept_blocks,
             &vars[0],
             &compacted.reindexed_extents,
-        );
+        )
+        .expect("encode v3 trimmed index");
         let mut vars2 = Vec::new();
         let _ = parse_v3_index_all(&out, 4096 + 128, |v| vars2.push(v)).expect("roundtrip");
         assert_eq!(vars2[0].fsverity_sha256, Some(verity_sha));
@@ -1563,5 +1584,50 @@ mod tests {
         assert!(!bad_dest.exists(), "failed optimize must not publish dest");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_v3_trimmed_index_rejects_oversized_fields_and_missing_dict() {
+        let raw_v3 = crate::test_fixtures::synthetic_v3_single_block_index(
+            None, 0, 16, [0x11; 32], b"v1", [0x22; 32],
+        );
+        let mut vars = Vec::new();
+        let parsed = parse_v3_index_all(&raw_v3, 64, |v| vars.push(v)).expect("valid synthetic v3");
+        let blk = parsed.block_meta(0).unwrap();
+        let var = vars[0];
+
+        assert!(
+            encode_v3_trimmed_index(&parsed, 0, true, 0, &[blk], &var, var.extents_bytes,).is_err()
+        );
+
+        let big_app = vec![b'a'; (u16::MAX as usize) + 1];
+        let mut bad_app = parsed;
+        bad_app.header.app_name = &big_app;
+        assert!(
+            encode_v3_trimmed_index(&bad_app, 0, false, 0, &[blk], &var, var.extents_bytes,)
+                .is_err()
+        );
+
+        let big_u8 = vec![b'x'; (u8::MAX as usize) + 1];
+        let mut bad_os = parsed;
+        bad_os.header.target_os = &big_u8;
+        assert!(
+            encode_v3_trimmed_index(&bad_os, 0, false, 0, &[blk], &var, var.extents_bytes,)
+                .is_err()
+        );
+
+        let mut bad_arch = parsed;
+        bad_arch.header.target_arch = &big_u8;
+        assert!(
+            encode_v3_trimmed_index(&bad_arch, 0, false, 0, &[blk], &var, var.extents_bytes,)
+                .is_err()
+        );
+
+        let mut bad_lvl = var;
+        bad_lvl.level = &big_u8;
+        assert!(
+            encode_v3_trimmed_index(&parsed, 0, false, 0, &[blk], &bad_lvl, var.extents_bytes,)
+                .is_err()
+        );
     }
 }

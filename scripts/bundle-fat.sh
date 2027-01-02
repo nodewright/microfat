@@ -3,6 +3,13 @@ set -euo pipefail
 IFS=$'\n\t'
 shopt -s inherit_errexit
 
+COLOR_ENABLED="${COLOR:-1}"
+if [[ -n "${NO_COLOR:-}" || "${COLOR_ENABLED}" == "0" || "${COLOR_ENABLED}" == "false" || ! -t 1 ]]; then
+    SYM_OK="[OK]"
+else
+    SYM_OK="✔"
+fi
+
 resolve_variant() {
     local p
     for p in "$@"; do
@@ -101,7 +108,7 @@ if [[ -n "${V1}" && -n "${V2}" && -n "${V3}" && -n "${V4}" && -n "${STUB_AMD64}"
         "${OUT_AMD64}" inspect "${OUT_AMD64}"
         "${OUT_AMD64}" verify "${OUT_AMD64}"
     fi
-    echo "✔ Microfat AMD64 universal fat binary successfully bundled: ${OUT_AMD64}"
+    echo "${SYM_OK} Microfat AMD64 universal fat binary successfully bundled: ${OUT_AMD64}"
 else
     echo "ERROR: Missing required AMD64 build artifacts" >&2
     exit 1
@@ -127,7 +134,7 @@ if [[ -n "${ARM_V80}" && -n "${ARM_V82}" && -n "${ARM_V90}" && -n "${STUB_ARM64}
         "${OUT_ARM64}" inspect "${OUT_ARM64}"
         "${OUT_ARM64}" verify "${OUT_ARM64}"
     fi
-    echo "✔ Microfat ARM64 universal fat binary successfully bundled: ${OUT_ARM64}"
+    echo "${SYM_OK} Microfat ARM64 universal fat binary successfully bundled: ${OUT_ARM64}"
 else
     echo "ERROR: Missing required ARM64 build artifacts" >&2
     exit 1

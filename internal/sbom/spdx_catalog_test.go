@@ -1024,6 +1024,25 @@ func TestSPDXCreatorIntegrity(t *testing.T) {
 		}
 		require.NoError(t, exactVCSGraph.checkCreationAgents("", map[string]bool{}))
 
+		exactSupplierURLGraph := &SPDXGraph{
+			Creation: Object{spdxKeyCreatedBy: []any{"https://supplier.example"}},
+			Document: Object{
+				spdxKeyExtension: []any{
+					Object{
+						spdxKeyType: cdxPropExtType,
+						cdxPropListKey: []any{
+							Object{
+								cdxPropNameKey:  cdxPropMetadataSupplier,
+								cdxPropValueKey: `{"name":"RealCorp","url":["https://supplier.example"]}`,
+							},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{},
+		}
+		require.NoError(t, exactSupplierURLGraph.checkCreationAgents("", map[string]bool{}))
+
 		supplierURLOnlyGraph := &SPDXGraph{
 			Creation: Object{spdxKeyCreatedBy: []any{"urn:creator"}},
 			Document: Object{
