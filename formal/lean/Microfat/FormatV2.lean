@@ -294,7 +294,8 @@ def Index.Canonical (idx : Index) : Prop :=
   idx.variants.length < 65536 ∧
   idx.dictOffset.toNat ≤ maxInt64Nat ∧
   idx.dictSize.toNat ≤ maxInt64Nat ∧
-  (if idx.dictSize.toNat > 0 then isCanonicalLowerChecksum idx.dictSHA256 else idx.dictSHA256 = []) ∧
+  (if idx.dictSize.toNat > 0 then isCanonicalLowerChecksum idx.dictSHA256
+   else idx.dictOffset = 0 ∧ idx.dictID = 0 ∧ idx.dictSHA256 = []) ∧
   ∀ v ∈ idx.variants, VariantEntry.Canonical v
 
 def encodeVariant (v : VariantEntry) : Option (List UInt8) :=
@@ -466,6 +467,7 @@ def marshalBinaryIndex (idx : Index) : Option (List UInt8) :=
      idx.appName.length < 65536 && idx.variants.length < 65536 &&
      idx.dictSHA256.length < 256 &&
      idx.dictOffset.toNat ≤ maxInt64Nat && idx.dictSize.toNat ≤ maxInt64Nat &&
+     !(idx.dictSize.toNat == 0 && (idx.dictOffset != 0 || idx.dictID != 0 || !idx.dictSHA256.isEmpty)) &&
      !(idx.dictSize.toNat > 0 && (idx.dictSHA256.isEmpty || !validateChecksum idx.dictSHA256)) then
     match encodeVariants idx.variants with
     | none => none
@@ -501,7 +503,8 @@ def unmarshalBinaryIndex (data : List UInt8) : Option Index :=
   Option.bind (decodeU64 r2) fun (dictSize, r3) =>
   Option.bind (decodeU32 r3) fun (dictID, r4) =>
   Option.bind (decodeBytes1 r4) fun (dictSHA, r5) =>
-  if dictSize.toNat > 0 && (dictSHA.isEmpty || !validateChecksum dictSHA) then none
+  if (dictSize.toNat == 0 && (dictOffset != 0 || dictID != 0 || !dictSHA.isEmpty)) ||
+     (dictSize.toNat > 0 && (dictSHA.isEmpty || !validateChecksum dictSHA)) then none
   else
   Option.bind (decodeBytes1 r5) fun (targetOS, r6) =>
   Option.bind (decodeBytes1 r6) fun (targetArch, r7) =>
@@ -526,7 +529,8 @@ def unmarshalBinaryIndex (data : List UInt8) : Option Index :=
 
 private theorem canonical_dict_props (idx : Index) (hc : idx.Canonical) :
     idx.dictSHA256.length < 256 ∧
-    (idx.dictSize.toNat > 0 && (idx.dictSHA256.isEmpty || !validateChecksum idx.dictSHA256)) = false ∧
+    ((idx.dictSize.toNat == 0 && (idx.dictOffset != 0 || idx.dictID != 0 || !idx.dictSHA256.isEmpty)) ||
+     (idx.dictSize.toNat > 0 && (idx.dictSHA256.isEmpty || !validateChecksum idx.dictSHA256))) = false ∧
     idx.dictSHA256.map toLowerASCII = idx.dictSHA256 := by
   rcases hc with ⟨_, _, _, _, _, _, _, hdsha, _⟩
   by_cases hpos : idx.dictSize.toNat > 0
@@ -540,16 +544,26 @@ private theorem canonical_dict_props (idx : Index) (hc : idx.Canonical) :
       have h64 := hdsha.1
       dsimp only [maxSHA256HexLen] at h64
       omega
-    exact ⟨hlen, by simp [hpos, hne, hval], map_toLowerASCII_canonical hdsha.2⟩
+    have hnz : (idx.dictSize.toNat == 0) = false := by
+      simp only [beq_eq_false_iff_ne]
+      omega
+    exact ⟨hlen, by simp [hnz, hpos, hne, hval], map_toLowerASCII_canonical hdsha.2⟩
   · simp only [hpos, ↓reduceIte] at hdsha
-    simp [hpos, hdsha]
+    rcases hdsha with ⟨hdo, hdid, hdsha0⟩
+    simp [hpos, hdo, hdid, hdsha0]
 
 theorem marshal_unmarshal_roundtrip (idx : Index) (bs : List UInt8)
     (hc : idx.Canonical) (hm : marshalBinaryIndex idx = some bs) :
     unmarshalBinaryIndex bs = some idx := by
   have ⟨hdsLen, hdBad, hmapDict⟩ := canonical_dict_props idx hc
+  have hdBad' : (idx.dictSize.toNat == 0 && (idx.dictOffset != 0 || idx.dictID != 0 || !idx.dictSHA256.isEmpty)) = false := by
+    simp only [Bool.or_eq_false_iff] at hdBad
+    exact hdBad.1
+  have hdBad'' : (idx.dictSize.toNat > 0 && (idx.dictSHA256.isEmpty || !validateChecksum idx.dictSHA256)) = false := by
+    simp only [Bool.or_eq_false_iff] at hdBad
+    exact hdBad.2
   rcases hc with ⟨hver, hos, harch, happ, hvlen, hdof, hdsz, _, hvars⟩
-  simp only [marshalBinaryIndex, hos, harch, happ, hvlen, hdsLen, hdof, hdsz, hdBad,
+  simp only [marshalBinaryIndex, hos, harch, happ, hvlen, hdsLen, hdof, hdsz, hdBad', hdBad'',
     Bool.not_false, Bool.true_and, decide_true, ↓reduceIte] at hm
   cases hev : encodeVariants idx.variants with
   | none => simp [hev] at hm
@@ -610,8 +624,14 @@ theorem unmarshal_rejects_trailing_bytes (idx : Index) (bs suffix : List UInt8)
     (hc : idx.Canonical) (hm : marshalBinaryIndex idx = some bs) (hs : suffix ≠ []) :
     unmarshalBinaryIndex (bs ++ suffix) = none := by
   have ⟨hdsLen, hdBad, _⟩ := canonical_dict_props idx hc
+  have hdBad' : (idx.dictSize.toNat == 0 && (idx.dictOffset != 0 || idx.dictID != 0 || !idx.dictSHA256.isEmpty)) = false := by
+    simp only [Bool.or_eq_false_iff] at hdBad
+    exact hdBad.1
+  have hdBad'' : (idx.dictSize.toNat > 0 && (idx.dictSHA256.isEmpty || !validateChecksum idx.dictSHA256)) = false := by
+    simp only [Bool.or_eq_false_iff] at hdBad
+    exact hdBad.2
   rcases hc with ⟨_, hos, harch, happ, hvlen, hdof, hdsz, _, hvars⟩
-  simp only [marshalBinaryIndex, hos, harch, happ, hvlen, hdsLen, hdof, hdsz, hdBad,
+  simp only [marshalBinaryIndex, hos, harch, happ, hvlen, hdsLen, hdof, hdsz, hdBad', hdBad'',
     Bool.not_false, Bool.true_and, decide_true, ↓reduceIte] at hm
   cases hev : encodeVariants idx.variants with
   | none => simp [hev] at hm
@@ -730,6 +750,25 @@ theorem unmarshal_exact_consumption (data : List UInt8) (idx : Index)
 
 /-! ### Interval Non-Overlapping & In-Bounds Proof (`ValidateBounds`) -/
 
+def amd64CanonicalLevels : List (List UInt8) :=
+  [ "v1", "v2", "v3", "v4" ].map (fun s => s.toUTF8.toList)
+
+def arm64CanonicalLevels : List (List UInt8) :=
+  [ "v8.0", "v8.1", "v8.2", "v8.3", "v8.4", "v8.5", "v8.6", "v8.7",
+    "v8.8", "v8.9", "v9.0", "v9.1", "v9.2", "v9.3", "v9.4", "v9.5" ].map (fun s => s.toUTF8.toList)
+
+def isCanonicalLevel (arch : List UInt8) (lvl : List UInt8) : Bool :=
+  if arch == archAMD64Bytes then amd64CanonicalLevels.contains lvl
+  else if arch == archARM64Bytes then arm64CanonicalLevels.contains lvl
+  else false
+
+def validateUniqueCanonicalLevels (arch : List UInt8) : List VariantEntry → List (List UInt8) → Bool
+  | [], _ => true
+  | v :: vs, seen =>
+      isCanonicalLevel arch v.level &&
+      !seen.contains v.level &&
+      validateUniqueCanonicalLevels arch vs (v.level :: seen)
+
 def validateVariantSeq (indexOffset : Nat) : List VariantEntry → Nat → Bool
   | [], _ => true
   | v :: vs, lastEnd =>
@@ -746,8 +785,10 @@ def validateBounds (idx : Index) (indexOffset : Nat) : Bool :=
   (idx.version == formatVersion2) &&
   (!idx.variants.isEmpty) &&
   (idx.targetArch == archAMD64Bytes || idx.targetArch == archARM64Bytes) &&
+  validateUniqueCanonicalLevels idx.targetArch idx.variants [] &&
   (idx.dictSize.toNat ≤ maxDictionarySize) &&
   (if idx.dictSize.toNat == 0 then
+      (idx.dictOffset.toNat == 0) && (idx.dictID == 0) && idx.dictSHA256.isEmpty &&
       validateVariantSeq indexOffset idx.variants 0
    else
       (!idx.dictSHA256.isEmpty && validateChecksum idx.dictSHA256) &&
@@ -791,11 +832,12 @@ theorem validateBounds_disjoint_and_inbounds (idx : Index) (indexOffset : Nat)
       (idx.variants.map (fun v => (v.offset.toNat, v.compressedSize.toNat)))
       (if idx.dictSize.toNat == 0 then 0 else idx.dictOffset.toNat + idx.dictSize.toNat) := by
   simp only [validateBounds, Bool.and_eq_true, decide_eq_true_eq] at h
-  rcases h with ⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hbody⟩
+  rcases h with ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, hbody⟩
   by_cases hdz : (idx.dictSize.toNat == 0) = true
   · have hdz0 : idx.dictSize.toNat = 0 := by simpa using hdz
-    simp only [hdz, ↓reduceIte] at hbody ⊢
-    have hvs := validateVariantSeq_sound indexOffset idx.variants 0 hbody
+    simp only [hdz, ↓reduceIte, Bool.and_eq_true] at hbody ⊢
+    rcases hbody with ⟨⟨⟨_, _⟩, _⟩, hseq⟩
+    have hvs := validateVariantSeq_sound indexOffset idx.variants 0 hseq
     exact ⟨fun hpos => by omega, hvs.1, hvs.2⟩
   · have hdz0 : idx.dictSize.toNat ≠ 0 := by simpa using hdz
     have hdzF : (idx.dictSize.toNat == 0) = false := by simp [hdz0]

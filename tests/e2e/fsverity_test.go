@@ -1121,6 +1121,85 @@ func TestFsVerityCorruptedDigestVerifyAndTrimFailClosed(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, hashBefore, sha256.Sum256(rawAfter), "failed --microfat:trim must not modify source binary")
 	})
+
+	t.Run("RustStubOptimizeFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		optEnv := stubInfoProcessEnvironment(t.TempDir())
+
+		optDest := filepath.Join(workDir, "optimized.elf")
+		_, optToErr, optToCode, optToExecErr := executeFatBinary(
+			t, corruptHostFat, optEnv, rustFullFlagOptimizeTo+"="+optDest,
+		)
+		require.Error(t, optToExecErr, "expected --microfat:optimize-to to fail on corrupted FsVeritySHA256: %s", optToErr)
+		require.NotEqual(t, defaultExitCode, optToCode)
+		require.Contains(t, optToErr, "fs-verity")
+		_, statErr := os.Stat(optDest)
+		require.True(t, os.IsNotExist(statErr), "failed --microfat:optimize-to must not publish output %s", optDest)
+
+		inPlaceCopy := filepath.Join(workDir, "rust-optimize-corrupt.fat")
+		copyFile(t, corruptHostFat, inPlaceCopy)
+		rawBefore, err := os.ReadFile(inPlaceCopy)
+		require.NoError(t, err)
+		hashBefore := sha256.Sum256(rawBefore)
+
+		_, optErr, optCode, optExecErr := executeFatBinary(t, inPlaceCopy, optEnv, rustFullFlagOptimize)
+		require.Error(t, optExecErr, "expected --microfat:optimize to fail on corrupted FsVeritySHA256: %s", optErr)
+		require.NotEqual(t, defaultExitCode, optCode)
+		require.Contains(t, optErr, "fs-verity")
+
+		rawAfter, err := os.ReadFile(inPlaceCopy)
+		require.NoError(t, err)
+		require.Equal(t, hashBefore, sha256.Sum256(rawAfter), "failed --microfat:optimize must not modify source binary")
+	})
+
+	t.Run("RustStubPrewarmColdNonVerityFailsClosed", func(t *testing.T) {
+		t.Parallel()
+		probe, ok := probeNonVerityPrewarmDir(t)
+		if !ok {
+			t.Skip("no non-verity cache directory available on this host")
+		}
+		cacheDir := filepath.Join(probe.sub, "corrupt-cold-prewarm")
+		env := stubInfoProcessEnvironment(cacheDir)
+
+		_, pwErr, pwCode, pwExecErr := executeFatBinary(
+			t, corruptHostFat, env, rustStubPrewarmFlag, fsVerityJSONFlag,
+		)
+		require.Error(t, pwExecErr, "expected cold --microfat:prewarm to fail on corrupted FsVeritySHA256: %s", pwErr)
+		require.NotEqual(t, defaultExitCode, pwCode)
+		require.Contains(t, pwErr, "fs-verity")
+
+		entries, readErr := os.ReadDir(cacheDir)
+		if readErr == nil {
+			require.Empty(t, entries, "failed cold --microfat:prewarm must not publish entries into cache dir")
+		}
+	})
+
+	t.Run("GoCLIInspectBuildInfoAndSBOMRejectCorruptAliasedFsVerity", func(t *testing.T) {
+		t.Parallel()
+		workDir := t.TempDir()
+		sharedBin := goldenVariantBins[baseLevel]
+		aliasedVariants := map[string]string{
+			baseLevel:  sharedBin,
+			aliasLevel: sharedBin,
+		}
+		aliasedVerityFat := packFsVerityBinary(
+			t, fullStub, workDir, "aliased-verity.fat",
+			format.FormatVersion3, []string{fsVerityFlag, "--allow-tier-mismatch"}, aliasedVariants,
+		)
+		corruptAliasedFat := filepath.Join(workDir, "corrupt-aliased-verity.fat")
+		resignV3WithCorruptedFsVerityLevel(t, aliasedVerityFat, corruptAliasedFat, aliasLevel)
+
+		_, biErr, biCode, biExecErr := runCLICommand(t, "inspect", corruptAliasedFat, "--buildinfo", fsVerityJSONFlag)
+		require.Error(t, biExecErr, "expected inspect --buildinfo to fail on aliased corrupted FsVeritySHA256: %s", biErr)
+		require.NotEqual(t, defaultExitCode, biCode)
+		require.Contains(t, biErr, "fs-verity")
+
+		_, sbomErr, sbomCode, sbomExecErr := runCLICommand(t, "sbom", corruptAliasedFat)
+		require.Error(t, sbomExecErr, "expected sbom to fail on aliased corrupted FsVeritySHA256: %s", sbomErr)
+		require.NotEqual(t, defaultExitCode, sbomCode)
+		require.Contains(t, sbomErr, "fs-verity")
+	})
 }
 
 func TestFsVerityPrewarmIdempotencyOnNonVerityMount(t *testing.T) {

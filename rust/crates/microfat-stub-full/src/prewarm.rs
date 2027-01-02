@@ -1485,7 +1485,7 @@ mod tests {
 
         let payload = b"#!/bin/sh\necho prewarm-fsverity\n";
         let sha = FastSha256::digest(payload);
-        let v_a = [0xAA; 32];
+        let v_a = microfat_stub_runtime::fsverity::compute_fsverity_sha256(payload);
         let v_b = [0xBB; 32];
         let plen = u32::try_from(payload.len()).unwrap();
 
@@ -1753,6 +1753,75 @@ mod tests {
         assert!(upgraded
             .iter()
             .all(|r| !r.already_cached && r.status == "extracted"));
+
+        // Corrupted fsverity_sha256 on a non-verity mount must fail cold prewarm before renameat.
+        let mut corrupt_verity = verity0;
+        corrupt_verity[0] ^= 0xff;
+        let mut corrupt_raw = Vec::new();
+        crate::test_fixtures::push_v3_index_header(&mut corrupt_raw, b"demo", None);
+        corrupt_raw.extend_from_slice(&1u32.to_le_bytes());
+        crate::test_fixtures::push_v3_block(
+            &mut corrupt_raw,
+            0,
+            p0.len() as u32,
+            p0.len() as u32,
+            V3BlockCodec::None,
+            sha0,
+        );
+        corrupt_raw.extend_from_slice(&1u32.to_le_bytes());
+        corrupt_raw.push(2);
+        corrupt_raw.extend_from_slice(b"v1");
+        corrupt_raw.push(V3_VARIANT_FLAG_FSVERITY);
+        corrupt_raw.extend_from_slice(&(p0.len() as u64).to_le_bytes());
+        corrupt_raw.extend_from_slice(&sha0);
+        corrupt_raw.extend_from_slice(&corrupt_verity);
+        corrupt_raw.extend_from_slice(&0u32.to_le_bytes());
+        corrupt_raw.extend_from_slice(&1u32.to_le_bytes());
+        corrupt_raw.extend_from_slice(&0u32.to_le_bytes());
+        corrupt_raw.extend_from_slice(&0u64.to_le_bytes());
+        corrupt_raw.extend_from_slice(&(p0.len() as u32).to_le_bytes());
+        corrupt_raw.push(0);
+
+        let mut corrupt_vars = Vec::new();
+        let corrupt_parsed = parse_v3_index_all(&corrupt_raw, src_bytes.len() as u64, |v| {
+            corrupt_vars.push(v)
+        })
+        .unwrap();
+        let corrupt_idx = ParsedFullIndex::V3 {
+            parsed: corrupt_parsed,
+            variants: corrupt_vars,
+        };
+        let cold_cache_dir = dir.join("cold-corrupt-cache");
+        std::fs::create_dir_all(&cold_cache_dir).unwrap();
+        std::fs::set_permissions(&cold_cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cold_c = bytes_to_cstr(cold_cache_dir.as_os_str().as_bytes()).unwrap();
+        let cold_raw_fd = unsafe {
+            libc::open(
+                cold_c.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        assert!(cold_raw_fd >= 0);
+        let cold_dir_fd = OwnedFd::from_raw(cold_raw_fd);
+        let cold_ctx = MaterializeTargetsCtx {
+            dir_fd: cold_dir_fd.as_raw_fd(),
+            cache_dir: cold_cache_dir.as_os_str().as_bytes(),
+            src_fd: src_fd.as_raw_fd(),
+            mapped: None,
+            euid,
+            cgroup_limits: None,
+        };
+        let cold_err = materialize_targets_in_dir_fd(&cold_ctx, &corrupt_idx, &[0])
+            .err()
+            .expect("cold prewarm must reject corrupted fsverity_sha256");
+        assert!(
+            cold_err.contains("fs-verity"),
+            "unexpected error: {cold_err}"
+        );
+        assert!(
+            std::fs::read_dir(&cold_cache_dir).unwrap().next().is_none(),
+            "failed cold prewarm must leave cache dir empty"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

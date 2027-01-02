@@ -1056,6 +1056,41 @@ func TestInspectBuildInfoV3BlockCacheAndAliasedOrigSHA256Dedup(t *testing.T) {
 	t.Setenv("TMPDIR", filepath.Join(work, "missing-v3-spool-dir"))
 	_, err = InspectBuildInfoWithIndex(bytes.NewReader(largeBytes), int64(len(largeBytes)), largeIdx)
 	require.ErrorContains(t, err, "creating buildinfo spool file")
+
+	// 8. Corrupted or mismatched FsVeritySHA256 / HasFsVerity on an aliased v3 variant must fail closed.
+	t.Setenv("TMPDIR", work)
+	verityOpts := opts
+	verityOpts.OutputPath = filepath.Join(work, "fat-v3-verity-alias")
+	verityOpts.FsVerity = true
+	verityOpts.Variants = map[string]string{
+		"v1": pathA,
+		"v2": pathA,
+	}
+	verityIdx, err := Pack(verityOpts)
+	require.NoError(t, err)
+	verityBytes, err := os.ReadFile(verityOpts.OutputPath)
+	require.NoError(t, err)
+
+	corruptAliasIdx := *verityIdx
+	corruptAliasIdx.Variants = slicesCloneVariants(verityIdx.Variants)
+	v3CopyCorrupt := *verityIdx.V3
+	v3CopyCorrupt.Variants = append([]format.V3VariantMeta(nil), verityIdx.V3.Variants...)
+	v3CopyCorrupt.Variants[1].FsVeritySHA256[0] ^= 0xff
+	corruptAliasIdx.V3 = &v3CopyCorrupt
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(verityBytes), int64(len(verityBytes)), &corruptAliasIdx)
+	require.ErrorIs(t, err, format.ErrPayloadCorrupted)
+	require.ErrorContains(t, err, "fs-verity")
+
+	mismatchFlagIdx := *verityIdx
+	mismatchFlagIdx.Variants = slicesCloneVariants(verityIdx.Variants)
+	v3CopyFlag := *verityIdx.V3
+	v3CopyFlag.Variants = append([]format.V3VariantMeta(nil), verityIdx.V3.Variants...)
+	v3CopyFlag.Variants[1].HasFsVerity = false
+	v3CopyFlag.Variants[1].FsVeritySHA256 = [format.HashLen]byte{}
+	mismatchFlagIdx.V3 = &v3CopyFlag
+	_, err = InspectBuildInfoWithIndex(bytes.NewReader(verityBytes), int64(len(verityBytes)), &mismatchFlagIdx)
+	require.ErrorIs(t, err, format.ErrPayloadCorrupted)
+	require.ErrorContains(t, err, "fs-verity")
 }
 
 func slicesCloneVariants(in []format.VariantEntry) []format.VariantEntry {
