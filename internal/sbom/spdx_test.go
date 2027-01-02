@@ -207,8 +207,8 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 			spdxKeyName: "cdxgen", "comment": "Version 13.11.0",
 		},
 		Object{spdxKeyType: "SoftwareAgent", spdxKeySPDXID: softwareAgentID, spdxKeyCreationInfo: creationID, spdxKeyName: "cdxgen"},
-		Object{spdxKeyType: "Person", spdxKeySPDXID: personID, spdxKeyCreationInfo: creationID, spdxKeyName: "nodewright"},
-		Object{spdxKeyType: "Organization", spdxKeySPDXID: orgID, spdxKeyCreationInfo: creationID, spdxKeyName: "nodewright"},
+		Object{spdxKeyType: "Person", spdxKeySPDXID: personID, spdxKeyCreationInfo: creationID, spdxKeyName: DefaultSupplierName},
+		Object{spdxKeyType: "Organization", spdxKeySPDXID: orgID, spdxKeyCreationInfo: creationID, spdxKeyName: DefaultSupplierName},
 		Object{
 			spdxKeyType: spdxTypeLicenseExpression, spdxKeySPDXID: licExprID,
 			spdxKeyCreationInfo: creationID, "simplelicensing_licenseExpression": "Apache-2.0",
@@ -220,8 +220,8 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 		if component.Licenses == nil {
 			continue
 		}
-		component.Supplier = &cdx.OrganizationalEntity{Name: "nodewright"}
-		component.Authors = &[]cdx.OrganizationalContact{{Name: "nodewright"}}
+		component.Supplier = &cdx.OrganizationalEntity{Name: DefaultSupplierName}
+		component.Authors = &[]cdx.OrganizationalContact{{Name: DefaultSupplierName}}
 		catalog.Components[ref] = component
 		if ref == catalog.Root {
 			rootCopy := component
@@ -271,7 +271,17 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 	v["@graph"] = graphNodes
 	doc["element"] = elements
 	doc["profileConformance"] = []any{"core", "software", "simpleLicensing"}
-	creation["createdBy"] = []any{softwareAgentID, personID}
+	metaAuthors := []cdx.OrganizationalContact{{Name: DefaultSupplierName}}
+	catalog.BOM.Metadata.Authors = &metaAuthors
+	metaAuthorsJSON, mErr := json.Marshal(metaAuthors)
+	require.NoError(t, mErr)
+	docExt := object(array(doc[spdxKeyExtension])[0])
+	docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+		spdxKeyType:     cdxPropEntry,
+		cdxPropNameKey:  cdxPropMetadataAuthors,
+		cdxPropValueKey: string(metaAuthorsJSON),
+	})
+	creation[spdxKeyCreatedBy] = []any{softwareAgentID, personID}
 	creation["createdUsing"] = []any{toolID}
 
 	data, err := CompleteSPDX(catalog, jsonBytes(t, v))
@@ -288,7 +298,7 @@ func TestCompleteSPDXSupportsCdxgen1311Output(t *testing.T) {
 	assert.NotNil(t, graph.Nodes[orgID])
 	assert.Len(t, graph.Edges["contains"], 2)
 	assert.Len(t, graph.Edges["hasDeclaredLicense"], 8)
-	assert.Equal(t, []any{"core", "software", "simpleLicensing", "extension"}, graph.Document["profileConformance"])
+	assert.Equal(t, []any{"core", "software", "simpleLicensing", spdxKeyExtension}, graph.Document["profileConformance"])
 	assert.Len(t, array(graph.Creation["createdUsing"]), 2)
 
 	// Also verify removeNodeIDs drops a pre-existing tool listed in SpdxDocument.element.

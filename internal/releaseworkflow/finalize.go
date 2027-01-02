@@ -18,6 +18,9 @@ import (
 const (
 	releaseCommand      = "release"
 	slsaProvenanceAsset = "slsa-provenance.sigstore.json"
+	releasesPageSize    = 100
+	latestTrueFlag      = "--latest"
+	latestFalseFlag     = "--latest=false"
 )
 
 func openVEXAsset(version string) string {
@@ -199,8 +202,52 @@ func publishQualifiedEvidence(repo, tag string, release Release, benchmarkFiles,
 			return err
 		}
 	}
-	_, err := gh(releaseCommand, "edit", tag, "--draft=false", "--latest")
+	promoteLatest, err := shouldPromoteLatest(repo, tag, gh)
+	if err != nil {
+		return err
+	}
+	latestFlag := latestFalseFlag
+	if promoteLatest {
+		latestFlag = latestTrueFlag
+	}
+	_, err = gh(releaseCommand, "edit", tag, "--draft=false", latestFlag)
 	return err
+}
+
+type releaseListItem struct {
+	TagName    string `json:"tag_name"`
+	Draft      bool   `json:"draft"`
+	Prerelease bool   `json:"prerelease"`
+}
+
+func shouldPromoteLatest(repo, tag string, gh Command) (bool, error) {
+	target, ok := parseStableSemver(tag)
+	if !ok {
+		return false, nil
+	}
+	for page := 1; ; page++ {
+		var items []releaseListItem
+		endpoint := fmt.Sprintf("repos/%s/releases?per_page=%d&page=%d", repo, releasesPageSize, page)
+		if err := commandJSON(gh, &items, "api", endpoint); err != nil {
+			return false, err
+		}
+		for _, item := range items {
+			if item.Draft || item.Prerelease {
+				continue
+			}
+			existing, stable := parseStableSemver(item.TagName)
+			if !stable {
+				continue
+			}
+			if compareReleaseSemver(existing, target) > 0 {
+				return false, nil
+			}
+		}
+		if len(items) < releasesPageSize {
+			break
+		}
+	}
+	return true, nil
 }
 
 func draftRelease(repo, tag string, gh Command) (Release, error) {

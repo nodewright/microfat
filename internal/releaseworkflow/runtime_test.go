@@ -236,7 +236,7 @@ func TestRequiredProducerCannotUseHistoricalBypass(t *testing.T) {
 	for _, scenario := range []string{"api-error", "missing-jobs", "truncated-jobs", "download", "bad-summary", "no-summary"} {
 		t.Run(scenario, func(t *testing.T) {
 			gh := func(args ...string) ([]byte, error) {
-				if args[0] == "api" {
+				if args[0] == apiCommand {
 					require.Contains(t, args[1], "/runs/27/attempts/2/jobs")
 					if scenario == "api-error" {
 						return nil, errors.New("API failure")
@@ -348,7 +348,9 @@ func TestRuntimeArchiveAndFinalInventoryPublication(t *testing.T) {
 			uploaded, checked, published := 0, false, false
 			gh := func(args ...string) ([]byte, error) {
 				switch {
-				case args[0] == "api":
+				case args[0] == apiCommand && strings.Contains(args[1], "/releases?"):
+					return json.Marshal([]releaseListItem{{TagName: "v0.2.5"}})
+				case args[0] == apiCommand:
 					checked = true
 					require.Equal(t, 2, uploaded)
 					current := release
@@ -367,7 +369,7 @@ func TestRuntimeArchiveAndFinalInventoryPublication(t *testing.T) {
 						return nil, errors.New("upload rejected")
 					}
 					uploaded++
-				case args[1] == "edit":
+				case args[1] == editSubcommand:
 					require.True(t, checked)
 					require.Equal(t, 2, uploaded)
 					published = true

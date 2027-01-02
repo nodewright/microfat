@@ -65,7 +65,7 @@ func TestDependabotConfiguration(t *testing.T) {
 	assert.ElementsMatch(t, []string{"/", "/.github/actions/*"}, actions.dirs)
 
 	dockerCfg := byEco["docker"]
-	assert.Equal(t, []string{"/scripts/fixtures"}, dockerCfg.dirs)
+	assert.ElementsMatch(t, []string{"/scripts/fixtures", "/examples/deploy"}, dockerCfg.dirs)
 
 	cargo := byEco["cargo"]
 	assert.Equal(t, []string{"/rust"}, cargo.dirs)

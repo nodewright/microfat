@@ -26,6 +26,7 @@ jobs:
       actions: read
     outputs:
       release_tag: ${{ steps.recovery-source.outputs.release_tag }}
+      promote_latest: ${{ steps.publish.outputs.promote_latest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,7 +47,7 @@ jobs:
           IFS=$'\n\t'
           recovery_output="$(go run ./internal/cmd/release-finalize --recovery-source "${BENCHMARK_RUN}" "${BENCHMARK_ATTEMPT}")"
           release_tag="${recovery_output%% *}"
-          if [[ "${release_tag}" == *$'\n'* || "${release_tag}" == *$'\r'* || ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ "${release_tag}" == *$'\n'* || "${release_tag}" == *$'\r'* || ! "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid release tag '${release_tag}'" >&2
             exit 1
           fi
@@ -58,16 +59,32 @@ jobs:
           name: verified-hosted-evidence-${{ inputs.benchmark_run }}-${{ inputs.benchmark_attempt }}
           path: evidence
       - name: Attach exact verified evidence and publish the complete draft
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BENCHMARK_RUN: ${{ inputs.benchmark_run }}
           BENCHMARK_ATTEMPT: ${{ inputs.benchmark_attempt }}
-        run: go run ./internal/cmd/release-finalize evidence --recovery-run "$BENCHMARK_RUN" --recovery-attempt "$BENCHMARK_ATTEMPT"
+          RELEASE_TAG: ${{ steps.recovery-source.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          IFS=$'\n\t'
+          go run ./internal/cmd/release-finalize evidence --recovery-run "${BENCHMARK_RUN}" --recovery-attempt "${BENCHMARK_ATTEMPT}"
+          promote_latest=false
+          if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            promote_latest="$(gh api --paginate "repos/${GH_REPO}/releases" | jq -r -s --arg tag "${RELEASE_TAG}" '
+              (add // []) as $releases
+              | def semver: ltrimstr("v") | split(".") | map(tonumber);
+              [ $releases[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name | semver ] as $existing
+              | ($tag | semver) as $target
+              | if ($existing | length) == 0 or (($existing | max) <= $target) then "true" else "false" end
+            ')"
+          fi
+          printf 'promote_latest=%s\n' "${promote_latest}" >> "${GITHUB_OUTPUT}"
 
   publish-oci:
     needs: publish
-    if: needs.publish.result == 'success' && !contains(needs.publish.outputs.release_tag, '-') && needs.publish.outputs.release_tag != ''
+    if: needs.publish.result == 'success' && !contains(needs.publish.outputs.release_tag, '-') && !contains(needs.publish.outputs.release_tag, '+') && needs.publish.outputs.release_tag != ''
     permissions:
       contents: read
       packages: write
@@ -77,4 +94,4 @@ jobs:
     with:
       version: "${{ needs.publish.outputs.release_tag }}"
       push: true
-      tag_latest: true
+      tag_latest: ${{ needs.publish.outputs.promote_latest == 'true' }}

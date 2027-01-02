@@ -721,6 +721,9 @@ func formatDurationNS(ns int64) string {
 	if ns == 0 {
 		return "0s"
 	}
+	if ns%nsPerMin == 0 {
+		return fmt.Sprintf("%dm", ns/nsPerMin)
+	}
 	if ns%nsPerSec == 0 {
 		return fmt.Sprintf("%ds", ns/nsPerSec)
 	}
@@ -777,25 +780,25 @@ func evalASTExpr(expr ast.Expr, consts map[string]string, _ string) (string, boo
 		}
 		return "", false
 	case *ast.CallExpr:
-		return evalSpecialCallExpr(e), true
+		return evalSpecialCallExpr(e)
 	default:
 		return "", false
 	}
 }
 
-func evalSpecialCallExpr(call *ast.CallExpr) string {
+func evalSpecialCallExpr(call *ast.CallExpr) (string, bool) {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
-		return ""
+		return "", false
 	}
 	if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "os" && sel.Sel.Name == "Getenv" && len(call.Args) == 1 {
 		if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
 			if v, err := strconv.Unquote(lit.Value); err == nil {
-				return v
+				return v, true
 			}
 		}
 	}
-	return ""
+	return "", false
 }
 
 func evalInt64Expr(expr ast.Expr, consts map[string]string) (int64, bool) {
@@ -1132,9 +1135,6 @@ func flagDefaultsMatch(f cliFlagDef, docDefaultRaw string) bool {
 	if goVal == "0" && (docNorm == "0" || docNorm == "numcpu" ||
 		(f.name == "prune-min-unique-blocks" && docNorm == "1") ||
 		strings.HasPrefix(docNorm, "microfat_")) {
-		return true
-	}
-	if goVal != "" && strings.HasPrefix(docNorm, "microfat_") {
 		return true
 	}
 	return strings.EqualFold(goVal, docNorm)
