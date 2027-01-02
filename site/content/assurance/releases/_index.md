@@ -10,6 +10,12 @@ Release notes, artifact inventories, and verification records for `microfat` rel
 
 {{< cards cols="2" >}}
   {{< card
+    link="v0.7.0/"
+    title="v0.7.0"
+    subtitle="Pre-release notes: fs-verity cache verification, cache GC, first-class Rust/exec ELFs, microfat eval, GOFIPS140/STIG/actions/distpkg, and Rust 1.101.0."
+    icon="tag"
+  >}}
+  {{< card
     link="v0.6.0/"
     title="v0.6.0"
     subtitle="Format v3 decode/pack performance wave, CLI/prewarm I/O optimizations, CI sharding, correctness fixes, and Go 1.27.5 updates."
