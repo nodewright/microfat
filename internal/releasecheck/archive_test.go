@@ -32,7 +32,7 @@ const (
 	arm64BaselineTier = "v8.0"
 	stubImplRust      = "rust"
 	stubProfileMin    = "minimal"
-	testRustcVer      = "1.100.1"
+	testRustcVer      = "1.101.0"
 	testCrateVer      = "0.1.0"
 	testAMD64Triple   = "x86_64-unknown-linux-musl"
 )

@@ -115,7 +115,7 @@ func TestInspectBuildInfoBoundsStubReaderToStubEnd(t *testing.T) {
 	var notePayload bytes.Buffer
 	notePayload.Write(make([]byte, 56)) // placeholder phdr
 	noteOff := uint64(64 + 56)
-	noteDesc := []byte("stub_impl=rust\nprofile=minimal\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\n")
+	noteDesc := []byte("stub_impl=rust\nprofile=minimal\nrustc_version=1.101.0\ntarget_triple=x86_64-unknown-linux-musl\n")
 	var noteRec bytes.Buffer
 	_ = binary.Write(&noteRec, binary.LittleEndian, uint32(len(format.MicrofatNoteOwner)+1))
 	_ = binary.Write(&noteRec, binary.LittleEndian, uint32(len(noteDesc)))

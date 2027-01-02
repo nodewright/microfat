@@ -49,7 +49,7 @@ func syntheticRustStubBinary(t *testing.T, profile string) []byte {
 	t.Helper()
 	var stubNote bytes.Buffer
 	appendSupplyNoteRecord(&stubNote, format.MicrofatNoteOwner, format.MicrofatStubNoteType, []byte(
-		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.100.1\n"+
+		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.101.0\n"+
 			"target_triple=x86_64-unknown-linux-musl\nbaseline_tier=v1\n"+
 			"crate_version=0.5.0\ncommit=abc1234\n",
 	))
@@ -169,7 +169,7 @@ func TestInspectBuildInfoCLI(t *testing.T) {
 		assert.Equal(t, format.StubEngineRustMinimal, decoded.StubEngine)
 		require.NotNil(t, decoded.BuildInfo)
 		assert.Equal(t, format.StubEngineRustMinimal, decoded.BuildInfo.Stub.Engine)
-		assert.Equal(t, "rustc1.100.1", decoded.BuildInfo.Stub.Toolchain)
+		assert.Equal(t, "rustc1.101.0", decoded.BuildInfo.Stub.Toolchain)
 		assert.Len(t, decoded.BuildInfo.Stub.RustDeps, 2)
 		require.Len(t, decoded.BuildInfo.Variants, 2)
 		assert.True(t, decoded.BuildInfo.Variants[0].HasBuildInfo)
@@ -183,7 +183,7 @@ func TestInspectBuildInfoCLI(t *testing.T) {
 		require.NoError(t, root.Execute())
 		textStr := textOut.String()
 		assert.Contains(t, textStr, "Provenance & Embedded Go BuildInfo:")
-		assert.Contains(t, textStr, "Stub Toolchain:  rustc1.100.1")
+		assert.Contains(t, textStr, "Stub Toolchain:  rustc1.101.0")
 		assert.Contains(t, textStr, "zrip-core@0.14.0")
 		assert.Contains(t, textStr, "Go buildinfo: unavailable")
 		assert.Contains(t, textStr, "Dependency Drift:")
