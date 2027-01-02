@@ -9,15 +9,21 @@ import (
 )
 
 const (
-	cdxPropNameKey       = "extension_cdxPropName"
-	cdxPropValueKey      = "extension_cdxPropValue"
-	spdxKeyLicenseText   = "simplelicensing_licenseText"
-	licenseRefCustom     = "LicenseRef-Custom"
-	spdxKeyLicenseExpr   = "simplelicensing_licenseExpression"
-	spdxKeyCustomIDToURI = "simplelicensing_customIdToUri"
-	invalidJSONLiteral   = "not JSON"
-	smuggledLabel        = "Smuggled"
-	smuggledTerms        = "smuggled"
+	cdxPropNameKey          = "extension_cdxPropName"
+	cdxPropValueKey         = "extension_cdxPropValue"
+	spdxKeyLicenseText      = "simplelicensing_licenseText"
+	licenseRefCustom        = "LicenseRef-Custom"
+	spdxKeyLicenseExpr      = "simplelicensing_licenseExpression"
+	spdxKeyCustomIDToURI    = "simplelicensing_customIdToUri"
+	invalidJSONLiteral      = "not JSON"
+	smuggledLabel           = "Smuggled"
+	smuggledTerms           = "smuggled"
+	cdxPropMetadataTools    = "metadataTools"
+	cdxPropMetadataSupplier = "metadataSupplier"
+	cdxPropMetadataAuthors  = "metadataAuthors"
+	spdxKeyExtension        = "extension"
+	cdxPropListKey          = "extension_cdxProperty"
+	spdxKeyCreatedBy        = "createdBy"
 )
 
 func replaceExtension(t *testing.T, node Object, name, value string) {
@@ -59,23 +65,23 @@ func TestSPDXCatalogRejectsContradictions(t *testing.T) {
 			nodeOfType(t, v, "Relationship")["to"] = []any{nodeOfType(t, v, "Tool")["spdxId"]}
 		},
 		"tool_encoding": func(t *testing.T, v Object) {
-			replaceExtension(t, nodeOfType(t, v, "SpdxDocument"), "metadataTools", invalidJSONLiteral)
+			replaceExtension(t, nodeOfType(t, v, "SpdxDocument"), cdxPropMetadataTools, invalidJSONLiteral)
 		},
 		"metadata_supplier_encoding": func(t *testing.T, v Object) {
 			doc := nodeOfType(t, v, "SpdxDocument")
-			ext := object(array(doc["extension"])[0])
-			ext["extension_cdxProperty"] = append(array(ext["extension_cdxProperty"]), Object{
+			ext := object(array(doc[spdxKeyExtension])[0])
+			ext[cdxPropListKey] = append(array(ext[cdxPropListKey]), Object{
 				spdxKeyType:     cdxPropEntry,
-				cdxPropNameKey:  "metadataSupplier",
+				cdxPropNameKey:  cdxPropMetadataSupplier,
 				cdxPropValueKey: invalidJSONLiteral,
 			})
 		},
 		"metadata_authors_encoding": func(t *testing.T, v Object) {
 			doc := nodeOfType(t, v, "SpdxDocument")
-			ext := object(array(doc["extension"])[0])
-			ext["extension_cdxProperty"] = append(array(ext["extension_cdxProperty"]), Object{
+			ext := object(array(doc[spdxKeyExtension])[0])
+			ext[cdxPropListKey] = append(array(ext[cdxPropListKey]), Object{
 				spdxKeyType:     cdxPropEntry,
-				cdxPropNameKey:  "metadataAuthors",
+				cdxPropNameKey:  cdxPropMetadataAuthors,
 				cdxPropValueKey: invalidJSONLiteral,
 			})
 		},
@@ -397,10 +403,10 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 
 		// componentCustomLicenseTexts: duplicate extension property fails closed.
 		dupExtNode := Object{
-			"extension": []any{
+			spdxKeyExtension: []any{
 				Object{
-					spdxKeyType: "extension_CdxPropertiesExtension",
-					"extension_cdxProperty": []any{
+					spdxKeyType: cdxPropExtType,
+					cdxPropListKey: []any{
 						Object{cdxPropNameKey: "licenses", cdxPropValueKey: "[]"},
 						Object{cdxPropNameKey: "licenses", cdxPropValueKey: "[]"},
 					},
@@ -446,10 +452,10 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 				"pkg-bad": {
 					spdxKeyType:  spdxPackage,
 					"suppliedBy": "https://example.org/supplier",
-					"extension": []any{
+					spdxKeyExtension: []any{
 						Object{
-							spdxKeyType: "extension_CdxPropertiesExtension",
-							"extension_cdxProperty": []any{
+							spdxKeyType: cdxPropExtType,
+							cdxPropListKey: []any{
 								Object{cdxPropNameKey: "properties.microfat:component_type", cdxPropValueKey: "application"},
 								Object{cdxPropNameKey: "supplier", cdxPropValueKey: "{not-json"},
 							},
@@ -467,10 +473,10 @@ func TestSPDXAgentAndCustomLicenseIntegrity(t *testing.T) {
 				"pkg-non-array": {
 					spdxKeyType:    spdxPackage,
 					"originatedBy": "https://example.org/alice",
-					"extension": []any{
+					spdxKeyExtension: []any{
 						Object{
-							spdxKeyType: "extension_CdxPropertiesExtension",
-							"extension_cdxProperty": []any{
+							spdxKeyType: cdxPropExtType,
+							cdxPropListKey: []any{
 								Object{cdxPropNameKey: "properties.microfat:component_type", cdxPropValueKey: "application"},
 							},
 						},
@@ -757,6 +763,179 @@ func TestSPDXCreatorIntegrity(t *testing.T) {
 			node := nodeOfType(t, v, "CreationInfo")
 			node["createdBy"] = []any{docBase + "#SPDXRef-MissingCreator"}
 		},
+		"createdBy_organization_without_metadata_supplier": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			creation := nodeOfType(t, v, "CreationInfo")
+			orgID := docBase + "#Organization-smuggled"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeOrganization, spdxKeySPDXID: orgID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "EvilCorp",
+			})
+			docNode["element"] = append(array(docNode["element"]), orgID)
+			creation["createdBy"] = []any{orgID}
+		},
+		"createdBy_organization_wrong_name": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataSupplier,
+				cdxPropValueKey: `{"name":"RealCorp"}`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			orgID := docBase + "#Organization-wrong"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeOrganization, spdxKeySPDXID: orgID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "EvilCorp",
+			})
+			docNode["element"] = append(array(docNode["element"]), orgID)
+			creation[spdxKeyCreatedBy] = []any{orgID}
+		},
+		"createdBy_person_without_metadata_authors": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			creation := nodeOfType(t, v, "CreationInfo")
+			personID := docBase + "#Person-smuggled"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypePerson, spdxKeySPDXID: personID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "Mallory",
+			})
+			docNode["element"] = append(array(docNode["element"]), personID)
+			creation[spdxKeyCreatedBy] = []any{personID}
+		},
+		"createdBy_person_wrong_name": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataAuthors,
+				cdxPropValueKey: `[{"name":"Alice"}]`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			personID := docBase + "#Person-wrong"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypePerson, spdxKeySPDXID: personID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "Mallory",
+			})
+			docNode["element"] = append(array(docNode["element"]), personID)
+			creation[spdxKeyCreatedBy] = []any{personID}
+		},
+		"createdBy_unspecified_agent_contradicts_metadata_supplier": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataSupplier,
+				cdxPropValueKey: `{"name":"RealCorp","url":["https://real.example"]}`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			agentID := docBase + "#SPDXRef-Creator"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeAgent, spdxKeySPDXID: agentID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: spdxAgentUnspecified,
+			})
+			docNode["element"] = append(array(docNode["element"]), agentID)
+			creation[spdxKeyCreatedBy] = []any{agentID}
+		},
+		"createdBy_unspecified_agent_contradicts_metadata_authors": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataAuthors,
+				cdxPropValueKey: `[{"name":"Alice"}]`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			agentID := docBase + "#SPDXRef-Creator"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeAgent, spdxKeySPDXID: agentID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: spdxAgentUnspecified,
+			})
+			docNode["element"] = append(array(docNode["element"]), agentID)
+			creation[spdxKeyCreatedBy] = []any{agentID}
+		},
+		"createdBy_external_uri_mismatch": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataSupplier,
+				cdxPropValueKey: `{"name":"RealCorp","url":["https://real.example"]}`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			creation[spdxKeyCreatedBy] = []any{"https://attacker.example/evil"}
+		},
+		"createdBy_smuggled_software_agent": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			creation := nodeOfType(t, v, "CreationInfo")
+			agentID := docBase + "#SoftwareAgent-evil"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeSoftwareAgent, spdxKeySPDXID: agentID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "EvilAgent",
+			})
+			docNode["element"] = append(array(docNode["element"]), agentID)
+			creation[spdxKeyCreatedBy] = []any{agentID}
+		},
+		"createdBy_role_confusion_person_for_supplier": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataSupplier,
+				cdxPropValueKey: `{"name":"RealCorp"}`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			personID := docBase + "#Person-RealCorp"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypePerson, spdxKeySPDXID: personID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "RealCorp",
+			})
+			docNode["element"] = append(array(docNode["element"]), personID)
+			creation[spdxKeyCreatedBy] = []any{personID}
+		},
+		"createdBy_role_confusion_org_for_author": func(t *testing.T, v Object) {
+			docNode := nodeOfType(t, v, "SpdxDocument")
+			docID, ok := docNode["spdxId"].(string)
+			require.True(t, ok)
+			docBase := docID[:len(docID)-len("#SPDXRef-DOCUMENT")]
+			docExt := object(array(docNode[spdxKeyExtension])[0])
+			docExt[cdxPropListKey] = append(array(docExt[cdxPropListKey]), Object{
+				spdxKeyType:     cdxPropEntry,
+				cdxPropNameKey:  cdxPropMetadataAuthors,
+				cdxPropValueKey: `[{"name":"Alice"}]`,
+			})
+			creation := nodeOfType(t, v, "CreationInfo")
+			orgID := docBase + "#Organization-Alice"
+			v["@graph"] = append(array(v["@graph"]), Object{
+				spdxKeyType: spdxTypeOrganization, spdxKeySPDXID: orgID,
+				spdxKeyCreationInfo: creation["@id"], spdxKeyName: "Alice",
+			})
+			docNode["element"] = append(array(docNode["element"]), orgID)
+			creation[spdxKeyCreatedBy] = []any{orgID}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -769,6 +948,119 @@ func TestSPDXCreatorIntegrity(t *testing.T) {
 			require.Error(t, graph.ValidateAttribution(catalog))
 		})
 	}
+
+	t.Run("createdBy_empty_and_corrupt_metadata_and_positive_edges", func(t *testing.T) {
+		t.Parallel()
+		emptyGraph := &SPDXGraph{
+			Creation: Object{},
+			Document: Object{},
+			Nodes:    map[string]Object{},
+		}
+		require.ErrorContains(t, emptyGraph.checkCreationAgents("", map[string]bool{}), "at least one creator agent")
+
+		badDocExtGraph := &SPDXGraph{
+			Creation: Object{spdxKeyCreatedBy: []any{"https://example.org/a"}},
+			Document: Object{
+				spdxKeyExtension: []any{
+					Object{
+						spdxKeyType: cdxPropExtType,
+						cdxPropListKey: []any{
+							Object{cdxPropNameKey: cdxPropMetadataTools, cdxPropValueKey: "[]"},
+							Object{cdxPropNameKey: cdxPropMetadataTools, cdxPropValueKey: "[]"},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{},
+		}
+		require.ErrorContains(t, badDocExtGraph.checkCreationAgents("", map[string]bool{}), "duplicate SPDX extension property")
+
+		for _, badProp := range []struct {
+			name string
+			val  string
+			want string
+		}{
+			{name: cdxPropMetadataTools, val: "{bad", want: "SPDX generator metadata"},
+			{name: cdxPropMetadataSupplier, val: "{bad", want: "SPDX supplier metadata"},
+			{name: cdxPropMetadataAuthors, val: "{bad", want: "SPDX author metadata"},
+		} {
+			badGraph := &SPDXGraph{
+				Creation: Object{spdxKeyCreatedBy: []any{"https://example.org/a"}},
+				Document: Object{
+					spdxKeyExtension: []any{
+						Object{
+							spdxKeyType: cdxPropExtType,
+							cdxPropListKey: []any{
+								Object{cdxPropNameKey: badProp.name, cdxPropValueKey: badProp.val},
+							},
+						},
+					},
+				},
+				Nodes: map[string]Object{},
+			}
+			require.ErrorContains(t, badGraph.checkCreationAgents("", map[string]bool{}), badProp.want)
+		}
+
+		// Positive: supplier URL-only (empty name), exact tool VCS URL match, SoftwareAgent blank name rejection,
+		// and empty authors slice / non-VCS external ref handling.
+		exactVCSGraph := &SPDXGraph{
+			Creation: Object{spdxKeyCreatedBy: []any{"https://github.com/cdxgen/cdxgen/tree/v13.1.0"}},
+			Document: Object{
+				spdxKeyExtension: []any{
+					Object{
+						spdxKeyType: cdxPropExtType,
+						cdxPropListKey: []any{
+							Object{
+								cdxPropNameKey: cdxPropMetadataTools,
+								cdxPropValueKey: `{"components":[{"name":"cdxgen cdx-convert",` +
+									`"externalReferences":[{"type":"website","url":"https://ignored.example"},` +
+									`{"type":"vcs","url":"https://github.com/cdxgen/cdxgen/tree/v13.1.0"}]}]}`,
+							},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{},
+		}
+		require.NoError(t, exactVCSGraph.checkCreationAgents("", map[string]bool{}))
+
+		supplierURLOnlyGraph := &SPDXGraph{
+			Creation: Object{spdxKeyCreatedBy: []any{"urn:creator"}},
+			Document: Object{
+				spdxKeyExtension: []any{
+					Object{
+						spdxKeyType: cdxPropExtType,
+						cdxPropListKey: []any{
+							Object{cdxPropNameKey: cdxPropMetadataSupplier, cdxPropValueKey: `{"name":"","url":["https://real.example"]}`},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{
+				"urn:creator": {spdxKeyType: spdxTypeAgent, spdxKeyName: spdxAgentUnspecified},
+			},
+		}
+		require.ErrorContains(t, supplierURLOnlyGraph.checkCreationAgents("", map[string]bool{}), "contradicts preserved")
+
+		blankSoftwareAgentGraph := &SPDXGraph{
+			Creation: Object{spdxKeyCreatedBy: []any{"urn:soft"}},
+			Document: Object{
+				spdxKeyExtension: []any{
+					Object{
+						spdxKeyType: cdxPropExtType,
+						cdxPropListKey: []any{
+							Object{cdxPropNameKey: cdxPropMetadataTools, cdxPropValueKey: `{"components":[{"name":"cdxgen"}]}`},
+							Object{cdxPropNameKey: cdxPropMetadataAuthors, cdxPropValueKey: `[{}]`},
+						},
+					},
+				},
+			},
+			Nodes: map[string]Object{
+				"urn:soft": {spdxKeyType: spdxTypeSoftwareAgent, spdxKeyName: " "},
+			},
+		}
+		require.ErrorContains(t, blankSoftwareAgentGraph.checkCreationAgents("", map[string]bool{}), "does not match preserved")
+	})
 }
 
 func TestCompareConversionMetadataLosses(t *testing.T) {

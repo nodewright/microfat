@@ -1093,6 +1093,9 @@ func TestSiteContentFrontmatterRedirectAndPortalRoutes(t *testing.T) {
 		const testNanoSample = 100
 		const testKiBVal = 16
 		assert.Equal(t, "0s", formatDurationNS(0))
+		assert.Equal(t, "1m", formatDurationNS(nsPerMin))
+		assert.Equal(t, "2m", formatDurationNS(2*nsPerMin))
+		assert.Equal(t, "90s", formatDurationNS(90*nsPerSec))
 		assert.Equal(t, "500ms", formatDurationNS(500*nsPerMS))
 		assert.Equal(t, "100ns", formatDurationNS(testNanoSample))
 		assert.Equal(t, "", firstWord("   "))
@@ -1276,11 +1279,31 @@ func TestDocgateDriftHelpersAndErrorPaths(t *testing.T) {
 		_, ok = evalASTExpr(&ast.CompositeLit{}, nil, "")
 		assert.False(t, ok)
 
-		// evalSpecialCallExpr fallback when argument is not a string literal.
-		assert.Empty(t, evalSpecialCallExpr(&ast.CallExpr{
+		// evalSpecialCallExpr returns ("", false) for unrecognized calls and non-literal arguments,
+		// and (envVar, true) for os.Getenv("...") calls.
+		gotEnv, okEnv := evalSpecialCallExpr(&ast.CallExpr{
 			Fun:  &ast.SelectorExpr{X: ast.NewIdent("os"), Sel: ast.NewIdent("Getenv")},
 			Args: []ast.Expr{ast.NewIdent("envKey")},
-		}))
+		})
+		assert.False(t, okEnv)
+		assert.Empty(t, gotEnv)
+
+		gotCall, okCall := evalASTExpr(&ast.CallExpr{Fun: ast.NewIdent("unrecognized")}, nil, "")
+		assert.False(t, okCall)
+		assert.Empty(t, gotCall)
+
+		gotValidEnv, okValidEnv := evalASTExpr(&ast.CallExpr{
+			Fun:  &ast.SelectorExpr{X: ast.NewIdent("os"), Sel: ast.NewIdent("Getenv")},
+			Args: []ast.Expr{&ast.BasicLit{Kind: token.STRING, Value: `"MICROFAT_FOO"`}},
+		}, nil, "")
+		assert.True(t, okValidEnv)
+		assert.Equal(t, "MICROFAT_FOO", gotValidEnv)
+
+		// flagDefaultsMatch must not accept arbitrary non-empty defaults when doc specifies MICROFAT_*.
+		assert.False(t, flagDefaultsMatch(cliFlagDef{name: "fortio", defaultVal: "wrong"}, "`MICROFAT_BENCH_FORTIO`"))
+		assert.True(t, flagDefaultsMatch(cliFlagDef{name: "fortio", defaultVal: "MICROFAT_BENCH_FORTIO"}, "`MICROFAT_BENCH_FORTIO`"))
+		assert.True(t, flagDefaultsMatch(cliFlagDef{name: "pprof-block-rate", defaultVal: "0"}, "`MICROFAT_PPROF_BLOCK_RATE` (`0`)"))
+		assert.True(t, flagDefaultsMatch(cliFlagDef{name: "pprof-port", defaultVal: ""}, "`MICROFAT_PPROF_PORT`"))
 
 		// evalInt64Expr non-int BasicLit and binary ADD.
 		_, ok = evalInt64Expr(&ast.BasicLit{Kind: token.STRING, Value: `"str"`}, nil)

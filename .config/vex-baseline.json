@@ -37,7 +37,7 @@
       "status": "not_affected",
       "supplier": "nodewright",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "Shipped releases build against github.com/klauspost/compress v1.20.5 (patched in v1.20.2); v1.20.0 exists only inside the frozen historical test fixture internal/sbom/testdata/archive.cdx.json.",
+      "impact_statement": "Shipped releases build against github.com/klauspost/compress v1.21.0 (patched in v1.20.2); v1.20.0 exists only inside the frozen historical test fixture internal/sbom/testdata/archive.cdx.json.",
       "status_notes": "Baseline triage recorded for OpenSSF Scorecard and static fixture scanners; non-shipped test fixtures do not represent shipped runtime code."
     }
   ]

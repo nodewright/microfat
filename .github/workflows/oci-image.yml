@@ -45,6 +45,7 @@ concurrency:
 jobs:
   oci-image:
     name: Build and Sign Multi-Arch OCI Builder Image
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !contains(github.event.release.tag_name, '-') && !contains(github.event.release.tag_name, '+'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -77,6 +78,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           REQUESTED_PUSH: ${{ github.event_name == 'release' || inputs.push }}
+          INPUT_TAG_LATEST: ${{ inputs.tag_latest }}
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
           RELEASE_REPO: ${{ github.repository }}
         run: |
@@ -133,10 +135,22 @@ jobs:
 
           "packaging/oci/staged/amd64/microfat" --version
 
+          tag_latest=false
+          if [[ "${EVENT_NAME}" == "release" || "${INPUT_TAG_LATEST}" == "true" ]]; then
+            tag_latest="$(gh api --paginate "repos/${RELEASE_REPO}/releases" | jq -r -s --arg tag "${RELEASE_TAG}" '
+              (add // []) as $releases
+              | def semver: ltrimstr("v") | split(".") | map(tonumber);
+              [ $releases[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name | semver ] as $existing
+              | ($tag | semver) as $target
+              | if ($existing | length) == 0 or (($existing | max) <= $target) then "true" else "false" end
+            ')"
+          fi
+
           {
             printf 'version=%s\n' "${ver}"
             printf 'tag=%s\n' "${RELEASE_TAG}"
             printf 'revision=%s\n' "${revision}"
+            printf 'tag_latest=%s\n' "${tag_latest}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Build multi-arch OCI image
@@ -144,7 +158,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHOULD_PUSH: ${{ github.event_name == 'release' || inputs.push }}
-          TAG_LATEST: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || inputs.tag_latest }}
+          TAG_LATEST: ${{ steps.stage.outputs.tag_latest }}
           VERSION: ${{ steps.stage.outputs.version }}
           TAG: ${{ steps.stage.outputs.tag }}
           REVISION: ${{ steps.stage.outputs.revision }}

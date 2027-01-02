@@ -47,7 +47,9 @@ updates:
 
   # Dependabot updates the image tag and its pinned manifest digest together.
   - package-ecosystem: "docker"
-    directory: "/scripts/fixtures"
+    directories:
+      - "/scripts/fixtures"
+      - "/examples/deploy"
     schedule:
       interval: "cron"
       cronjob: "0 4 * * *"

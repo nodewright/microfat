@@ -694,26 +694,42 @@ func TestReleasePublicationWiresOCIPublish(t *testing.T) {
 	require.True(t, ok, "release-finalize.yml must define publish job")
 	assert.NotEmpty(t, publishJob.Outputs["release_tag"],
 		"release-finalize.yml publish job must export release_tag output")
+	assert.NotEmpty(t, publishJob.Outputs["promote_latest"],
+		"release-finalize.yml publish job must export promote_latest output")
+
+	benchmarks := readWorkflow(t, benchmarksWorkflowFile)
+	publishEvidenceJob, ok := benchmarks.Jobs["publish-evidence"]
+	require.True(t, ok, "benchmarks.yml must define publish-evidence job")
+	assert.NotEmpty(t, publishEvidenceJob.Outputs["promote_latest"],
+		"benchmarks.yml publish-evidence job must export promote_latest output")
+	assert.NotContains(t, publishEvidenceJob.If, "!contains(github.ref_name, '-')",
+		"benchmarks.yml publish-evidence must stay enabled for prerelease tags")
 
 	for _, tc := range []struct {
 		workflow      string
 		needJob       string
 		stableGate    string
+		plusGate      string
 		requireTagRef bool
 		versionExpr   string
+		tagLatestExpr string
 	}{
 		{
-			workflow:    "release-finalize.yml",
-			needJob:     "publish",
-			stableGate:  "!contains(needs.publish.outputs.release_tag, '-')",
-			versionExpr: "${{ needs.publish.outputs.release_tag }}",
+			workflow:      "release-finalize.yml",
+			needJob:       "publish",
+			stableGate:    "!contains(needs.publish.outputs.release_tag, '-')",
+			plusGate:      "!contains(needs.publish.outputs.release_tag, '+')",
+			versionExpr:   "${{ needs.publish.outputs.release_tag }}",
+			tagLatestExpr: "${{ needs.publish.outputs.promote_latest == 'true' }}",
 		},
 		{
 			workflow:      benchmarksWorkflowFile,
 			needJob:       "publish-evidence",
 			stableGate:    "!contains(github.ref_name, '-')",
+			plusGate:      "!contains(github.ref_name, '+')",
 			requireTagRef: true,
 			versionExpr:   "${{ github.ref_name }}",
+			tagLatestExpr: "${{ needs.publish-evidence.outputs.promote_latest == 'true' }}",
 		},
 	} {
 		t.Run(tc.workflow, func(t *testing.T) {
@@ -724,6 +740,7 @@ func TestReleasePublicationWiresOCIPublish(t *testing.T) {
 			assert.Equal(t, []string{tc.needJob}, needs(t, job))
 			assert.Equal(t, "./.github/workflows/oci-image.yml", job.Uses)
 			assert.Contains(t, job.If, tc.stableGate)
+			assert.Contains(t, job.If, tc.plusGate)
 			if tc.requireTagRef {
 				assert.Contains(t, job.If, "startsWith(github.ref, 'refs/tags/v')")
 			}
@@ -732,8 +749,7 @@ func TestReleasePublicationWiresOCIPublish(t *testing.T) {
 			assert.Equal(t, true, job.With["push"])
 			tagLatest, hasTagLatest := job.With["tag_latest"]
 			require.True(t, hasTagLatest, "%s publish-oci must set tag_latest", tc.workflow)
-			assert.True(t, tagLatest == true || strings.Contains(fmt.Sprint(tagLatest), "!contains("),
-				"%s publish-oci tag_latest must be true or gated on stable tag, got %v", tc.workflow, tagLatest)
+			assert.Equal(t, tc.tagLatestExpr, tagLatest)
 		})
 	}
 }

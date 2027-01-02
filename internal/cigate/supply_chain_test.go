@@ -3,6 +3,7 @@ package cigate
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -191,6 +192,21 @@ func TestOpenVEXWorkflowAndBaselineContract(t *testing.T) {
 	baselineDoc, err := vex.ReadDocument(baselineRaw)
 	require.NoError(t, err)
 	assert.NotEmpty(t, baselineDoc.Statements)
+
+	goModRaw, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	require.NoError(t, err)
+	compressMatch := regexp.MustCompile(`(?m)^\s*github\.com/klauspost/compress\s+(v[^\s]+)`).FindSubmatch(goModRaw)
+	require.Len(t, compressMatch, 2, "go.mod must pin github.com/klauspost/compress")
+	compressVersion := string(compressMatch[1])
+	var foundCompressVEX bool
+	for _, stmt := range baselineDoc.Statements {
+		if stmt.Vulnerability.Name == "GO-2026-6865" {
+			foundCompressVEX = true
+			assert.Contains(t, stmt.ImpactStatement, "github.com/klauspost/compress "+compressVersion,
+				".config/vex-baseline.json klauspost/compress version must match go.mod")
+		}
+	}
+	assert.True(t, foundCompressVEX, ".config/vex-baseline.json must record GO-2026-6865")
 
 	rel := readWorkflow(t, "release.yml")
 	goreleaserJob := rel.Jobs["goreleaser"]

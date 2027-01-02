@@ -2,6 +2,7 @@
 package releaseworkflow
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"regexp"
@@ -14,12 +15,48 @@ const (
 	VerificationJob   = "Independently verify hosted release matrix"
 	success           = "success"
 	completed         = "completed"
+	semverGroupCount  = 4
 )
 
 var positiveID = regexp.MustCompile(`^[1-9][0-9]*$`)
 var sourceSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var releaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$`)
+var stableReleaseTag = regexp.MustCompile(`^v([0-9]+)\.([0-9]+)\.([0-9]+)$`)
 var repositoryName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+
+type releaseSemver struct {
+	major int
+	minor int
+	patch int
+}
+
+func parseStableSemver(tag string) (releaseSemver, bool) {
+	m := stableReleaseTag.FindStringSubmatch(tag)
+	if len(m) != semverGroupCount {
+		return releaseSemver{}, false
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return releaseSemver{}, false
+	}
+	minor, err := strconv.Atoi(m[2])
+	if err != nil {
+		return releaseSemver{}, false
+	}
+	patch, err := strconv.Atoi(m[3])
+	if err != nil {
+		return releaseSemver{}, false
+	}
+	return releaseSemver{major: major, minor: minor, patch: patch}, true
+}
+
+func compareReleaseSemver(a, b releaseSemver) int {
+	return cmp.Or(
+		cmp.Compare(a.major, b.major),
+		cmp.Compare(a.minor, b.minor),
+		cmp.Compare(a.patch, b.patch),
+	)
+}
 
 type WorkflowRun struct {
 	ID         int64  `json:"id"`

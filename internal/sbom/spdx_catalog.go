@@ -10,10 +10,11 @@ import (
 )
 
 const (
-	spdxTypeAgent        = "Agent"
-	spdxTypeOrganization = "Organization"
-	spdxTypePerson       = "Person"
-	spdxAgentUnspecified = "unspecified"
+	spdxTypeAgent         = "Agent"
+	spdxTypeOrganization  = "Organization"
+	spdxTypePerson        = "Person"
+	spdxTypeSoftwareAgent = "SoftwareAgent"
+	spdxAgentUnspecified  = "unspecified"
 )
 
 // Catalog reconstructs the conversion's canonical component inventory from
@@ -428,6 +429,165 @@ func matchContactAgent(node Object, contact cdx.OrganizationalContact) bool {
 	return kind == spdxTypeAgent && name == spdxAgentUnspecified
 }
 
+func (g *SPDXGraph) checkCreationAgents(localPrefix string, attributed map[string]bool) error {
+	rawCreatedBy := array(g.Creation["createdBy"])
+	if len(rawCreatedBy) == 0 {
+		return fmt.Errorf("SPDX CreationInfo.createdBy must contain at least one creator agent")
+	}
+	meta, err := g.documentAttributionMetadata()
+	if err != nil {
+		return err
+	}
+	for _, rawID := range rawCreatedBy {
+		id := text(rawID)
+		if err := g.checkAgentReference(id, "createdBy", localPrefix, attributed); err != nil {
+			return err
+		}
+		if err := g.matchCreationAgent(id, meta); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *SPDXGraph) documentAttributionMetadata() (*cdx.Metadata, error) {
+	ext, err := SPDXProperties(g.Document)
+	if err != nil {
+		return nil, err
+	}
+	meta := &cdx.Metadata{}
+	if encoded := ext["metadataTools"]; encoded != "" {
+		var tools cdx.ToolsChoice
+		if err := json.Unmarshal([]byte(encoded), &tools); err != nil {
+			return nil, fmt.Errorf("SPDX generator metadata: %w", err)
+		}
+		meta.Tools = &tools
+	}
+	if encoded := ext["metadataSupplier"]; encoded != "" {
+		var supplier cdx.OrganizationalEntity
+		if err := json.Unmarshal([]byte(encoded), &supplier); err != nil {
+			return nil, fmt.Errorf("SPDX supplier metadata: %w", err)
+		}
+		meta.Supplier = &supplier
+	}
+	if encoded := ext["metadataAuthors"]; encoded != "" {
+		var authors []cdx.OrganizationalContact
+		if err := json.Unmarshal([]byte(encoded), &authors); err != nil {
+			return nil, fmt.Errorf("SPDX author metadata: %w", err)
+		}
+		meta.Authors = &authors
+	}
+	return meta, nil
+}
+
+func (g *SPDXGraph) matchCreationAgent(id string, meta *cdx.Metadata) error {
+	node := g.Nodes[id]
+	if node == nil {
+		if meta.Supplier != nil && matchEntityAgent(nil, id, meta.Supplier) {
+			return nil
+		}
+		if matchToolExternalAgent(id, meta.Tools) {
+			return nil
+		}
+		return fmt.Errorf("SPDX createdBy %s does not match preserved CycloneDX supplier or tool metadata", id)
+	}
+	switch text(node[spdxKeyType]) {
+	case spdxTypeOrganization:
+		if meta.Supplier != nil && matchEntityAgent(node, id, meta.Supplier) {
+			return nil
+		}
+		return fmt.Errorf("SPDX createdBy %s does not match preserved CycloneDX supplier", id)
+	case spdxTypePerson:
+		if meta.Authors != nil {
+			for _, author := range *meta.Authors {
+				if matchContactAgent(node, author) {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("SPDX createdBy %s does not match preserved CycloneDX authors", id)
+	case spdxTypeSoftwareAgent:
+		if matchToolSoftwareAgent(node, meta.Tools) {
+			return nil
+		}
+		return fmt.Errorf("SPDX createdBy %s does not match preserved CycloneDX tool metadata", id)
+	default:
+		if strings.TrimSpace(text(node[spdxKeyName])) == spdxAgentUnspecified &&
+			!hasNamedSupplier(meta.Supplier) && !hasNamedAuthors(meta.Authors) {
+			return nil
+		}
+		return fmt.Errorf("SPDX createdBy %s contradicts preserved CycloneDX creator metadata", id)
+	}
+}
+
+func hasNamedSupplier(supplier *cdx.OrganizationalEntity) bool {
+	if supplier == nil {
+		return false
+	}
+	if strings.TrimSpace(supplier.Name) != "" {
+		return true
+	}
+	if supplier.URL != nil {
+		for _, rawURL := range *supplier.URL {
+			if strings.TrimSpace(rawURL) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasNamedAuthors(authors *[]cdx.OrganizationalContact) bool {
+	if authors == nil {
+		return false
+	}
+	for _, author := range *authors {
+		if strings.TrimSpace(author.Name) != "" || strings.TrimSpace(author.Email) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func matchToolExternalAgent(id string, tools *cdx.ToolsChoice) bool {
+	if tools == nil || tools.Components == nil {
+		return false
+	}
+	for _, tool := range *tools.Components {
+		if tool.ExternalReferences == nil {
+			continue
+		}
+		for _, ref := range *tool.ExternalReferences {
+			if ref.Type != cdx.ERTypeVCS || ref.URL == "" {
+				continue
+			}
+			if ref.URL == id {
+				return true
+			}
+			if repoURL, _, hasTree := strings.Cut(ref.URL, "/tree/"); hasTree && repoURL == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func matchToolSoftwareAgent(node Object, tools *cdx.ToolsChoice) bool {
+	if tools == nil || tools.Components == nil {
+		return false
+	}
+	agentName := strings.TrimSpace(text(node[spdxKeyName]))
+	if agentName == "" {
+		return false
+	}
+	for _, tool := range *tools.Components {
+		if tool.Name == agentName || slices.Contains(strings.Fields(tool.Name), agentName) {
+			return true
+		}
+	}
+	return false
+}
+
 // Every tool and license must be attributed, and licenses must describe actual
 // inventoried components. Schema-valid extra nodes are not release inventory.
 func (g *SPDXGraph) checkAttributionNodes() error {
@@ -441,10 +601,8 @@ func (g *SPDXGraph) checkAttributionNodes() error {
 		localPrefix = docBase + "#"
 	}
 	attributed := map[string]bool{}
-	for _, rawID := range array(g.Creation["createdBy"]) {
-		if err := g.checkAgentReference(text(rawID), "createdBy", localPrefix, attributed); err != nil {
-			return err
-		}
+	if err := g.checkCreationAgents(localPrefix, attributed); err != nil {
+		return err
 	}
 	if err := g.checkComponentAgents(localPrefix, attributed); err != nil {
 		return err

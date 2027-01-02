@@ -78,21 +78,29 @@ func TestCompositeActionsOCIImageAndDeployRecipes(t *testing.T) {
 
 		job, ok := w.Jobs["oci-image"]
 		require.True(t, ok)
+		assert.Contains(t, job.If, "!github.event.release.prerelease")
+		assert.Contains(t, job.If, "!contains(github.event.release.tag_name, '-')")
+		assert.Contains(t, job.If, "!contains(github.event.release.tag_name, '+')")
 		checkJobBoundaries(t, job, pin)
-		var stageStep *workflowStep
+		var stageStep, buildStep *workflowStep
 		for i := range job.Steps {
-			if job.Steps[i].ID == "stage" {
+			switch job.Steps[i].ID {
+			case "stage":
 				stageStep = &job.Steps[i]
-				break
+			case buildJobName:
+				buildStep = &job.Steps[i]
 			}
 		}
 		require.NotNil(t, stageStep, "oci-image.yml must define stage step")
+		require.NotNil(t, buildStep, "oci-image.yml must define build step")
 		assert.Contains(t, stageStep.Run, "gh release view")
+		assert.Contains(t, stageStep.Run, "gh api --paginate")
 		assert.Contains(t, stageStep.Run, "isDraft")
 		assert.Contains(t, stageStep.Run, "isImmutable")
 		assert.Contains(t, stageStep.Run, "--certificate-github-workflow-sha")
 		assert.NotContains(t, stageStep.Run, "n != 2")
 		assert.Regexp(t, regexp.MustCompile(`(?s)awk\b.*(==\s*1.*==\s*1|!=\s*1.*!=\s*1)`), stageStep.Run)
+		assert.Equal(t, "${{ steps.stage.outputs.tag_latest }}", buildStep.Env["TAG_LATEST"])
 		raw, err := os.ReadFile(filepath.Join(repoRoot, ".github", "workflows", "oci-image.yml"))
 		require.NoError(t, err)
 		text := string(raw)

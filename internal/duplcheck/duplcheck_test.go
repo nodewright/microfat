@@ -444,6 +444,42 @@ func TestLexNumberSuffixesAndExponents(t *testing.T) {
 			src:        "0x1.8p+3",
 			wantTokens: []string{"0x1.8p+3"},
 		},
+		{
+			name:       "go_hex_float_hex_fractional",
+			lang:       LangGo,
+			src:        "0x1.ap+2",
+			wantTokens: []string{"0x1.ap+2"},
+		},
+		{
+			name:       "go_hex_float_upper_fractional",
+			lang:       LangGo,
+			src:        "0x1.Fp-3",
+			wantTokens: []string{"0x1.Fp-3"},
+		},
+		{
+			name:       "multi_dot_decimal_rejected",
+			lang:       LangGo,
+			src:        "1.2.3.4",
+			wantTokens: []string{"1.2", ".", "3.4"},
+		},
+		{
+			name:       "multi_dot_hex_rejected",
+			lang:       LangGo,
+			src:        "0x1.a.b",
+			wantTokens: []string{"0x1.a", ".", "b"},
+		},
+		{
+			name:       "binary_dot_rejected",
+			lang:       LangRust,
+			src:        "0b10.1",
+			wantTokens: []string{"0b10", ".", "1"},
+		},
+		{
+			name:       "octal_dot_rejected",
+			lang:       LangRust,
+			src:        "0o7.1",
+			wantTokens: []string{"0o7", ".", "1"},
+		},
 	}
 
 	for _, tc := range cases {

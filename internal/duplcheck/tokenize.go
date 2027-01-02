@@ -324,6 +324,7 @@ func lexNumber(src []byte, start int) int {
 			pos++
 		}
 	}
+	seenDot := false
 	seenExp := false
 	seenSuffix := false
 	for pos < len(src) {
@@ -344,13 +345,25 @@ func lexNumber(src []byte, start int) int {
 			pos++
 			continue
 		}
-		if b == '.' && !seenExp && !seenSuffix && pos+1 < len(src) && isDigit(src[pos+1]) {
+		if isNumberDot(src, pos, isHex, isBin, isOct, seenDot, seenExp, seenSuffix) {
+			seenDot = true
 			pos++
 			continue
 		}
 		break
 	}
 	return pos
+}
+
+func isNumberDot(src []byte, pos int, isHex, isBin, isOct, seenDot, seenExp, seenSuffix bool) bool {
+	if src[pos] != '.' || seenDot || seenExp || seenSuffix || isBin || isOct || pos+1 >= len(src) {
+		return false
+	}
+	next := src[pos+1]
+	if isHex {
+		return isHexDigit(next)
+	}
+	return isDigit(next)
 }
 
 func isNumberExponent(b byte, isHex, isBin, isOct bool) bool {
