@@ -283,7 +283,7 @@ func rustInventoryFixture(t *testing.T, arch string) (*releasecheck.ArchiveFacts
 			StubProvenance: &format.StubProvenance{
 				StubImpl:     "rust",
 				Profile:      profile,
-				RustcVersion: "1.100.1",
+				RustcVersion: "1.101.0",
 				TargetTriple: triple,
 				BaselineTier: baseline,
 				CrateVersion: "0.1.0",

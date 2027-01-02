@@ -15,7 +15,7 @@ const (
 	testPkgCobra     = "github.com/spf13/cobra"
 	testPkgCompress  = "github.com/klauspost/compress"
 	testInventoryTar = "test.tar.gz"
-	testRustcVer     = "1.100.1"
+	testRustcVer     = "1.101.0"
 )
 
 func TestExtractArchiveInventory(t *testing.T) {
@@ -180,7 +180,7 @@ func TestExtractArchiveInventory(t *testing.T) {
 					StubProvenance: &format.StubProvenance{
 						StubImpl:     "rust",
 						Profile:      "minimal",
-						RustcVersion: "1.100.1",
+						RustcVersion: "1.101.0",
 						TargetTriple: "x86_64-unknown-linux-musl",
 						BaselineTier: "v1",
 						CrateVersion: "0.5.0",
@@ -198,7 +198,7 @@ func TestExtractArchiveInventory(t *testing.T) {
 		require.NoError(t, err)
 		minInv, ok := inv.Binaries[ReleaseMinStub]
 		require.True(t, ok)
-		assert.Equal(t, "rustc1.100.1", minInv.GoVersion)
+		assert.Equal(t, "rustc1.101.0", minInv.GoVersion)
 		assert.Equal(t, "rust/crates/microfat-stub-minimal", minInv.MainPath)
 		assert.Equal(t, "0.5.0", minInv.MainVersion)
 		assert.Equal(t, "rust", minInv.Settings["stub_impl"])
@@ -209,7 +209,7 @@ func TestExtractArchiveInventory(t *testing.T) {
 			"zrip-core": {Name: "zrip-core", Version: "0.14.5"},
 		}, minInv.CrateDependencies)
 		assert.Equal(t, minInv.CrateDependencies, inv.AllCrateDependencies)
-		require.NoError(t, ValidatePinnedToolchains(inv, "1.27.1", "1.100.1"))
+		require.NoError(t, ValidatePinnedToolchains(inv, "1.27.1", "1.101.0"))
 		require.ErrorContains(t, ValidatePinnedToolchains(inv, "1.27.1", "1.99.0"), "RUST_VERSION")
 	})
 

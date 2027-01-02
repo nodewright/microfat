@@ -68,7 +68,7 @@ func buildSyntheticRustStubELF(t *testing.T, profile string) []byte {
 	t.Helper()
 	var stubNote bytes.Buffer
 	appendNoteRecord(&stubNote, format.MicrofatNoteOwner, format.MicrofatStubNoteType, []byte(
-		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.100.1\n"+
+		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.101.0\n"+
 			"target_triple=x86_64-unknown-linux-musl\nbaseline_tier=v1\n"+
 			"crate_version=0.5.0\ncommit=abc1234\n",
 	))
@@ -177,7 +177,7 @@ func TestExtractVariantAndBytesAcrossFormats(t *testing.T) {
 		assert.Equal(t, format.StubEngineRustMinimal, bi.Stub.Engine)
 		assert.Equal(t, "rust", bi.Stub.Impl)
 		assert.Equal(t, "minimal", bi.Stub.Profile)
-		assert.Equal(t, "rustc1.100.1", bi.Stub.Toolchain)
+		assert.Equal(t, "rustc1.101.0", bi.Stub.Toolchain)
 		assert.Equal(t, "abc1234", bi.Stub.Commit)
 		assert.Equal(t, []CrateDep{{Name: "libc", Version: "0.2.183"}, {Name: "zrip-core", Version: "0.14.0"}}, bi.Stub.RustDeps)
 		require.Len(t, bi.Variants, 2)

@@ -85,7 +85,7 @@ func TestReadStubProvenanceAndEngine(t *testing.T) {
 		var stubNote bytes.Buffer
 		appendELFNoteRecord(&stubNote, "OTHER", 9, []byte("ignored\n"))
 		appendELFNoteRecord(&stubNote, MicrofatNoteOwner, MicrofatStubNoteType, []byte(
-			"stub_impl=rust\nprofile=minimal\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\n"+
+			"stub_impl=rust\nprofile=minimal\nrustc_version=1.101.0\ntarget_triple=x86_64-unknown-linux-musl\n"+
 				"baseline_tier=v1\ncrate_version=0.5.0\ncommit=abc1234\n\nmalformed_line\n",
 		))
 		var depsNote bytes.Buffer
@@ -103,7 +103,7 @@ func TestReadStubProvenanceAndEngine(t *testing.T) {
 		assert.Equal(t, StubEngineRustMinimal, prov.Engine())
 		assert.Equal(t, "rust", prov.StubImpl)
 		assert.Equal(t, "minimal", prov.Profile)
-		assert.Equal(t, "1.100.1", prov.RustcVersion)
+		assert.Equal(t, "1.101.0", prov.RustcVersion)
 		assert.Equal(t, "x86_64-unknown-linux-musl", prov.TargetTriple)
 		assert.Equal(t, "v1", prov.BaselineTier)
 		assert.Equal(t, "0.5.0", prov.CrateVersion)
@@ -117,7 +117,7 @@ func TestReadStubProvenanceAndEngine(t *testing.T) {
 		t.Parallel()
 		var stubNote bytes.Buffer
 		appendELFNoteRecord(&stubNote, MicrofatNoteOwner, MicrofatStubNoteType, []byte(
-			"stub_impl=rust\nprofile=full\nrustc_version=1.100.1\ntarget_triple=aarch64-unknown-linux-musl\n"+
+			"stub_impl=rust\nprofile=full\nrustc_version=1.101.0\ntarget_triple=aarch64-unknown-linux-musl\n"+
 				"baseline_tier=v8.0\ncrate_version=0.5.0\ncommit=def5678\n",
 		))
 		elfBytes := buildSyntheticNoteELF(elf.EM_AARCH64, stubNote.Bytes())
@@ -192,7 +192,7 @@ func TestReadStubProvenanceAndEngine(t *testing.T) {
 		t.Parallel()
 		var stubNote bytes.Buffer
 		appendELFNoteRecord(&stubNote, MicrofatNoteOwner, MicrofatStubNoteType, []byte(
-			"stub_impl=rust\nprofile=minimal\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\n",
+			"stub_impl=rust\nprofile=minimal\nrustc_version=1.101.0\ntarget_triple=x86_64-unknown-linux-musl\n",
 		))
 		elfBytes := buildSyntheticNoteELF(elf.EM_X86_64, stubNote.Bytes())
 

@@ -481,7 +481,7 @@ func TestRecordBuildSettingsRustStubProvenance(t *testing.T) {
 
 	var note bytes.Buffer
 	name := append([]byte(format.MicrofatNoteOwner), 0)
-	desc := []byte("stub_impl=rust\nprofile=minimal\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\n" +
+	desc := []byte("stub_impl=rust\nprofile=minimal\nrustc_version=1.101.0\ntarget_triple=x86_64-unknown-linux-musl\n" +
 		"baseline_tier=v1\ncrate_version=0.5.0\ncommit=abc1234\n")
 	require.NoError(t, binary.Write(&note, binary.LittleEndian, uint32(len(name))))
 	require.NoError(t, binary.Write(&note, binary.LittleEndian, uint32(len(desc))))
@@ -527,7 +527,7 @@ func TestRecordBuildSettingsRustStubProvenance(t *testing.T) {
 	require.Empty(t, f.calls)
 	require.Contains(t, c.summary.BuildSettings[minimalStub], "stub_impl=rust")
 	require.Contains(t, c.summary.BuildSettings[minimalStub], "profile=minimal")
-	require.Contains(t, c.summary.BuildSettings[minimalStub], "rustc_version=1.100.1")
+	require.Contains(t, c.summary.BuildSettings[minimalStub], "rustc_version=1.101.0")
 }
 
 func TestCorruptBundleFormatV3(t *testing.T) {

@@ -104,7 +104,7 @@ func TestGenerateBinaryCycloneDXAndSPDXRoundTrip(t *testing.T) {
 			Impl:         "rust",
 			Profile:      "minimal",
 			SHA256:       digestFor("rust-stub"),
-			Toolchain:    "rustc1.100.1",
+			Toolchain:    "rustc1.101.0",
 			TargetTriple: "x86_64-unknown-linux-musl",
 			BaselineTier: "v1",
 			CrateVersion: testTR03183Version,

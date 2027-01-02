@@ -544,7 +544,7 @@ func writeSyntheticRustNoteStubELF(t *testing.T, outPath, profile string) {
 		phdrSize = 56
 	)
 	desc := []byte("stub_impl=rust\nprofile=" + profile +
-		"\nrustc_version=1.100.1\ntarget_triple=x86_64-unknown-linux-musl\nbaseline_tier=v1\n")
+		"\nrustc_version=1.101.0\ntarget_triple=x86_64-unknown-linux-musl\nbaseline_tier=v1\n")
 	name := append([]byte(format.MicrofatNoteOwner), 0)
 	var note bytes.Buffer
 	_ = binary.Write(&note, binary.LittleEndian, uint32(len(name)))

@@ -138,7 +138,7 @@ func buildCLIExecutableRustStub(t *testing.T, profile string) []byte {
 	le := binary.LittleEndian
 	var note bytes.Buffer
 	appendSupplyNoteRecord(&note, format.MicrofatNoteOwner, format.MicrofatStubNoteType, []byte(
-		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.100.1\n"+
+		"stub_impl=rust\nprofile="+profile+"\nrustc_version=1.101.0\n"+
 			"target_triple=x86_64-unknown-linux-musl\nbaseline_tier=v1\n"+
 			"crate_version=0.6.0\ncommit=abc1234\n",
 	))
