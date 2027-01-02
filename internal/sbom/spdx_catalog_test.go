@@ -9,13 +9,13 @@ import (
 )
 
 const (
-	cdxPropNameKey       = "extension_cdxPropName"
-	cdxPropValueKey      = "extension_cdxPropValue"
-	spdxKeyLicenseText   = "simplelicensing_licenseText"
-	licenseRefCustom     = "LicenseRef-Custom"
-	spdxKeyLicenseExpr   = "simplelicensing_licenseExpression"
-	spdxKeyCustomIDToURI = "simplelicensing_customIdToUri"
-	invalidJSONLiteral   = "not JSON"
+	cdxPropNameKey          = "extension_cdxPropName"
+	cdxPropValueKey         = "extension_cdxPropValue"
+	spdxKeyLicenseText      = "simplelicensing_licenseText"
+	licenseRefCustom        = "LicenseRef-Custom"
+	spdxKeyLicenseExpr      = "simplelicensing_licenseExpression"
+	spdxKeyCustomIDToURI    = "simplelicensing_customIdToUri"
+	invalidJSONLiteral      = "not JSON"
 	smuggledLabel           = "Smuggled"
 	smuggledTerms           = "smuggled"
 	cdxPropMetadataTools    = "metadataTools"
